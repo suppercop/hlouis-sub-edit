@@ -174,10 +174,16 @@ fn applied_autosave_key(app: &EditorApp) -> (bool, u64, usize, u32) {
 }
 
 #[derive(Debug)]
-struct SnapshotFailure {
-    second: bool,
+struct SnapshotAttemptFailure {
     path: PathBuf,
     source: recovery::RecoveryError,
+}
+
+#[derive(Debug)]
+struct SnapshotFailure {
+    second: bool,
+    primary: SnapshotAttemptFailure,
+    fallback: SnapshotAttemptFailure,
 }
 
 #[derive(Debug)]
@@ -190,10 +196,109 @@ enum CrashRecovery {
     },
 }
 
+#[cfg(windows)]
+mod recovery_ffi {
+    use std::io;
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::path::Path;
+    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+
+    pub(super) fn publish_snapshot(staged: &Path, target: &Path) -> io::Result<()> {
+        let parent = target.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let name = target.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        // Canonicalize first to give the Windows API extended-length paths where supported.
+        let target = parent.canonicalize()?.join(name);
+        let staged = staged.canonicalize()?;
+        let from: Vec<u16> = staged.as_os_str().encode_wide().chain([0]).collect();
+        let to: Vec<u16> = target.as_os_str().encode_wide().chain([0]).collect();
+        if to[..to.len() - 1].contains(&0) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        // SAFETY: both vectors are live, NUL-terminated UTF-16. No replacement or copy
+        // flags: publish on the same volume, failing if the destination already exists.
+        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+}
+
 fn write_recovery_ass_file(path: &Path, content: &[u8]) -> Result<(), recovery::RecoveryError> {
-    // The same durable sibling-temp + flush + sync_all + rename applies in the fallback directory.
-    // Never retry a failed replacement by opening the destination for writing.
-    recovery::atomic_save_with_fsync(path, content, recovery::FaultMode::None)
+    // The underlying writer replaces its destination. Give it a directory this attempt
+    // exclusively created, never a previously saved file. Publish the durable result without
+    // replacing the public filename, including if another writer won it while we were staging.
+    let staging = path.with_extension("new");
+    std::fs::create_dir(&staging)?;
+    let staged = staging.join("draft.ass");
+    let result = recovery::atomic_save_with_fsync(&staged, content, recovery::FaultMode::None)
+        .and_then(|()| {
+            #[cfg(windows)]
+            let publish = recovery_ffi::publish_snapshot(&staged, path);
+            #[cfg(not(windows))]
+            let publish = std::fs::hard_link(&staged, path);
+            publish.map_err(recovery::RecoveryError::Io)
+        });
+
+    // These are only this attempt's private staging paths; never remove the public snapshot.
+    for (path, cleanup) in [
+        (&staged, std::fs::remove_file(&staged)),
+        (&staging, std::fs::remove_dir(&staging)),
+    ] {
+        if let Err(error) = cleanup
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(target: "panic", "Cannot clean recovery staging path {}: {error}", path.display());
+        }
+    }
+    result
+}
+
+#[derive(Clone, Copy)]
+struct RecoveryName<'a> {
+    document_path: Option<&'a Path>,
+    fallback_stem: &'a str,
+    second: bool,
+    unix_ms: u128,
+}
+
+impl RecoveryName<'_> {
+    fn path_in(self, dir: &Path) -> PathBuf {
+        dir.join(autosave::next_crash_recovery_filename(
+            self.document_path,
+            self.fallback_stem,
+            self.second,
+            self.unix_ms,
+        ))
+    }
+}
+
+fn try_write_snapshot(
+    dir: &Path,
+    name: RecoveryName<'_>,
+    bytes: &[u8],
+    write: &mut impl FnMut(&Path, &[u8]) -> Result<(), recovery::RecoveryError>,
+) -> Result<PathBuf, SnapshotAttemptFailure> {
+    let mut path = name.path_in(dir);
+    std::fs::create_dir_all(dir).map_err(|error| SnapshotAttemptFailure {
+        path: path.clone(),
+        source: error.into(),
+    })?;
+    let mut retries = 7;
+    loop {
+        match write(&path, bytes) {
+            Ok(()) => return Ok(path),
+            Err(recovery::RecoveryError::Io(ref error))
+                if error.kind() == std::io::ErrorKind::AlreadyExists && retries > 0 =>
+            {
+                // The reservation/publication rejected this name without touching the old bytes.
+                // PID reuse or a clock rollback can collide with a persisted recovery filename.
+                retries -= 1;
+                path = name.path_in(dir);
+            }
+            Err(source) => return Err(SnapshotAttemptFailure { path, source }),
+        }
+    }
 }
 
 fn save_crash_recovery_files(app: &EditorApp) -> CrashRecovery {
@@ -215,14 +320,6 @@ fn save_crash_recovery_files_with(
     }
 
     let primary = &app.autosave_cfg.autosave_dir;
-    let dir = match std::fs::create_dir_all(primary) {
-        Ok(()) => primary.as_path(),
-        Err(error) => {
-            tracing::warn!(target: "panic", "Cannot create {}: {error}; trying {}", primary.display(), fallback.display());
-            // The atomic writer creates missing parents and returns any error for each document.
-            fallback
-        }
-    };
     let unix_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
@@ -231,7 +328,7 @@ fn save_crash_recovery_files_with(
     let mut failures = Vec::new();
     for (second, snapshot) in [(false, main_snap), (true, second_snap)] {
         let Some(snapshot) = snapshot else { continue };
-        let (doc_path, fallback_stem) = if second {
+        let (document_path, fallback_stem) = if second {
             (
                 app.second_sub.as_ref().and_then(|s| s.path.as_deref()),
                 "second_sub",
@@ -243,18 +340,42 @@ fn save_crash_recovery_files_with(
                 .unwrap_or("untitled");
             (app.current_path.as_deref(), stem)
         };
-        let name = autosave::next_crash_recovery_filename(doc_path, fallback_stem, second, unix_ms);
-        let path = dir.join(name);
+        let name = RecoveryName {
+            document_path,
+            fallback_stem,
+            second,
+            unix_ms,
+        };
         let serialized = ass_core::serialize_ass(&snapshot);
-        match write(&path, serialized.as_bytes()) {
-            Ok(()) => saved.push(path),
-            Err(source) => {
-                let label = if second { "Second" } else { "Main" };
-                tracing::error!(target: "panic", "Crash recovery failed for {label} at {}: {source}", path.display());
+        let bytes = serialized.as_bytes();
+        let primary_failure = match try_write_snapshot(primary, name, bytes, &mut write) {
+            Ok(path) => {
+                saved.push(path);
+                continue;
+            }
+            Err(failure) => failure,
+        };
+        let label = if second { "Second" } else { "Main" };
+        tracing::warn!(
+            target: "panic",
+            "Crash recovery primary write failed for {label} at {}: {}; trying {}",
+            primary_failure.path.display(),
+            primary_failure.source,
+            fallback.display()
+        );
+        match try_write_snapshot(fallback, name, bytes, &mut write) {
+            Ok(path) => saved.push(path),
+            Err(fallback_failure) => {
+                tracing::error!(
+                    target: "panic",
+                    "Crash recovery fallback write failed for {label} at {}: {}",
+                    fallback_failure.path.display(),
+                    fallback_failure.source
+                );
                 failures.push(SnapshotFailure {
                     second,
-                    path,
-                    source,
+                    primary: primary_failure,
+                    fallback: fallback_failure,
                 });
             }
         }
@@ -294,13 +415,15 @@ fn format_crash_recovery_message(
                 } else {
                     "second-panel-target-main"
                 });
-                body.push_str("  ");
-                body.push_str(label);
-                body.push_str(": ");
-                body.push_str(&failure.path.display().to_string());
-                body.push_str(" (");
-                body.push_str(&failure.source.to_string());
-                body.push_str(")\n");
+                for attempt in [&failure.primary, &failure.fallback] {
+                    body.push_str("  ");
+                    body.push_str(label);
+                    body.push_str(": ");
+                    body.push_str(&attempt.path.display().to_string());
+                    body.push_str(" (");
+                    body.push_str(&attempt.source.to_string());
+                    body.push_str(")\n");
+                }
             }
             body.push('\n');
             saved.as_slice()
