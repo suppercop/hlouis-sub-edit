@@ -3362,6 +3362,7 @@ impl EditorApp {
                     self.shell.mkv_dialog.multi_mode,
                 )
             };
+        mkv_host::validate_mkv_separate_selection(self, &selected, mode)?;
         let file = File::open(&mkv_path)?;
         let (out, warnings) = match import_tracks_with_warnings_cancellable(
             BufReader::new(file),
