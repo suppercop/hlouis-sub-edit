@@ -1185,7 +1185,7 @@ impl SessionLock {
         let mut scan = inspect_secondary_markers(autosave_dir, &safe_stem)?;
         // The base guard serializes app publishers. An absent marker observed
         // in this complete scan does not need an extra failing File::open.
-        let status = if scan.primary_maybe_present {
+        let status = if scan.primary == PrimaryMarker::Possible {
             inspect_before_acquire(&lock_path)
         } else {
             LockStatus::Absent
@@ -1334,10 +1334,17 @@ fn lock_session_guard(lock_path: &Path) -> Result<fs::File, AutosaveError> {
     Ok(guard)
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum PrimaryMarker {
+    #[default]
+    NotListed,
+    Possible,
+}
+
 #[derive(Default)]
 struct SessionMarkerScan {
     live_pid: Option<u32>,
-    primary_maybe_present: bool,
+    primary: PrimaryMarker,
     had_stale: bool,
     had_corrupt: bool,
     isolate: bool,
@@ -1375,8 +1382,8 @@ fn inspect_secondary_markers(dir: &Path, stem: &str) -> Result<SessionMarkerScan
     for entry in fs::read_dir(dir).map_err(|e| classify_io_err(dir.to_path_buf(), e))? {
         let entry = entry.map_err(|e| classify_io_err(dir.to_path_buf(), e))?;
         let fname = entry.file_name();
-        if !scan.primary_maybe_present {
-            scan.primary_maybe_present = may_name_session_marker(&fname, stem);
+        if scan.primary == PrimaryMarker::NotListed && may_name_session_marker(&fname, stem) {
+            scan.primary = PrimaryMarker::Possible;
         }
         let Some(name) = fname.to_str() else {
             continue;
