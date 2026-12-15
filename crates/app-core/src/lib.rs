@@ -1800,7 +1800,7 @@ impl EditorApp {
         let backoff_rem = self.autosave_backoff_until_ns.saturating_sub(now_ns);
         let main_rem = (!self.has_active_main_autosave_job()
             && ((self.shell.doc.is_autosave_dirty()
-                && self.autosave_enqueued_commit != Some(self.shell.doc.commit_id()))
+                && self.autosave_enqueued_commit != Some(self.shell.doc.autosave_commit_id()))
                 || self.recovery_draft_changed(false)))
         .then(|| {
             let due_rem = if on_every_change {
@@ -1820,8 +1820,8 @@ impl EditorApp {
             .as_ref()
             .filter(|s| {
                 !self.has_active_second_autosave_job()
-                    && ((second_sub_bridge::second_sub_has_unsaved_changes(s)
-                        && s.autosave_enqueued_commit != Some(s.doc.commit_id()))
+                    && ((second_sub_bridge::second_sub_has_recoverable_changes(s)
+                        && s.autosave_enqueued_commit != Some(s.doc.autosave_commit_id()))
                         || self.recovery_draft_changed(true))
             })
             .map(|_| {
@@ -2087,12 +2087,12 @@ impl EditorApp {
                 if is_second {
                     if let Some(ref mut sec) = self.second_sub
                         && enqueued_cid.or(sec.autosave_enqueued_commit)
-                            == Some(sec.doc.commit_id())
+                            == Some(sec.doc.autosave_commit_id())
                     {
                         sec.doc.mark_autosaved();
                     }
                 } else if enqueued_cid.or(self.autosave_enqueued_commit)
-                    == Some(self.shell.doc.commit_id())
+                    == Some(self.shell.doc.autosave_commit_id())
                 {
                     self.shell.doc.mark_autosaved();
                 }
@@ -2252,13 +2252,13 @@ impl EditorApp {
                         && Some(sec.doc.instance_id()) == job.doc_id
                     {
                         self.protected_autosave_draft[1] = job.draft;
-                        if sec.doc.commit_id() == job.commit_id {
+                        if sec.doc.autosave_commit_id() == job.commit_id {
                             sec.doc.mark_autosaved();
                         }
                     }
                 } else if Some(self.shell.doc.instance_id()) == job.doc_id {
                     self.protected_autosave_draft[0] = job.draft;
-                    if self.shell.doc.commit_id() == job.commit_id {
+                    if self.shell.doc.autosave_commit_id() == job.commit_id {
                         self.shell.doc.mark_autosaved();
                     }
                 }
@@ -2444,14 +2444,14 @@ impl EditorApp {
             self.autosave_slice.draft = draft.map(Box::new);
             return Ok(true);
         }
-        let snap = self.shell.doc.snapshot_script_with_pending_amend();
+        let snap = self.shell.doc.snapshot_script_for_recovery();
         self.enqueue_autosave_snapshot(stem, snap, commit, now_ns, false, draft)?;
         Ok(false)
     }
 
     #[allow(clippy::too_many_lines)]
     fn advance_autosave_slice(&mut self, now_ns: u64) -> Result<(), AppError> {
-        let commit = self.shell.doc.commit_id();
+        let commit = self.shell.doc.autosave_commit_id();
         let doc_inst = self.shell.doc.instance_id();
         let non_text_rev = self.shell.doc.non_text_revision();
         if self.autosave_slice.active {
@@ -2476,7 +2476,7 @@ impl EditorApp {
             // Keep slicing during continuous `amend_text` typing (`H02-10`) so >4k-line scripts
             // never starve autosave; only abort if a non-amend commit invalidated prior lines.
             if self.autosave_slice.commit_id != commit {
-                if let Some((amend_idx, _)) = self.shell.doc.amended_text_line() {
+                if let Some((amend_idx, _)) = self.shell.doc.recovery_amended_text_line() {
                     if amend_idx >= self.autosave_slice.event_ordinal {
                         self.autosave_slice.commit_id = commit;
                     }
@@ -2489,7 +2489,7 @@ impl EditorApp {
             return Ok(());
         }
 
-        let amend_override = self.shell.doc.amended_text_line();
+        let amend_override = self.shell.doc.recovery_amended_text_line();
         let script = self.shell.doc.script();
         let per_line = script.line_endings.as_deref();
         let default_le = script.line_ending;
@@ -2603,7 +2603,7 @@ impl EditorApp {
                 && !self.has_active_main_autosave_job()
                 && self.shell.autosave_clock_due(now_ns)
                 && ((self.shell.doc.is_autosave_dirty()
-                    && self.autosave_enqueued_commit != Some(self.shell.doc.commit_id()))
+                    && self.autosave_enqueued_commit != Some(self.shell.doc.autosave_commit_id()))
                     || self.recovery_draft_changed(false))
                 && let Err(err) = self.advance_autosave_slice(now_ns)
             {
@@ -3233,25 +3233,29 @@ impl EditorApp {
         }))
         .unwrap_or_else(|_| {
             let doc = &self.shell.doc;
-            let main = (doc.is_dirty() || doc.amended_text_line().is_some())
-                .then(|| doc.snapshot_script_with_pending_amend());
+            let main = doc
+                .has_recoverable_unsaved_changes()
+                .then(|| doc.snapshot_script_for_recovery());
             let second = self
                 .second_sub
                 .as_ref()
-                .filter(|sec| sec.has_unsaved_changes() || sec.doc.amended_text_line().is_some())
-                .map(|sec| sec.doc.snapshot_script_with_pending_amend());
+                .filter(|sec| {
+                    second_sub_bridge::second_sub_has_recoverable_changes(sec)
+                        || sec.doc.recovery_amended_text_line().is_some()
+                })
+                .map(|sec| sec.doc.snapshot_script_for_recovery());
             (main, second)
         })
     }
 
     /// Builds crash-recovery snapshots `(main, second)` including any uncommitted `EditBox` text
-    /// amend, pending `EditBox` timing field edit, and dirty karaoke syllable edits, without
-    /// mutating live editor state.
+    /// amend, pending timing field edit, and dirty karaoke syllable edits. This neither mutates
+    /// the live editor nor captures temporary color previews.
     fn crash_recovery_snapshots_with_drafts(
         &self,
     ) -> (Option<ass_core::ScriptFile>, Option<ass_core::ScriptFile>) {
         let snapshot = |doc: &DocumentController, draft: Option<RecoveryDraft>| {
-            let snap = doc.snapshot_script_with_pending_amend();
+            let snap = doc.snapshot_script_for_recovery();
             if let Some(draft) = draft {
                 draft.apply(snap)
             } else {
@@ -3260,14 +3264,15 @@ impl EditorApp {
         };
         let main = &self.shell.doc;
         let main_draft = self.capture_recovery_draft(false);
-        let main_snap =
-            (main.is_dirty() || main.amended_text_line().is_some() || main_draft.is_some())
-                .then(|| snapshot(main, main_draft));
+        let main_snap = (main.has_recoverable_unsaved_changes() || main_draft.is_some())
+            .then(|| snapshot(main, main_draft));
 
         let second_snap = self.second_sub.as_ref().and_then(|sec| {
             let draft = self.capture_recovery_draft(true);
-            (sec.has_unsaved_changes() || sec.doc.amended_text_line().is_some() || draft.is_some())
-                .then(|| snapshot(&sec.doc, draft))
+            (second_sub_bridge::second_sub_has_recoverable_changes(sec)
+                || sec.doc.recovery_amended_text_line().is_some()
+                || draft.is_some())
+            .then(|| snapshot(&sec.doc, draft))
         });
 
         (main_snap, second_snap)
@@ -4121,6 +4126,20 @@ impl EditorApp {
         {
             self.notify_cat("status-no-video-loaded", "No video loaded");
             return Ok(());
+        }
+        let starting_macro =
+            cmd_id == "automation/run_macro" && self.shell.pending_automation_macro_id.is_some();
+        if (starting_macro
+            || matches!(
+                cmd_id,
+                "automation/kara_templater/apply" | "automation/kara_templater/strip_fx"
+            ))
+            && let Err(err) = self.require_clean_karaoke_draft_for_automation()
+        {
+            if starting_macro {
+                self.shell.pending_automation_macro_id = None;
+            }
+            return Err(err);
         }
         if !ui_shell::command_keeps_colour_preview(cmd_id) {
             self.shell.rollback_main_colour_preview();
@@ -8145,6 +8164,8 @@ impl EditorApp {
         report: &kara_templater::RunReport,
     ) -> Result<(), AppError> {
         if let Some(cmd) = diff_events_command(self.shell.doc.script(), out_script) {
+            // A manual split can change the controller without changing the document's commit ID.
+            self.require_clean_karaoke_draft_for_automation()?;
             self.commit_and_sync("Karaoke Templater", cmd, CommitType::ORDER)?;
         }
         let fx_s = report.generated_fx_lines.to_string();
@@ -8166,6 +8187,22 @@ impl EditorApp {
         Ok(())
     }
 
+    fn require_clean_karaoke_draft_for_automation(&self) -> Result<(), AppError> {
+        if self
+            .shell
+            .karaoke
+            .as_ref()
+            .is_some_and(ui_audio::KaraokeTimingController::is_dirty)
+        {
+            return Err(AppError::Edit(self.fmt_msg(
+                "err-auto-pending-karaoke",
+                &[],
+                "Commit or discard the pending karaoke timing before running Automation.",
+            )));
+        }
+        Ok(())
+    }
+
     // Macro and Karaoke share one progress overlay and must snapshot the same effective text.
     fn prepare_automation_job(&mut self) -> Result<(), AppError> {
         automation_bridge::poll_running_macro(self)?;
@@ -8179,6 +8216,7 @@ impl EditorApp {
                     .to_owned(),
             ));
         }
+        self.require_clean_karaoke_draft_for_automation()?;
         self.commit_pending_editbox_time_if_needed();
         self.shell
             .doc
@@ -13388,6 +13426,243 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
         assert!(app.kara_templater_job.is_none());
         assert!(app.shell.auto_running_macro.is_none());
         let _ = &mut script;
+    }
+
+    fn w23_karaoke_automation_fixture() -> EditorApp {
+        let mut script = ScriptFile::new_default();
+        let sec = script.ensure_events_section_mut();
+        let mut line = AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(100), r"{\k100}AB");
+        line.set_effect("karaoke");
+        sec.push_event(line);
+        let mut template = AssEvent::dialogue(AssTime::ZERO, AssTime::ZERO, r"{\an5}");
+        template.set_kind(ass_core::EventKind::Comment);
+        template.set_effect("template syl noblank");
+        sec.push_event(template);
+        let mut fx = AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(100), "existing fx");
+        fx.set_effect("fx");
+        sec.push_event(fx);
+        let mut app = EditorApp::new_without_demo_media(script);
+        app.shell.doc.set_selection(Some(0), &[0]);
+        app.shell.audio.karaoke_mode = true;
+        app.shell.audio.auto_commit = false;
+        app.shell.audio.active_selection.start_ms = 0;
+        app.shell.audio.active_selection.end_ms = 1_000;
+        app
+    }
+
+    fn w23_split_manual_karaoke(app: &mut EditorApp) -> (u64, u64) {
+        let event = app
+            .shell
+            .doc
+            .script()
+            .events()
+            .next()
+            .expect("karaoke line");
+        let mut controller = ui_audio::KaraokeTimingController::from_event(0, event);
+        controller.split_at(0, 1).expect("manual split");
+        let revision = controller.draft_revision().expect("dirty split");
+        app.shell.karaoke = Some(controller);
+        revision
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn w23_karaoke_automation_commands_protect_draft_until_manual_commit() {
+        let mut app = w23_karaoke_automation_fixture();
+        let original = app.shell.doc.script().clone();
+        let revision = w23_split_manual_karaoke(&mut app);
+        for cmd in [
+            "automation/kara_templater/apply",
+            "automation/kara_templater/strip_fx",
+        ] {
+            let err = app
+                .execute_command(cmd)
+                .expect_err("manual karaoke draft blocks Automation");
+            assert!(
+                err.to_string()
+                    .contains("Commit or discard the pending karaoke timing"),
+                "{err}"
+            );
+            assert_eq!(app.shell.doc.script(), &original);
+            assert!(!app.shell.doc.can_undo());
+            assert_eq!(
+                app.shell
+                    .karaoke
+                    .as_ref()
+                    .and_then(ui_audio::KaraokeTimingController::draft_revision),
+                Some(revision)
+            );
+        }
+
+        // Exercise the same queue the Apply button uses; no worker or progress UI may start.
+        app.shell.execute_command("automation/kara_templater/apply");
+        app.media_post_show(&egui::Context::default(), &DummyTestClock(0));
+        assert!(
+            app.notice
+                .as_deref()
+                .expect("visible warning")
+                .contains("Commit or discard")
+        );
+        assert!(!app.is_kara_templater_running());
+        assert!(app.shell.auto_running_macro.is_none());
+        assert!(
+            app.prepare_automation_job().is_err(),
+            "macro preparation shares the guard"
+        );
+        app.shell.pending_automation_macro_id = Some("synthetic-unreachable".to_owned());
+        let err = app
+            .execute_command("automation/run_macro")
+            .expect_err("abort before loading");
+        assert!(err.to_string().contains("Commit or discard"));
+        assert!(
+            app.shell.pending_automation_macro_id.is_none(),
+            "no refused macro queued for later"
+        );
+        assert_eq!(app.shell.doc.script(), &original);
+        assert_eq!(
+            app.shell
+                .karaoke
+                .as_ref()
+                .and_then(ui_audio::KaraokeTimingController::draft_revision),
+            Some(revision)
+        );
+
+        app.execute_command("audio/commit/stay")
+            .expect("commit the split explicitly");
+        let split = app
+            .shell
+            .doc
+            .script()
+            .events()
+            .next()
+            .unwrap()
+            .text()
+            .to_owned();
+        assert_eq!(split.matches(r"\k").count(), 2, "{split}");
+        app.execute_command("automation/kara_templater/apply")
+            .expect("apply after the commit");
+        let fx = {
+            app.shell
+                .doc
+                .script()
+                .events()
+                .filter(|e| e.effect() == "fx")
+                .count()
+        };
+        assert_eq!(
+            fx, 2,
+            "generate from the two committed syllables, not the old one"
+        );
+        app.execute_command("automation/kara_templater/strip_fx")
+            .expect("strip after the commit");
+        assert_eq!(
+            app.shell
+                .doc
+                .script()
+                .events()
+                .filter(|e| e.effect() == "fx")
+                .count(),
+            0
+        );
+        assert_eq!(
+            app.shell.doc.script().events().next().unwrap().text(),
+            split
+        );
+        app.execute_command("edit/undo").expect("undo Strip FX");
+        assert_eq!(
+            app.shell
+                .doc
+                .script()
+                .events()
+                .filter(|e| e.effect() == "fx")
+                .count(),
+            2
+        );
+        assert_eq!(
+            app.shell.doc.script().events().next().unwrap().text(),
+            split
+        );
+    }
+
+    #[test]
+    fn w23_karaoke_automation_late_draft_survives_worker_result_cancel_and_error() {
+        for case in ["late draft", "cancel", "error", "clean"] {
+            let mut app = w23_karaoke_automation_fixture();
+            let original = app.shell.doc.script().clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            app.kara_templater_job = Some(KaraTemplaterJob {
+                doc_instance_id: app.shell.doc.instance_id(),
+                start_commit_id: app.shell.doc.commit_id(),
+                cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                done_rx: rx,
+                handle: None,
+            });
+            app.shell.auto_running_macro = Some(ui_dialogs::AutoMacroProgress {
+                title: "Karaoke".to_owned(),
+                task: String::new(),
+                progress: None,
+                cancel_requested: false,
+            });
+            app.poll_kara_templater_job().expect("still pending");
+            let revision = (case != "clean").then(|| w23_split_manual_karaoke(&mut app));
+            let mut output = original.clone();
+            output
+                .ensure_events_section_mut()
+                .get_event_mut(2)
+                .unwrap()
+                .set_text("new fx");
+            if case == "cancel" {
+                automation_bridge::request_cancel_running_macro(&mut app);
+            }
+            tx.send(if case == "error" {
+                Err("synthetic worker failure".to_owned())
+            } else {
+                Ok((
+                    output.clone(),
+                    kara_templater::RunReport {
+                        lint_diagnostics: vec![],
+                        stripped_fx_lines: 1,
+                        generated_fx_lines: 1,
+                        processed_karaoke_lines: 1,
+                        logs: vec![],
+                    },
+                ))
+            })
+            .unwrap();
+
+            let result = app.poll_kara_templater_job();
+            assert!(!app.is_kara_templater_running(), "{case}");
+            assert!(app.shell.auto_running_macro.is_none(), "{case}");
+            match case {
+                "late draft" => assert!(
+                    result
+                        .expect_err("reject stale result")
+                        .to_string()
+                        .contains("Commit or discard")
+                ),
+                "error" => assert!(
+                    result
+                        .expect_err("report worker failure")
+                        .to_string()
+                        .contains("synthetic worker failure")
+                ),
+                _ => result.expect("cancelled or applied cleanly"),
+            }
+            assert_eq!(
+                app.shell.doc.script(),
+                if case == "clean" { &output } else { &original },
+                "{case}"
+            );
+            assert_eq!(
+                app.shell
+                    .karaoke
+                    .as_ref()
+                    .and_then(ui_audio::KaraokeTimingController::draft_revision),
+                revision,
+                "{case}"
+            );
+            assert_eq!(app.shell.doc.can_undo(), case == "clean");
+        }
     }
 
     #[test]

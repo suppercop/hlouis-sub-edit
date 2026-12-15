@@ -7301,6 +7301,90 @@ fn w19_g5_recent_fits_one_side_and_shows_only_the_full_path() {
 }
 
 #[test]
+fn recent_renamed_file_retains_row_and_explains_saved_path() {
+    let cases = [
+        (
+            Locale::En,
+            "File",
+            "Recent",
+            "renamed_fixture.ass",
+            "Not available at the saved path. Use Open to choose the new location.",
+        ),
+        (
+            Locale::Vi,
+            "Âm thanh",
+            "Gần đây",
+            "renamed_fixture.wav",
+            "Tệp không có sẵn tại đường dẫn đã lưu. Dùng lệnh Mở để chọn vị trí mới.",
+        ),
+    ];
+    for (locale, menu, recent, filename, hint) in cases {
+        let (mut shell, dir) = build_w8_w9_menu_test_shell();
+        shell.set_locale(locale);
+        let old = dir.path().join(filename);
+        let moved = dir.path().join(format!("new_{filename}"));
+        std::fs::write(&old, b"disposable Recent fixture").expect("fixture");
+        if locale == Locale::En {
+            shell.record_recent_file(old.clone());
+        } else {
+            shell.record_recent_audio(old.clone());
+        }
+        std::fs::rename(&old, &moved).expect("rename only the fixture");
+        let commit = shell.doc.commit_id();
+
+        let mut h = Harness::builder()
+            .with_size(Vec2::new(1280.0, 800.0))
+            .with_accessibility_check(false)
+            .build_ui_state(
+                |ui, shell: &mut AppShell| {
+                    ui.ctx()
+                        .global_style_mut(|style| style.interaction.tooltip_delay = 0.0);
+                    shell.show(ui, None, None, &ZeroClock);
+                },
+                shell,
+            );
+        h.run();
+        h.get_by_label(menu).click();
+        h.run();
+        h.get_by_label(recent).hover();
+        h.run();
+        let row_label = format!("1. {filename}");
+        h.get_by_role_and_label(egui::accesskit::Role::Button, &row_label)
+            .hover();
+        h.run_steps(6);
+        let galleys = ui_theme::galley_check::text_galleys(&h.output().shapes);
+        let old_path = old.to_string_lossy();
+        assert!(
+            galleys
+                .iter()
+                .any(|g| g.job.text.as_str() == old_path.as_ref())
+        );
+        assert!(
+            galleys.iter().any(|g| g.job.text == hint),
+            "Recent must explain why the old path is unavailable ({locale:?})"
+        );
+
+        // It remains a disabled row, not an implicit remove or open.
+        h.get_by_role_and_label(egui::accesskit::Role::Button, &row_label)
+            .click();
+        h.run();
+        let shell = h.state();
+        let entries = if locale == Locale::En {
+            &shell.file_menu.recent_files
+        } else {
+            &shell.file_menu.recent_audios
+        };
+        assert_eq!(entries.first(), Some(&old));
+        assert_eq!(shell.pending_commands, [] as [String; 0]);
+        assert_eq!(shell.doc.commit_id(), commit);
+        assert_eq!(
+            std::fs::read(moved).expect("moved fixture"),
+            b"disposable Recent fixture"
+        );
+    }
+}
+
+#[test]
 fn w19_g5_toolbar_at_snap_widths_keeps_preferences_reachable() {
     for (width, ppp) in [(480.0, 2.0), (640.0, 1.5), (720.0, 2.0)] {
         let mut shell = AppShell::new(ScriptFile::new_default());

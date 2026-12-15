@@ -237,6 +237,11 @@ fn w23_sliced_autosave_preserves_combined_drafts_and_untouched_tail() {
     let mut h = harness(&app, false);
     type_start(&mut h, "48");
     let mut a = app.borrow_mut();
+    // A visible preview must not bypass either pending-draft overlay on the sliced path.
+    a.shell
+        .doc
+        .amend_text(4_004, "colour_pick", r"{\c&H456789&}Hello world")
+        .unwrap();
     let expected = a.crash_recovery_snapshots().0.unwrap();
     let (path, saved) = wait_saved(&mut a, INTERVAL_NS);
     let events: Vec<_> = saved.events().collect();
@@ -245,6 +250,7 @@ fn w23_sliced_autosave_preserves_combined_drafts_and_untouched_tail() {
     assert_eq!(events[0].start(), events[4_002].start());
     assert_ne!(events[4_002].start(), AssTime::ZERO);
     assert_eq!(events[4_004].start(), AssTime::ZERO);
+    assert_eq!(events[4_004].text(), "Hello world");
     assert_eq!(std::fs::read(path).unwrap(), serialize_ass_bytes(&expected));
 }
 
@@ -302,4 +308,127 @@ fn w23_disabled_autosave_never_writes_and_discarded_draft_gets_replaced() {
     assert_eq!(discarded.events().next().unwrap().text(), "Hello world");
     assert!(!app.shell.doc.is_dirty());
     assert!(app.next_autosave_repaint_delay(2 * INTERVAL_NS).is_none());
+}
+
+const BEFORE_PREVIEW: &str = r"{\c&H102030&}Real edit";
+const PREVIEW_TEXT: &str = r"{\c&H456789&}Real edit";
+
+fn preview_document(app: &mut EditorApp, second: bool) -> &mut document::DocumentController {
+    if second {
+        &mut app.second_sub.as_mut().expect("editable Second").doc
+    } else {
+        &mut app.shell.doc
+    }
+}
+
+fn setup_preview_app(dir: &tempfile::TempDir, lines: usize, second: bool) -> EditorApp {
+    let mut app = EditorApp::new_without_demo_media(script(lines));
+    configure(&mut app, dir);
+    if second {
+        app.open_second_subtitle_script(script(lines), None, SecondSubFormat::Ass);
+        app.set_second_subtitle_mode(SecondSubMode::Editable);
+        app.set_second_subtitle_edit_target(EditTarget::Second);
+    }
+    app
+}
+
+#[test]
+fn w23_colour_preview_cancel_never_reappears_from_main_autosave_or_recovery() {
+    for lines in [1, 4_005] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("scratch-source.ass");
+        let original = serialize_ass_bytes(&script(lines));
+        std::fs::write(&source, &original).expect("write scratch source");
+        let mut app = setup_preview_app(&dir, lines, false);
+        app.open_file(&source).expect("open scratch source");
+        app.flush_pending_post_open();
+        let line = lines - 1; // In the second slice of a large document.
+        app.shell.doc.set_selection(Some(line), &[line]);
+        app.shell
+            .doc
+            .amend_text(line, "typing", BEFORE_PREVIEW)
+            .unwrap();
+        app.shell
+            .doc
+            .amend_text(line, "colour_pick", PREVIEW_TEXT)
+            .unwrap();
+        let undo_len = app.shell.doc.undo_len();
+
+        let (path, saved) = wait_saved(&mut app, INTERVAL_NS);
+        assert_eq!(saved.events().nth(line).unwrap().text(), BEFORE_PREVIEW);
+        let panic_copy = app
+            .crash_recovery_snapshots()
+            .0
+            .expect("real edit needs recovery");
+        assert_eq!(
+            panic_copy.events().nth(line).unwrap().text(),
+            BEFORE_PREVIEW
+        );
+        assert_eq!(app.shell.doc.effective_event_text(line), Some(PREVIEW_TEXT));
+        assert_eq!(app.shell.doc.undo_len(), undo_len);
+
+        assert_eq!(app.shell.doc.discard_amend(), Some(line));
+        assert!(app.next_autosave_repaint_delay(2 * INTERVAL_NS).is_none());
+        assert_eq!(
+            app.shell.doc.effective_event_text(line),
+            Some(BEFORE_PREVIEW)
+        );
+        let (reopened, _) = parse_ass_bytes(&std::fs::read(path).unwrap());
+        assert_eq!(
+            reopened.value.events().nth(line).unwrap().text(),
+            BEFORE_PREVIEW
+        );
+        assert_eq!(std::fs::read(source).unwrap(), original);
+    }
+}
+
+#[test]
+fn w23_colour_preview_accepted_with_old_autosave_in_flight_keeps_needing_save() {
+    for second in [false, true] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut app = setup_preview_app(&dir, 1, second);
+        let edit = preview_document(&mut app, second);
+        edit.amend_text(0, "typing", BEFORE_PREVIEW).unwrap();
+        edit.amend_text(0, "colour_pick", PREVIEW_TEXT).unwrap();
+
+        // Enqueue the preview-era snapshot, but deliberately do not drain its ACK until after OK.
+        assert!(app.poll_autosave(INTERVAL_NS).unwrap().is_none());
+        preview_document(&mut app, second)
+            .commit_colour_preview()
+            .expect("accept visible color");
+        let (before_path, before_ok) = wait_saved(&mut app, INTERVAL_NS);
+        assert_eq!(before_ok.events().next().unwrap().text(), BEFORE_PREVIEW);
+        assert_eq!(
+            autosave::is_second_sub_autosave_filename(
+                before_path.file_name().unwrap().to_str().unwrap()
+            ),
+            second,
+        );
+
+        let (_, after_ok) = wait_saved(&mut app, 2 * INTERVAL_NS);
+        assert_eq!(after_ok.events().next().unwrap().text(), PREVIEW_TEXT);
+        let (main, sec) = app.crash_recovery_snapshots();
+        let recovery = if second { sec } else { main }.expect("accepted color is recoverable");
+        assert_eq!(recovery.events().next().unwrap().text(), PREVIEW_TEXT);
+    }
+}
+
+#[test]
+fn w23_colour_preview_only_in_main_or_second_does_not_create_a_recovery_snapshot() {
+    for second in [false, true] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut app = setup_preview_app(&dir, 1, second);
+        preview_document(&mut app, second)
+            .amend_text(0, "colour_pick", r"{\c&H456789&}Hello world")
+            .unwrap();
+        assert!(app.next_autosave_repaint_delay(INTERVAL_NS).is_none());
+        assert!(app.poll_autosave(INTERVAL_NS).unwrap().is_none());
+        let (main, sec) = app.crash_recovery_snapshots();
+        assert!(main.is_none() && sec.is_none());
+        assert_eq!(preview_document(&mut app, second).discard_amend(), Some(0));
+        assert_eq!(
+            preview_document(&mut app, second).effective_event_text(0),
+            Some("Hello world"),
+        );
+    }
 }

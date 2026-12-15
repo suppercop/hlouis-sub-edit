@@ -79,6 +79,13 @@ pub(crate) fn second_sub_has_unsaved_changes(sec: &SecondSubController) -> bool 
         && (sec.doc.is_dirty() || sec.doc.amended_text_line().is_some())
 }
 
+/// The same mode gate as the editor, but only counting persistable edits for recovery.
+#[inline]
+#[must_use]
+pub(crate) fn second_sub_has_recoverable_changes(sec: &SecondSubController) -> bool {
+    sec.mode == SecondSubMode::Editable && sec.doc.has_recoverable_unsaved_changes()
+}
+
 /// Synchronizes `file_menu.second_sub_dirty` and `second_sub_dirty_label` from `app.second_sub` (`#123`).
 /// Zero heap allocations in steady state (when dirty flag and filename label are unchanged).
 pub(crate) fn update_second_sub_dirty_menu_flags(app: &mut EditorApp) {
@@ -676,15 +683,15 @@ pub(crate) fn poll_second_sub_autosave(app: &mut EditorApp, now_ns: u64) -> Resu
         };
         if sec.mode != SecondSubMode::Editable
             || (!draft_changed
-                && (!second_sub_has_unsaved_changes(sec)
-                    || sec.autosave_enqueued_commit == Some(sec.doc.commit_id())))
+                && (!second_sub_has_recoverable_changes(sec)
+                    || sec.autosave_enqueued_commit == Some(sec.doc.autosave_commit_id())))
         {
             return Ok(false);
         }
-        let cid = sec.doc.commit_id();
+        let cid = sec.doc.autosave_commit_id();
         let stem = locked_stem
             .unwrap_or_else(|| second_sub_autosave_stem(sec.path.as_deref(), untitled_seq));
-        let snap = sec.doc.snapshot_script_with_pending_amend();
+        let snap = sec.doc.snapshot_script_for_recovery();
         (cid, stem, snap)
     };
     let draft = app.capture_recovery_draft(true);
