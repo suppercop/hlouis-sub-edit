@@ -855,8 +855,18 @@ fn resample_event_text_into(text: &str, state: &ResampleState, out: &mut String)
                 // dividing X by ar avoids double-stretching when Stretch scales ScaleX/\fscx by ar.
                 let drawing_rx = state.rx / state.ar;
                 let before = out.len();
-                scale_drawing_commands(out, segment, drawing_rx, state.ry, 0.0, 0.0, drawing_level);
-                if out[before..] != *segment {
+                if !scale_drawing_commands(
+                    out,
+                    segment,
+                    drawing_rx,
+                    state.ry,
+                    0.0,
+                    0.0,
+                    drawing_level,
+                ) {
+                    out.truncate(before);
+                    out.push_str(segment);
+                } else if out[before..] != *segment {
                     changed = true;
                 }
             } else {
@@ -977,7 +987,7 @@ fn write_resampled_clip(
     let Some(inner) = strip_outer_parens(raw_args) else {
         return false;
     };
-    *changed = true;
+    let before = out.len();
     out.push('(');
     if let Some([x1, y1, x2, y2]) = parse_csv_f64_4(inner) {
         write_num(out, x1 * s.rx + s.shift_x);
@@ -996,9 +1006,17 @@ fn write_resampled_clip(
             write_i64_ascii(out, i64::from(scale));
             out.push(',');
         }
-        scale_drawing_commands(out, cmds, s.rx, s.ry, s.shift_x, s.shift_y, scale);
+        if scale == 0
+            || !cmds.starts_with(['m', 'n'])
+            || !scale_drawing_commands(out, cmds, s.rx, s.ry, s.shift_x, s.shift_y, scale)
+        {
+            // Fall through to the original raw arguments, never a partial rewrite.
+            out.truncate(before);
+            return false;
+        }
     }
     out.push(')');
+    *changed = true;
     true
 }
 
@@ -1242,7 +1260,8 @@ fn convert_ass_style_colour(raw: &str, conv: YcbcrConverter) -> Option<String> {
 }
 
 /// Scales `(x, y)` coordinate pairs inside an ASS vector drawing string (`m`, `n`, `l`, `b`, `s`, `p`, `c`),
-/// including commands without a space after the command letter (e.g. `m0 0 l100 50`), appending to `out`.
+/// including adjacent commands (e.g. `m0 0 l100 50`), appending to `out`.
+/// On malformed input, returns false so the caller can roll back the entire path.
 fn scale_drawing_commands(
     out: &mut String,
     cmds: &str,
@@ -1251,53 +1270,66 @@ fn scale_drawing_commands(
     shift_x: f64,
     shift_y: f64,
     scale_level: u32,
-) {
+) -> bool {
     let scale_mul = f64::from(1u32 << scale_level.saturating_sub(1).min(16));
     let sx = shift_x * scale_mul;
     let sy = shift_y * scale_mul;
 
-    let mut is_x = true;
-    // Splitting on ASCII whitespace (`0x09..=0x0D`, `0x20`) always preserves UTF-8 boundaries,
-    // avoiding a full duplicate `cmds.is_ascii()` pre-scan on every vector drawing line.
+    // A command delimits numbers on BOTH sides (e.g. "m0 0l48 0"). Only
+    // ASCII commands and whitespace split tokens, preserving UTF-8 boundaries.
+    let is_command = |b| matches!(b, b'm' | b'n' | b'l' | b'b' | b's' | b'p' | b'c');
+    let complete = |command, count: usize| match command {
+        None => count.is_multiple_of(2), // continuation after an override block
+        Some(b'c') => count == 0,
+        Some(b'b') => count >= 6 && count.is_multiple_of(6),
+        Some(b's') => count >= 6 && count.is_multiple_of(2),
+        _ => count >= 2 && count.is_multiple_of(2),
+    };
     let bytes = cmds.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    let mut first = true;
-    while i < len {
-        while i < len && bytes[i].is_ascii_whitespace() {
+    let before = out.len();
+    let mut command = None;
+    let mut count = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        let sep = i;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
-        if i >= len {
+        if i == bytes.len() {
             break;
         }
-        let start = i;
-        i += 1;
-        while i < len && !bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if !first {
+        if sep != i && out.len() != before {
             out.push(' ');
         }
-        first = false;
-        let mut tok = &cmds[start..i];
-        if tok.len() > 1 && tok.as_bytes()[0].is_ascii_alphabetic() {
-            out.push(char::from(tok.as_bytes()[0]));
-            is_x = true;
-            tok = &tok[1..];
+        if is_command(bytes[i]) {
+            if !complete(command, count) {
+                return false;
+            }
+            command = Some(bytes[i]);
+            count = 0;
+            out.push(char::from(bytes[i]));
+            i += 1;
+            continue;
         }
-        let b0 = tok.as_bytes()[0];
-        if tok.len() == 1 && b0.is_ascii_alphabetic() {
-            is_x = true;
-            out.push_str(tok);
-        } else if let Some(v) = fast_parse_f64(tok) {
-            let scaled = if is_x { v * rx + sx } else { v * ry + sy };
-            write_num(out, scaled);
-            is_x = !is_x;
+        let start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && !is_command(bytes[i]) {
+            i += 1;
+        }
+        let Some(value) = fast_parse_f64(&cmds[start..i]) else {
+            return false;
+        };
+        let scaled = if count.is_multiple_of(2) {
+            value * rx + sx
         } else {
-            is_x = true;
-            out.push_str(tok);
+            value * ry + sy
+        };
+        if !scaled.is_finite() {
+            return false;
         }
+        write_num(out, scaled);
+        count += 1;
     }
+    complete(command, count)
 }
 
 fn round_2(v: f64) -> f64 {
@@ -2139,6 +2171,71 @@ Dialogue: 1,0:00:01.00,0:00:03.00,Default,,0,0,0,,{{\pos(960,480)\bord2\shad3\bl
             let text = script.events().next().expect("event").text();
             assert!(text.contains(r"\pos(1920,1080)"), "{text}");
             assert!(text.contains(r"\fs40"), "{text}");
+        }
+    }
+
+    #[test]
+    fn video_resample_scales_compact_paths_like_spaced_paths() {
+        for (src, expected) in [
+            (
+                r"{\pos(50,70)\clip(2,m40 100l60 100 60 300 40 300)\p2}m0 0l48 0 48 32 0 32{\p0}",
+                r"{\pos(100,260)\clip(2,m80 440l120 440 120 840 80 840)\p2}m0 0l96 0 96 64 0 64{\p0}",
+            ),
+            (
+                r"{\t(0100,0900,1.125,\iclip(m 20 50 l 30 50 30 150 20 150))\p1}m 0 0 l 48 0 48 32 0 32{\r}Times 100 200",
+                r"{\t(0100,0900,1.125,\iclip(m 40 220 l 60 220 60 420 40 420))\p1}m 0 0 l 96 0 96 64 0 64{\r}Times 100 200",
+            ),
+            (
+                r"{\t(005,0200,\iclip(m-1 2l3.5 -4))\p1}m.5 2b1 2 3 4 5 6n-1 3s1 2 3 4 5 6p7 8c",
+                r"{\t(005,0200,\iclip(m-2 124l7 112))\p1}m1 4b2 4 6 8 10 12n-2 6s2 4 6 8 10 12p14 16c",
+            ),
+        ] {
+            let mut script = video_script("");
+            script
+                .ensure_events_section_mut()
+                .get_event_mut(0)
+                .unwrap()
+                .set_text(src);
+            let before = script.clone();
+            let plan =
+                resample_resolution_for_video(&script, &ResampleOptions::new(3840, 2160), None)
+                    .unwrap();
+            plan.command.apply(&mut script).unwrap();
+            let event = script.events().next().unwrap();
+            assert_eq!(event.text(), expected);
+            let old = before.events().next().unwrap();
+            assert_eq!((event.start(), event.end()), (old.start(), old.end()));
+            plan.command.revert(&mut script).unwrap();
+            assert_eq!(script, before);
+        }
+    }
+
+    #[test]
+    fn video_resample_never_partially_rewrites_unrecognized_vectors() {
+        for bad in [
+            "m1 2l3",
+            "m1 2 q 3 4",
+            "m1 2b3 4",
+            "m1 2l3 4文字",
+            "m1 2l. 3",
+            "m1 2l3 4,5 6",
+        ] {
+            let mut script = video_script("");
+            let src = format!(r"{{\pos(1,2)\clip(2,{bad})\p1}}{bad}");
+            script
+                .ensure_events_section_mut()
+                .get_event_mut(0)
+                .unwrap()
+                .set_text(src);
+            resample_resolution_for_video(&script, &ResampleOptions::new(3840, 2160), None)
+                .unwrap()
+                .command
+                .apply(&mut script)
+                .unwrap();
+            assert_eq!(
+                script.events().next().unwrap().text(),
+                format!(r"{{\pos(2,124)\clip(2,{bad})\p1}}{bad}")
+            );
         }
     }
 }
