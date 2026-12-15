@@ -5227,11 +5227,19 @@ impl AppShell {
                             self.file_menu.pending_recent_video_open = Some(path);
                             self.pending_commands.push("video/open/recent".to_owned());
                         }
+                        RecentMenuKind::Timecodes if self.hosted_by_app_core => {
+                            self.file_menu.pending_recent_timecodes_open = Some(path);
+                            self.pending_commands.push("video/timecodes/open/recent".to_owned());
+                        }
                         RecentMenuKind::Timecodes => {
                             if let Err(err) = self.open_timecodes_from_path(&path) {
                                 self.status_message.clone_from(&err);
                                 self.pending_error = Some(err);
                             }
+                        }
+                        RecentMenuKind::Keyframes if self.hosted_by_app_core => {
+                            self.file_menu.pending_recent_keyframes_open = Some(path);
+                            self.pending_commands.push("video/keyframes/open/recent".to_owned());
                         }
                         RecentMenuKind::Keyframes => {
                             if let Err(err) = self.open_keyframes_from_path(&path) {

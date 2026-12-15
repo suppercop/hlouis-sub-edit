@@ -65,7 +65,7 @@ use playback::Clock;
 use recovery_draft::{DraftStamp, RecoveryDraft};
 use settings::{AppSettings, LinkedFilesMode};
 pub use sign_tracker_host::wait_for_sign_tracker_job;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -264,6 +264,7 @@ pub struct EditorApp {
     // Only pickers from File > Open Subtitles may publish to its Recent list.
     mkv_picker_records_recent: bool,
     pub autosave_cfg: AutosaveConfig,
+    applied_autosave_dir_preference: String,
     autosave_worker: Option<AutosaveWorker>,
     autosave_worker_dir: Option<PathBuf>,
     protected_autosave_draft: [Option<DraftStamp>; 2],
@@ -358,6 +359,8 @@ pub struct EditorApp {
     last_autosave_error_notice: Option<(u64, String)>,
     pub(crate) pending_lossy_continuation: Option<LossySaveContinuation>,
     pub(crate) pending_lossy_microdvd_fps: Option<f64>,
+    /// Commit the opt-out only if this pending UTF-8 retry writes successfully.
+    pub(crate) pending_lossy_non_ass_opt_out: bool,
     pub(crate) pending_non_ass_continuation: Option<LossySaveContinuation>,
     /// Drop waiting for the unsaved-changes prompt (nothing in it has been opened yet).
     pub(crate) pending_drop_batch: Option<DropBatch>,
@@ -712,6 +715,7 @@ impl EditorApp {
         let fonts: Box<dyn FontProvider> = Box::new(BasicFontProvider::default());
         shell.available_fonts = fonts.available_fonts();
         let autosave_cfg = resolve_autosave_config(&shell.settings);
+        let applied_autosave_dir_preference = shell.settings.paths.autosave_dir.clone();
         let iface_panes = (
             shell.settings.interface.show_video,
             shell.settings.interface.show_audio,
@@ -724,6 +728,7 @@ impl EditorApp {
             mkv_source_path: None,
             mkv_picker_records_recent: false,
             autosave_cfg,
+            applied_autosave_dir_preference,
             autosave_worker: None,
             autosave_worker_dir: None,
             protected_autosave_draft: [None; 2],
@@ -799,6 +804,7 @@ impl EditorApp {
             last_autosave_error_notice: None,
             pending_lossy_continuation: None,
             pending_lossy_microdvd_fps: None,
+            pending_lossy_non_ass_opt_out: false,
             pending_non_ass_continuation: None,
             pending_drop_batch: None,
             second_sub_editable_by_recovery: false,
@@ -829,6 +835,7 @@ impl EditorApp {
         let prefs_log_max = shell.settings.advanced.log_max_entries;
         shell.dialogs.models.sync_from_settings(&shell.settings);
         Self {
+            applied_autosave_dir_preference: shell.settings.paths.autosave_dir.clone(),
             shell,
             current_path: None,
             mkv_source_path: None,
@@ -909,6 +916,7 @@ impl EditorApp {
             last_autosave_error_notice: None,
             pending_lossy_continuation: None,
             pending_lossy_microdvd_fps: None,
+            pending_lossy_non_ass_opt_out: false,
             pending_non_ass_continuation: None,
             pending_drop_batch: None,
             second_sub_editable_by_recovery: false,
@@ -1501,6 +1509,7 @@ impl EditorApp {
         encoding: &str,
         text_utf8: &str,
     ) -> String {
+        self.pending_lossy_non_ass_opt_out = false;
         let mut unmappable_count = 0usize;
         let mut unmappable_preview = String::new();
         let mut seen_chars: Vec<(char, bool)> = Vec::new();
@@ -2008,6 +2017,7 @@ impl EditorApp {
         self.last_autosave_error_notice = None;
         self.pending_lossy_continuation = None;
         self.pending_lossy_microdvd_fps = None;
+        self.pending_lossy_non_ass_opt_out = false;
         self.pending_non_ass_continuation = None;
         self.shell.dialogs.lossy_encoding_prompt.clear();
         automation_bridge::cancel_running_macro(self);
@@ -2749,14 +2759,15 @@ impl EditorApp {
                 self.notify_error(format!("Crash recovery scan failed: {err}"));
             }
         }
+        let mut seen: HashSet<PathBuf> = self
+            .recovery_candidates
+            .iter()
+            .map(|c| c.path.clone())
+            .collect();
         match second_sub_bridge::discover_second_sub_recoveries(self) {
             Ok(cands) => {
                 for cand in cands {
-                    if !self
-                        .recovery_candidates
-                        .iter()
-                        .any(|existing| existing.path == cand.path)
-                    {
+                    if seen.insert(cand.path.clone()) {
                         self.recovery_candidates.push(cand);
                     }
                 }
@@ -2766,7 +2777,7 @@ impl EditorApp {
             }
         }
 
-        self.append_orphan_recovery_candidates();
+        self.append_orphan_recovery_candidates(&mut seen);
         self.sync_recovery_dialog_list();
         self.shell.dialogs.recovery_status = None;
         if !self.recovery_candidates.is_empty() {
@@ -2775,72 +2786,50 @@ impl EditorApp {
         self.recovery_candidates.len()
     }
 
-    fn append_orphan_recovery_candidates(&mut self) {
+    fn append_orphan_recovery_candidates(&mut self, seen: &mut HashSet<PathBuf>) {
         let sentinel = recovery::SessionSentinel::new(&self.autosave_cfg.autosave_dir);
         let unclean_session = self
             .previous_session_unclean
             .unwrap_or_else(|| sentinel.was_unclean_shutdown());
-        match recovery::scan_recoverable_scripts(&self.autosave_cfg.autosave_dir) {
-            Ok(scan) => {
-                for w in scan.warnings {
-                    self.push_log_line(format!("WARN {w}"));
-                }
-                for entry in scan.entries {
-                    if !recovery::is_recoverable_autosave_or_crash_filename(&entry.display_name) {
-                        continue;
-                    }
-                    let is_crash_dump = autosave::is_crash_recovery_filename(&entry.display_name);
-                    let is_orphan_second = is_second_sub_autosave_filename(&entry.display_name);
-                    let parsed_parts = recover_stem_and_pid(&entry.display_name);
-                    if let Some((_, _, Some(pid))) = parsed_parts
-                        && (pid == std::process::id() || autosave::is_process_alive(pid, None))
-                    {
-                        continue;
-                    }
-                    let mut has_stale_lock = false;
-                    if let Some((_, stem_key, _)) = parsed_parts
-                        && let Ok(disc) =
-                            discover_recoveries(&self.autosave_cfg.autosave_dir, stem_key, None)
-                    {
-                        if disc.locked_by_live_pid.is_some() {
-                            continue;
-                        }
-                        has_stale_lock = disc.unclean_shutdown_detected;
-                    }
-                    let is_untitled_dead_second = is_orphan_second
-                        && matches!(
-                            parsed_parts,
-                            Some((_, stem_key, Some(pid)))
-                                if (stem_key.eq_ignore_ascii_case("untitled.second")
-                                    || stem_key.eq_ignore_ascii_case("second_sub.second"))
-                                    && pid != std::process::id()
-                                    && !autosave::is_process_alive(pid, None)
-                        );
-                    if !unclean_session
-                        && !is_crash_dump
-                        && !has_stale_lock
-                        && !is_untitled_dead_second
-                    {
-                        continue;
-                    }
-                    let modified = std::time::UNIX_EPOCH
-                        + std::time::Duration::from_secs(entry.modified_unix_secs);
-                    let cand = RecoveryCandidate {
-                        path: entry.autosave_path,
-                        modified,
-                    };
-                    if !self
-                        .recovery_candidates
-                        .iter()
-                        .any(|existing| existing.path == cand.path)
-                    {
-                        self.recovery_candidates.push(cand);
-                    }
-                }
-            }
+        let dir = &self.autosave_cfg.autosave_dir;
+        let mut locks = match autosave::RecoveryLockIndex::scan(dir) {
+            Ok(index) => index,
             Err(err) => {
                 self.notify_error(format!("Crash recovery scan failed: {err}"));
+                return;
             }
+        };
+        let scan = {
+            // Main/Second discovery already advertised these names. Keep validating
+            // them for the old warnings even when the orphan policy would skip them.
+            let direct_names: HashSet<&str> = seen
+                .iter()
+                .filter_map(|path| path.file_name()?.to_str())
+                .collect();
+            recovery::scan_recoverable_scripts_filtered(dir, |name| {
+                direct_names.contains(name)
+                    || orphan_recovery_snapshot_is_eligible(name, unclean_session, &mut locks)
+            })
+        };
+        for warning in locks.warnings() {
+            self.push_log_line(format!("WARN {warning}"));
+        }
+        match scan {
+            Ok(scan) => {
+                for warning in scan.warnings {
+                    self.push_log_line(format!("WARN {warning}"));
+                }
+                for entry in scan.entries {
+                    if seen.insert(entry.autosave_path.clone()) {
+                        self.recovery_candidates.push(RecoveryCandidate {
+                            path: entry.autosave_path,
+                            modified: std::time::UNIX_EPOCH
+                                + std::time::Duration::from_secs(entry.modified_unix_secs),
+                        });
+                    }
+                }
+            }
+            Err(err) => self.notify_error(format!("Crash recovery scan failed: {err}")),
         }
     }
 
@@ -3599,6 +3588,160 @@ impl EditorApp {
         Ok(())
     }
 
+    fn apply_autosave_preferences(&mut self) {
+        let applied = self.shell.applied_settings();
+        let requested = applied.paths.autosave_dir.clone();
+        let mut cfg = resolve_autosave_config(applied);
+        if cfg.autosave_dir != self.autosave_cfg.autosave_dir
+            && (self.previous_session_unclean.is_some()
+                || self.session_lock.is_some()
+                || self.second_sub_session_lock.is_some()
+                || self.autosave_worker.is_some())
+        {
+            let old = &self.autosave_cfg.autosave_dir;
+            let same_directory = fs::canonicalize(old)
+                .is_ok_and(|a| fs::canonicalize(&cfg.autosave_dir).is_ok_and(|b| a == b));
+            if same_directory {
+                // Keep the worker and locks under the original spelling.
+                cfg.autosave_dir.clone_from(old);
+                self.applied_autosave_dir_preference = requested;
+            } else if let Err(error) = self.claim_autosave_directory(&cfg.autosave_dir) {
+                cfg.autosave_dir.clone_from(&self.autosave_cfg.autosave_dir);
+                self.shell
+                    .settings
+                    .paths
+                    .autosave_dir
+                    .clone_from(&self.applied_autosave_dir_preference);
+                self.shell.rebase_open_preferences_session();
+                self.notify_error(self.fmt_msg(
+                    "err-autosave-directory-unchanged",
+                    &[("error", &error)],
+                    &format!("Autosave folder unchanged: {error}"),
+                ));
+            } else {
+                self.applied_autosave_dir_preference = requested;
+            }
+        } else {
+            self.applied_autosave_dir_preference = requested;
+        }
+        self.autosave_cfg = cfg;
+        self.shell.file_menu.autosave_dir = Some(self.autosave_cfg.autosave_dir.clone());
+    }
+
+    fn claim_autosave_directory(&mut self, target: &Path) -> Result<(), String> {
+        if self.has_unsaved_changes()
+            || self.shell.dialogue_timing.is_dirty()
+            || self.capture_recovery_draft(false).is_some()
+            || self.capture_recovery_draft(true).is_some()
+        {
+            return Err(self.fmt_msg(
+                "err-autosave-directory-unsaved",
+                &[],
+                "Save the pending subtitle edits before changing the autosave folder.",
+            ));
+        }
+
+        // This is not startup recovery. Never consume another directory's recovery evidence
+        // or let a new worker prune its existing snapshots under a reused document stem.
+        let occupied = || {
+            self.fmt_msg(
+                "err-autosave-directory-occupied",
+                &[],
+                "Choose another folder. The selected folder already has autosave history or an editor session.",
+            )
+        };
+        fs::create_dir_all(target).map_err(|err| err.to_string())?;
+        for entry in fs::read_dir(target).map_err(|err| err.to_string())? {
+            let name = entry.map_err(|err| err.to_string())?.file_name();
+            let name = name.to_string_lossy();
+            let marker = name.to_ascii_lowercase();
+            if marker.ends_with(".session.lock")
+                || (marker.starts_with(".hlouis_session.")
+                    && Path::new(&marker)
+                        .extension()
+                        .is_some_and(|ext| ext == "lock"))
+                || recovery::is_recoverable_autosave_or_crash_filename(&name)
+            {
+                return Err(occupied());
+            }
+        }
+        let sentinel = recovery::SessionSentinel::new(target);
+        if !sentinel
+            .try_claim_absent_lock()
+            .map_err(|err| err.to_string())?
+        {
+            return Err(occupied());
+        }
+
+        let locks = (|| {
+            let fallback = Path::new(&self.shell.script_name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&self.shell.script_name);
+            let main = autosave::SessionLock::acquire_for_path(
+                target,
+                self.current_path.as_deref(),
+                fallback,
+            )
+            .map_err(|err| err.to_string())?
+            .0;
+            let second = self
+                .second_sub
+                .as_ref()
+                .and_then(|sec| sec.path.as_deref())
+                .map(|path| {
+                    let stem = autosave::namespaced_second_sub_stem(Some(path), "second_sub");
+                    autosave::SessionLock::acquire(target, &stem).map(|(lock, _)| lock)
+                })
+                .transpose()
+                .map_err(|err| err.to_string())?;
+
+            // The existing settings writer orders older queued requests before this barrier.
+            // Do not retire A or allow another edit to autosave in B until the atomic write
+            // has succeeded. Both folders are protected while the writer publishes B.
+            if let Some(path) = self.settings_path.as_deref()
+                && let Err(err) =
+                    self.ui_state_persist
+                        .save(path, self.shell.applied_settings(), true)
+            {
+                let err = err.to_string();
+                return Err(self.fmt_msg(
+                    "err-autosave-directory-settings-write",
+                    &[("error", &err)],
+                    &format!("Could not save the new autosave folder in settings: {err}"),
+                ));
+            }
+            Ok::<_, String>((main, second))
+        })();
+        let (main, second) = match locks {
+            Ok(locks) => locks,
+            Err(err) => {
+                if let Err(cleanup) = sentinel.mark_clean_shutdown() {
+                    self.push_log_line(format!("ERROR new autosave sentinel rollback: {cleanup}"));
+                }
+                return Err(err);
+            }
+        };
+
+        // Drain A while it still has its own sentinel and locks. Its snapshots are preserved;
+        // only markers owned by this process are released after B has claimed ownership.
+        self.shutdown_autosave_worker();
+        let old_sentinel = recovery::SessionSentinel::new(&self.autosave_cfg.autosave_dir);
+        if let Err(err) = old_sentinel.mark_clean_shutdown() {
+            self.push_log_line(format!("ERROR previous autosave sentinel cleanup: {err}"));
+        }
+        self.session_lock = Some(main);
+        self.second_sub_session_lock = second;
+        self.second_sub_lock_had_stale = false;
+        self.open_in_other_window_notice = None;
+        self.previous_session_unclean = Some(false);
+        self.protected_autosave_draft = [None; 2];
+        self.autosave_consecutive_errors = 0;
+        self.autosave_backoff_until_ns = 0;
+        self.last_autosave_error_notice = None;
+        Ok(())
+    }
+
     /// Applies preference settings to live runtime state without overwriting UI session layout or
     /// custom hotkeys (`#60`, called on `"app/prefs/applied"`).
     pub fn apply_prefs_to_shell(&mut self) {
@@ -3637,8 +3780,7 @@ impl EditorApp {
         }
         self.shell.file_menu.max_recent_files =
             self.shell.settings.general.clamped_max_recent_files();
-        self.autosave_cfg = resolve_autosave_config(self.shell.applied_settings());
-        self.shell.file_menu.autosave_dir = Some(self.autosave_cfg.autosave_dir.clone());
+        self.apply_autosave_preferences();
         self.init_style_catalog_storage_dir();
         let sc = &self.shell.settings.spellcheck;
         self.shell.editbox.spellcheck_enabled = sc.enabled;
@@ -8184,6 +8326,7 @@ impl EditorApp {
                 }
                 self.pending_lossy_continuation = None;
                 self.pending_lossy_microdvd_fps = None;
+                self.pending_lossy_non_ass_opt_out = false;
                 self.pending_non_ass_continuation = None;
                 self.shell.file_menu.pending_unsaved_action = None;
                 self.pending_second_sub_action = None;
@@ -8196,6 +8339,7 @@ impl EditorApp {
                 let prompt = self.shell.dialogs.lossy_encoding_prompt.clone();
                 let continuation = self.pending_lossy_continuation.take();
                 let microdvd_fps = self.pending_lossy_microdvd_fps.take();
+                let non_ass_opt_out = std::mem::take(&mut self.pending_lossy_non_ass_opt_out);
                 self.shell.dialogs.lossy_encoding_prompt.clear();
                 if self.shell.dialogs.open == Some(ActiveDialog::LossyEncodingPrompt) {
                     self.shell.dialogs.open = None;
@@ -8244,6 +8388,7 @@ impl EditorApp {
                     self.shell.file_menu.pending_unsaved_action = None;
                     return Err(e);
                 }
+                self.shell.file_menu.suppress_non_ass_save_notice |= non_ass_opt_out;
                 if let Some(cont) = continuation {
                     let second_saved = prompt.target == dialogs_model::LossyEncodingTarget::Second;
                     self.continue_after_non_ass_save(cont, second_saved, ctx)?;
@@ -8310,6 +8455,40 @@ impl EditorApp {
         }
         Ok(())
     }
+}
+
+fn orphan_recovery_snapshot_is_eligible(
+    name: &str,
+    unclean_session: bool,
+    locks: &mut autosave::RecoveryLockIndex,
+) -> bool {
+    if !recovery::is_recoverable_autosave_or_crash_filename(name) {
+        return false;
+    }
+    let parsed = recover_stem_and_pid(name);
+    if let Some((_, _, Some(pid))) = parsed
+        && (pid == std::process::id() || autosave::is_process_alive(pid, None))
+    {
+        return false;
+    }
+    if let Some((_, stem, _)) = parsed {
+        match locks.status_for_stem(stem) {
+            autosave::LockStatus::Live { .. } => return false,
+            autosave::LockStatus::Stale => return true,
+            autosave::LockStatus::Absent => {}
+        }
+    }
+    unclean_session
+        || autosave::is_crash_recovery_filename(name)
+        || (is_second_sub_autosave_filename(name)
+            && matches!(
+                parsed,
+                Some((_, stem, Some(pid)))
+                    if (stem.eq_ignore_ascii_case("untitled.second")
+                        || stem.eq_ignore_ascii_case("second_sub.second"))
+                        && pid != std::process::id()
+                        && !autosave::is_process_alive(pid, None)
+            ))
 }
 
 #[inline]
@@ -10140,6 +10319,228 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
         );
     }
 
+    fn w23_autosave_directory_test_app(root: &Path) -> EditorApp {
+        let a = root.join("A");
+        let mut app = EditorApp::new_without_demo_media(EditorApp::default_untitled_script());
+        app.shell.settings.paths.autosave_dir = a.to_string_lossy().into_owned();
+        app.shell.settings.paths.autobackup_dir =
+            root.join("backup").to_string_lossy().into_owned();
+        app.shell.settings.paths.styles_catalog_dir =
+            root.join("catalog").to_string_lossy().into_owned();
+        app.shell.settings.general.language = "en_US".to_owned();
+        app.apply_settings_to_shell();
+        app.settings_path = Some(root.join("prefs.json"));
+        assert!(!app.begin_session_sentinel());
+        app
+    }
+
+    fn w23_click_autosave_directory_apply(app: &mut EditorApp, path: &Path) {
+        // The Preferences Apply button rebases its session before sending this command.
+        app.shell.dialogs.open = Some(ActiveDialog::Preferences);
+        app.shell.settings.paths.autosave_dir = path.to_string_lossy().into_owned();
+        app.shell
+            .prefs_dialog
+            .apply_session(&app.shell.settings, &app.shell.commands);
+        app.execute_command("app/prefs/applied")
+            .expect("apply preferences");
+    }
+
+    fn w23_apply_autosave_directory(app: &mut EditorApp, path: &Path) {
+        w23_click_autosave_directory_apply(app, path);
+        app.flush_ui_state_save();
+    }
+
+    fn w23_read_autosave_directory_preference(root: &Path) -> String {
+        let raw = fs::read_to_string(root.join("prefs.json")).expect("prefs saved");
+        AppSettings::load_json(&raw)
+            .expect("settings")
+            .paths
+            .autosave_dir
+    }
+
+    #[test]
+    fn w23_autosave_directory_transfers_both_locks_and_sentinel_on_preferences_apply() {
+        let root = tempfile::tempdir().expect("sandbox");
+        let a = root.path().join("A");
+        let b = root.path().join("B");
+        let mut app = w23_autosave_directory_test_app(root.path());
+        let main = root.path().join("main.ass");
+        let second = root.path().join("second.ass");
+        let sample = ass_core::serialize_ass_bytes(&EditorApp::default_untitled_script());
+        fs::write(&main, &sample).unwrap();
+        fs::write(&second, &sample).unwrap();
+        app.open_file(&main).unwrap();
+        app.open_second_subtitle(&second).unwrap();
+        app.ensure_autosave_worker().unwrap();
+        let snapshot = a.join("old.AUTOSAVE.20261215-110000.ass");
+        fs::write(&snapshot, &sample).unwrap();
+        let main_marker = format!(
+            "{}.session.lock",
+            app.session_lock.as_ref().unwrap().autosave_stem()
+        );
+        let second_marker = format!(
+            "{}.session.lock",
+            app.second_sub_session_lock
+                .as_ref()
+                .unwrap()
+                .autosave_stem()
+        );
+        let sentinel = ".hlouis_session.lock";
+
+        // A different spelling of A must not release and recreate its ownership markers.
+        let alias_parent = root.path().join("path-segment");
+        fs::create_dir(&alias_parent).unwrap();
+        w23_apply_autosave_directory(&mut app, &alias_parent.join("..").join("A"));
+        assert_eq!(app.autosave_cfg.autosave_dir, a);
+        assert_eq!(app.autosave_worker_dir.as_deref(), Some(a.as_path()));
+        for marker in [main_marker.as_str(), second_marker.as_str(), sentinel] {
+            assert!(a.join(marker).is_file(), "{marker}");
+        }
+
+        app.ui_state_persist
+            .save(
+                app.settings_path.as_deref().unwrap(),
+                &app.shell.settings,
+                false,
+            )
+            .expect("enqueue older A preferences");
+        w23_click_autosave_directory_apply(&mut app, &b);
+        assert!(app.notice.is_none(), "{:?}", app.notice);
+        assert_eq!(app.autosave_cfg.autosave_dir, b);
+        assert_eq!(
+            app.shell.file_menu.autosave_dir.as_deref(),
+            Some(b.as_path())
+        );
+        assert_eq!(
+            w23_read_autosave_directory_preference(root.path()),
+            b.to_string_lossy()
+        );
+        assert!(app.autosave_worker_dir.is_none());
+        for marker in [main_marker.as_str(), second_marker.as_str(), sentinel] {
+            assert!(!a.join(marker).exists(), "old marker {marker}");
+            assert!(b.join(marker).is_file(), "new marker {marker}");
+        }
+        assert_eq!(fs::read(&snapshot).unwrap(), sample);
+
+        app.ensure_autosave_worker().unwrap();
+        assert_eq!(app.autosave_worker_dir.as_deref(), Some(b.as_path()));
+        app.shutdown_autosave_worker();
+        app.mark_clean_shutdown();
+        drop(app);
+
+        let mut restarted = EditorApp::new_without_demo_media(EditorApp::default_untitled_script());
+        restarted
+            .load_settings(&root.path().join("prefs.json"))
+            .unwrap();
+        assert_eq!(restarted.autosave_cfg.autosave_dir, b);
+        assert!(!restarted.begin_session_sentinel(), "clean shutdown in B");
+        assert!(b.join(sentinel).is_file());
+        restarted.mark_clean_shutdown();
+        assert_eq!(fs::read(&snapshot).unwrap(), sample);
+    }
+
+    #[test]
+    fn w23_autosave_directory_rejects_dirty_changes_without_persisting_target() {
+        let root = tempfile::tempdir().expect("sandbox");
+        let a = root.path().join("A");
+        let b = root.path().join("B");
+        let mut app = w23_autosave_directory_test_app(root.path());
+        app.acquire_session_lock_for_current_doc();
+        app.ensure_autosave_worker().unwrap();
+        app.shell.doc.mark_recovered_dirty();
+
+        w23_apply_autosave_directory(&mut app, &b);
+        assert!(app.notice.as_deref().unwrap().contains("Save the pending"));
+        assert_eq!(app.autosave_cfg.autosave_dir, a);
+        assert_eq!(app.autosave_worker_dir.as_deref(), Some(a.as_path()));
+        assert_eq!(
+            app.shell.file_menu.autosave_dir.as_deref(),
+            Some(a.as_path())
+        );
+        assert_eq!(
+            w23_read_autosave_directory_preference(root.path()),
+            a.to_string_lossy()
+        );
+        assert!(a.join(".hlouis_session.lock").is_file());
+        assert!(!b.exists());
+        assert!(app.shell.doc.is_dirty());
+    }
+
+    #[test]
+    fn w23_autosave_directory_keeps_a_when_settings_publish_fails() {
+        let root = tempfile::tempdir().expect("sandbox");
+        let a = root.path().join("A");
+        let b = root.path().join("B");
+        let mut app = w23_autosave_directory_test_app(root.path());
+        app.acquire_session_lock_for_current_doc();
+        app.ensure_autosave_worker().unwrap();
+        app.flush_ui_state_save();
+        let settings_path = root.path().join("prefs.json");
+        let previous_settings = fs::read(&settings_path).unwrap();
+        // Force the normal settings writer to fail without races or changes to filesystem ACLs.
+        let blocker = root.path().join("prefs.json.lock");
+        fs::remove_file(&blocker).unwrap();
+        fs::create_dir(&blocker).unwrap();
+        let before_recent = app.shell.settings.general.clamped_max_recent_files();
+        app.shell.settings.general.max_recent_files += 1;
+
+        w23_click_autosave_directory_apply(&mut app, &b);
+        assert!(
+            app.notice
+                .as_deref()
+                .unwrap()
+                .contains("Could not save the new autosave folder")
+        );
+        assert_eq!(app.autosave_cfg.autosave_dir, a);
+        assert_eq!(app.autosave_worker_dir.as_deref(), Some(a.as_path()));
+        assert!(a.join(".hlouis_session.lock").is_file());
+        assert!(!b.join(".hlouis_session.lock").exists());
+        assert_eq!(fs::read(settings_path).unwrap(), previous_settings);
+        assert_eq!(app.shell.settings.paths.autosave_dir, a.to_string_lossy());
+        assert_eq!(
+            app.shell
+                .applied_settings()
+                .general
+                .clamped_max_recent_files(),
+            before_recent + 1
+        );
+    }
+
+    #[test]
+    fn w23_autosave_directory_rejects_stale_markers_and_clean_history_unchanged() {
+        let root = tempfile::tempdir().expect("sandbox");
+        let a = root.path().join("A");
+        let b = root.path().join("B used before");
+        let mut app = w23_autosave_directory_test_app(root.path());
+        let stale = b.join(".hlouis_session.lock");
+        let snap = b.join("previous.AUTOSAVE.20261215-110000.ass");
+        fs::create_dir(&b).unwrap();
+        fs::write(&stale, "previous session marker").unwrap();
+        fs::write(&snap, b"snapshot sentinel bytes").unwrap();
+
+        w23_apply_autosave_directory(&mut app, &b);
+        assert!(app.notice.as_deref().unwrap().contains("autosave history"));
+        assert_eq!(
+            fs::read_to_string(&stale).unwrap(),
+            "previous session marker"
+        );
+        assert_eq!(fs::read(&snap).unwrap(), b"snapshot sentinel bytes");
+        assert_eq!(fs::read_dir(&b).unwrap().count(), 2);
+        assert_eq!(app.autosave_cfg.autosave_dir, a);
+        assert_eq!(
+            w23_read_autosave_directory_preference(root.path()),
+            a.to_string_lossy()
+        );
+
+        // Even if the old session was clean, applying a new worker must not prune its history.
+        fs::remove_file(stale).unwrap();
+        w23_apply_autosave_directory(&mut app, &b);
+        assert!(app.notice.as_deref().unwrap().contains("autosave history"));
+        assert_eq!(app.autosave_cfg.autosave_dir, a);
+        assert_eq!(fs::read(&snap).unwrap(), b"snapshot sentinel bytes");
+        assert_eq!(fs::read_dir(&b).unwrap().count(), 1);
+    }
+
     #[test]
     fn w14_max_recent_files_detached_video_and_per_file_cap() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -11609,6 +12010,69 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
     }
 
     #[test]
+    fn w23_show_original_refreshes_after_file_open_reuses_document_slot() {
+        struct OpenPath(Option<PathBuf>);
+        impl media::FileDialogs for OpenPath {
+            fn pick_file(&mut self, kind: media::PickKind) -> Option<PathBuf> {
+                assert_eq!(kind, media::PickKind::Subtitles);
+                self.0.take()
+            }
+            fn pick_save(&mut self, _suggested: &str) -> Option<PathBuf> {
+                None
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = dir.path().join("first.ass");
+        let second = dir.path().join("second.ass");
+        let second_source = "Dialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,B second\n";
+        let a = W19_ASS.replace(",,Line\n", ",,A original\n");
+        let b = W19_ASS.replace(",,Line\n", ",,B original\n") + second_source;
+        fs::write(&first, a).expect("write first ASS");
+        fs::write(&second, &b).expect("write second ASS");
+        let mut app = w19_app(dir.path());
+        // Start with A before the first paint, as when launching with an ASS file.
+        // This captures a real A snapshot without depending on Untitled's blank row.
+        app.open_file(&first).expect("open first ASS on startup");
+        assert_eq!(app.current_path.as_ref(), Some(&first));
+        app.shell.editbox.show_original = true;
+        w19_frame(&mut app);
+        assert_eq!(app.shell.editbox.original_snapshot, "A original");
+        let doc_id = app.shell.doc.instance_id();
+        let revision = app.shell.doc.revision();
+        let non_text_revision = app.shell.doc.non_text_revision();
+        let script_slot = std::ptr::from_ref(app.shell.doc.script()).addr();
+        assert_eq!(app.shell.doc.active_line(), Some(0));
+
+        app.file_dialogs = Some(Box::new(OpenPath(Some(second.clone()))));
+        app.execute_command("subtitle/open").expect("File Open");
+        // Drain the native-picker command, then paint the newly installed document.
+        w19_frame(&mut app);
+        w19_frame(&mut app);
+        assert_eq!(app.current_path.as_ref(), Some(&second));
+        assert_eq!(app.shell.doc.active_line(), Some(0));
+        assert_eq!(app.shell.doc.revision(), revision);
+        assert_eq!(app.shell.doc.non_text_revision(), non_text_revision);
+        assert_ne!(app.shell.doc.instance_id(), doc_id);
+        assert_eq!(
+            std::ptr::from_ref(app.shell.doc.script()).addr(),
+            script_slot
+        );
+        assert!(app.shell.editbox.show_original);
+        assert_eq!(app.shell.editbox.text_buf, "B original");
+        assert_eq!(app.shell.editbox.original_snapshot, "B original");
+
+        w19_make_dirty(&mut app, "B edited");
+        w19_frame(&mut app);
+        assert_eq!(app.shell.editbox.text_buf, "B edited");
+        assert_eq!(app.shell.editbox.original_snapshot, "B original");
+        app.shell.doc.set_selection(Some(1), &[1]);
+        w19_frame(&mut app);
+        assert_eq!(app.shell.editbox.original_snapshot, "B second");
+        assert_eq!(fs::read_to_string(second).expect("read second ASS"), b);
+    }
+
+    #[test]
     fn w19_video_offsets_follow_replaced_document_at_same_row_and_revision() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("old.ass");
@@ -12174,17 +12638,12 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
         w19_answer_second_prompt(&mut app, "Save");
         assert!(!dest.exists());
         assert!(app.has_unsaved_changes());
-        let Some(ui_shell::file_menu_state::FileModal::NonAssSaveNotice {
-            dest: path,
-            encoding,
-            is_second,
-            microdvd_fps,
-        }) = app.shell.file_menu.modal.take()
+        let Some(ui_shell::file_menu_state::FileModal::NonAssSaveNotice(request)) =
+            app.shell.file_menu.modal.take()
         else {
             panic!("expected the non-ASS notice before saving");
         };
-        app.shell.file_menu.confirmed_non_ass_save =
-            Some((path, encoding, is_second, microdvd_fps));
+        app.shell.file_menu.confirmed_non_ass_save = Some(request);
         file_menu::run_file_menu_host_command(
             &mut app,
             "file/non_ass_save_confirmed",
@@ -12228,7 +12687,12 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
         assert!(!app.save_or_save_as().expect("notice again"));
         app.shell.file_menu.modal = None;
         app.shell.file_menu.confirmed_non_ass_save =
-            Some((srt.clone(), "UTF-8".to_owned(), false, None));
+            Some(ui_shell::file_menu_state::NonAssSaveRequest::new(
+                srt.clone(),
+                "UTF-8".to_owned(),
+                false,
+                None,
+            ));
         file_menu::run_file_menu_host_command(&mut app, "file/non_ass_save_confirmed", &ctx)
             .expect("save srt");
         let text = fs::read_to_string(&srt).expect("srt");
@@ -12237,6 +12701,122 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
             "{text}"
         );
         assert!(!app.close_confirmed, "a cancelled exit must stay cancelled");
+    }
+
+    fn w23_confirm_non_ass_warning(
+        app: &mut EditorApp,
+        dest: &Path,
+        encoding: &str,
+        dont_show_again: bool,
+    ) -> Result<(), AppError> {
+        use ui_shell::file_menu_state::NonAssSaveRequest;
+        app.shell.file_menu.confirmed_non_ass_save = Some(NonAssSaveRequest {
+            dont_show_again,
+            ..NonAssSaveRequest::new(dest.to_path_buf(), encoding.to_owned(), false, None)
+        });
+        file_menu::run_file_menu_host_command(
+            app,
+            "file/non_ass_save_confirmed",
+            &egui::Context::default(),
+        )
+    }
+
+    fn w23_assert_non_ass_warning_preference(app: &mut EditorApp, suppressed: bool) {
+        assert_eq!(app.shell.file_menu.suppress_non_ass_save_notice, suppressed);
+        app.snapshot_ui_state_into_settings();
+        assert_eq!(
+            app.shell
+                .settings
+                .unknown_bool("suppress_non_ass_save_notice"),
+            suppressed.then_some(true),
+        );
+    }
+
+    #[test]
+    fn w23_non_ass_warning_write_failure_does_not_apply_opt_out() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let broken = dir.path().join("blocked.srt");
+        fs::create_dir(&broken).unwrap();
+        let sentinel = broken.join("untouched.txt");
+        fs::write(&sentinel, "keep").unwrap();
+        let mut app = w19_app(dir.path());
+        w19_make_dirty(&mut app, "QA ordinary failure");
+
+        assert!(w23_confirm_non_ass_warning(&mut app, &broken, "UTF-8", true).is_err());
+        w23_assert_non_ass_warning_preference(&mut app, false);
+        assert_eq!(fs::read_to_string(sentinel).unwrap(), "keep");
+        assert!(app.shell.doc.is_dirty());
+
+        let next = dir.path().join("next.srt");
+        app.file_dialogs = Some(Box::new(W19SaveDialogs(VecDeque::from([next.clone()]))));
+        assert!(!app.save_or_save_as().unwrap());
+        assert!(matches!(
+            app.shell.file_menu.modal,
+            Some(ui_shell::file_menu_state::FileModal::NonAssSaveNotice(_))
+        ));
+        assert!(!next.exists());
+    }
+
+    #[test]
+    fn w23_non_ass_warning_applies_only_the_choice_of_a_successful_save() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut app = w19_app(dir.path());
+        w19_make_dirty(&mut app, "QA successful save");
+        for checked in [false, true] {
+            let dest = dir.path().join(format!("choice-{checked}.srt"));
+            w23_confirm_non_ass_warning(&mut app, &dest, "UTF-8", checked).unwrap();
+            assert!(
+                fs::read_to_string(dest)
+                    .unwrap()
+                    .contains("QA successful save")
+            );
+            w23_assert_non_ass_warning_preference(&mut app, checked);
+        }
+    }
+
+    #[test]
+    fn w23_non_ass_warning_utf8_retry_respects_success_failure_and_cancel() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (retry, block_retry) in [(false, false), (true, true), (true, false)] {
+            let dest = dir
+                .path()
+                .join(format!("encoding-{retry}-{block_retry}.srt"));
+            let mut app = w19_app(dir.path());
+            let text = "QA Unicode \u{1ec7}";
+            w19_make_dirty(&mut app, text);
+            assert!(matches!(
+                w23_confirm_non_ass_warning(&mut app, &dest, "Windows-1252", true),
+                Err(AppError::UnmappableEncoding { .. })
+            ));
+            assert!(!dest.exists());
+            w23_assert_non_ass_warning_preference(&mut app, false);
+
+            if block_retry {
+                fs::create_dir(&dest).unwrap();
+            }
+            let command = if retry {
+                "dialog/lossy_encoding/save_utf8"
+            } else {
+                "dialog/lossy_encoding/cancel"
+            };
+            assert_eq!(
+                app.handle_lossy_encoding_command(command, None).is_err(),
+                block_retry
+            );
+            let saved = retry && !block_retry;
+            w23_assert_non_ass_warning_preference(&mut app, saved);
+            if saved {
+                assert!(fs::read_to_string(dest).unwrap().contains(text));
+            } else {
+                assert!(!dest.is_file());
+                assert!(app.shell.doc.is_dirty());
+            }
+            assert!(!app.pending_lossy_non_ass_opt_out);
+            assert_eq!(
+                app.shell.dialogs.lossy_encoding_prompt,
+                dialogs_model::LossyEncodingPromptState::default()
+            );
+        }
     }
 
     #[test]
@@ -12406,6 +12986,124 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
             app.shell.karaoke.as_ref().expect("kara").is_dirty(),
             "live karaoke must stay dirty"
         );
+    }
+
+    fn w23_core02_assert_direct_warning(app: &mut EditorApp, folder: &Path, stem: &str) {
+        let name = format!("{stem}.AUTOSAVE.1700000080000-00000002.ass");
+        let path = folder.join(&name);
+        // An incomplete UTF-16 code unit pair, as in a truncated snapshot.
+        let truncated = [0xff, 0xfe, 0x00, 0xd8];
+        fs::write(&path, truncated).expect("write truncated snapshot fixture");
+        app.check_crash_recovery();
+        assert!(
+            app.shell
+                .ring_log
+                .snapshot_filtered(log_window::LogLevel::Warn, "", "")
+                .iter()
+                .any(|record| record.message.contains("skipped corrupt autosave")
+                    && record.message.contains(&name))
+        );
+        assert_eq!(
+            fs::read(path).expect("truncated fixture retained"),
+            truncated
+        );
+    }
+
+    #[test]
+    fn w23_core02_preserves_direct_orphan_owner_gates_and_recovery_order() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut app = w19_app(temp.path());
+        let autosaves = app.autosave_cfg.autosave_dir.clone();
+        fs::create_dir_all(&autosaves).expect("create isolated autosave dir");
+        let source = temp.path().join("current.ass");
+        let time = |s| std::time::UNIX_EPOCH + std::time::Duration::from_secs(s);
+        let write = |path: &Path, text: &str, seconds| {
+            fs::write(path, text).expect("write fixture");
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .expect("open fixture for mtime")
+                .set_modified(time(seconds))
+                .expect("set distinct modification time");
+        };
+        write(&source, W19_ASS, 1_700_000_000);
+        app.open_file(&source).expect("open source document");
+
+        let main_stem = autosave::namespaced_doc_stem(Some(&source), "current");
+        let current = format!("{main_stem}.AUTOSAVE.1700000010000-00000001.ass");
+        let legacy = "legacy.2023-11-14-22-13-40.AUTOSAVE.ass";
+        let panic = "panic-1700000030000-CRASH-RECOVERY.ass";
+        let stale = "second.0011223344556677.second.2023-11-14-22-14-00.AUTOSAVE.ass";
+        let untitled = "untitled.second.p999999999-1.AUTOSAVE.1700000050000-00000001.ass";
+        let live = "live.AUTOSAVE.1700000060000-00000001.ass";
+        let own = format!(
+            "own.p{}-1.AUTOSAVE.1700000070000-00000001.ass",
+            std::process::id()
+        );
+        let fixtures = [
+            current.as_str(),
+            legacy,
+            panic,
+            stale,
+            untitled,
+            live,
+            own.as_str(),
+            "ordinary.ass",
+        ];
+        for (i, name) in fixtures.iter().enumerate() {
+            write(
+                &autosaves.join(name),
+                W19_ASS,
+                1_700_000_010 + i as u64 * 10,
+            );
+        }
+        autosave::write_lock_file(
+            &autosaves.join(format!("live.p{}-1.session.lock", std::process::id())),
+        )
+        .expect("active secondary-session marker");
+        fs::write(
+            autosaves.join("second.0011223344556677.second.session.lock"),
+            "pid=999999999\nstart_time=1\nts=1\n",
+        )
+        .expect("dead-session marker");
+
+        let listed = |app: &EditorApp| {
+            app.recovery_candidates
+                .iter()
+                .map(|entry| {
+                    entry
+                        .path
+                        .file_name()
+                        .expect("name")
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect::<Vec<_>>()
+        };
+        app.previous_session_unclean = Some(false);
+        assert_eq!(app.check_crash_recovery(), 4);
+        assert_eq!(
+            listed(&app),
+            [current.as_str(), untitled, stale, panic].map(str::to_owned)
+        );
+        app.previous_session_unclean = Some(true);
+        assert_eq!(app.check_crash_recovery(), 5);
+        assert_eq!(
+            listed(&app),
+            [current.as_str(), untitled, stale, panic, legacy].map(str::to_owned)
+        );
+        w23_core02_assert_direct_warning(&mut app, &autosaves, &main_stem);
+        assert_eq!(app.current_path.as_ref(), Some(&source));
+        assert_eq!(
+            fs::read_to_string(source).expect("source retained"),
+            W19_ASS
+        );
+        for name in fixtures {
+            assert_eq!(
+                fs::read_to_string(autosaves.join(name)).expect("fixture retained"),
+                W19_ASS
+            );
+        }
     }
 
     #[test]

@@ -1029,11 +1029,15 @@ impl CommandRegistry {
         }
     }
 
-    /// Looks up command metadata by Aegisub ID.
+    /// Looks up standalone command or dynamic menu route metadata by ID.
     #[inline]
     #[must_use]
     pub fn get(&self, id: &str) -> Option<&'static CommandMeta> {
-        commands_by_id().get(id).copied()
+        commands_by_id().get(id).copied().or_else(|| {
+            catalog::RECENT_TIMING_ROUTES
+                .iter()
+                .find(|meta| meta.id == id)
+        })
     }
 
     fn ensure_custom_bindings(&mut self) -> &mut BindingTables {
@@ -1984,6 +1988,23 @@ pub fn default_toolbars() -> Vec<ToolbarGroup> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recent_timing_routes_have_localized_metadata_but_are_not_shortcut_actions() {
+        let reg = CommandRegistry::new_default();
+        for id in ["video/timecodes/open/recent", "video/keyframes/open/recent"] {
+            let meta = reg
+                .get(id)
+                .expect("the selected menu row has a registered route");
+            for is_vi in [false, true] {
+                assert!(ftl_get(meta.ftl_name, is_vi).is_some_and(|s| !s.is_empty()));
+                assert!(ftl_get(meta.ftl_help, is_vi).is_some_and(|s| !s.is_empty()));
+            }
+            assert!(!COMMANDS.iter().any(|cmd| cmd.id == id));
+            // The shortcut importer uses the standalone map, not the metadata fallback.
+            assert!(!commands_by_id().contains_key(id));
+        }
+    }
 
     #[test]
     fn registry_lookup_fallback_conflicts_and_ftl_completeness() {

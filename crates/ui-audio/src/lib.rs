@@ -3292,12 +3292,14 @@ pub fn show_audio_panel_with_snap(
                 painter.extend(state.shapes_buf.drain(..));
             }
 
-            let can_escape = state.dragging.is_some()
-                || state.karaoke_dragging_boundary.is_some()
-                || state.second_sub_drag.is_some()
-                || timing
-                    .as_deref()
-                    .is_some_and(DialogueTimingController::is_dirty);
+            // This is a raw key read, not a widget event filtered by the modal.
+            let can_escape = ui.is_enabled()
+                && (state.dragging.is_some()
+                    || state.karaoke_dragging_boundary.is_some()
+                    || state.second_sub_drag.is_some()
+                    || timing
+                        .as_deref()
+                        .is_some_and(DialogueTimingController::is_dirty));
             let interact_pos = resp.interact_pointer_pos();
             let (esc_pressed, shift_held, ctrl_held, alt_held) =
                 if can_escape || interact_pos.is_some() {
@@ -5501,13 +5503,14 @@ pub fn show_audio_panel_with_snap(
         if kbar_resp.clicked() {
             kbar_resp.request_focus();
         }
-        let kara_active = kbar_resp.hovered()
-            || kbar_resp.has_focus()
-            || kbar_resp.clicked()
-            || canvas_hovered
-            || canvas_has_focus
-            || canvas_clicked;
-        if kbar_resp.has_focus() {
+        let kara_active = ui.is_enabled()
+            && (kbar_resp.hovered()
+                || kbar_resp.has_focus()
+                || kbar_resp.clicked()
+                || canvas_hovered
+                || canvas_has_focus
+                || canvas_clicked);
+        if kara_active && kbar_resp.has_focus() {
             ui.memory_mut(|m| {
                 m.set_focus_lock_filter(
                     kbar_resp.id,

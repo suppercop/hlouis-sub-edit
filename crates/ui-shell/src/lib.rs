@@ -339,7 +339,7 @@ pub struct AppShell {
     last_video_marker_key: Option<(u32, u64)>,
     last_video_marker_pb_key: Option<(u32, u64)>,
     pub snap_index: SnapIndex,
-    snap_index_key: Option<(u64, u64, usize, bool)>,
+    snap_index_key: Option<(u64, u64, u64, usize, bool)>,
     snap_index_epoch: u64,
     pub karaoke: Option<ui_audio::KaraokeTimingController>,
     karaoke_sync_key: Option<(usize, u64, u32, u32)>,
@@ -1522,10 +1522,11 @@ impl AppShell {
         self.last_video_marker_key = None;
     }
 
-    /// Lazily rebuilds [`Self::snap_index`] only when the script's non-text revision, keyframes,
+    /// Lazily rebuilds the snap index when the document, its non-text revision, keyframes,
     /// or timecodes change.
     pub fn ensure_snap_index(&mut self) {
         let key = (
+            self.doc.instance_id(),
             self.doc.non_text_revision(),
             self.snap_index_epoch,
             self.loaded_keyframes.len(),
@@ -4458,6 +4459,10 @@ impl AppShell {
                     rects.audio = Some(ar);
                     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(ar));
                     child.set_clip_rect(ar);
+                    if self.any_modal_open() {
+                        child.disable();
+                        child.set_opacity(ui.opacity());
+                    }
                     if self.audio.karaoke_mode && self.layout_state.mode.shows_audio() {
                         if let Some(active_idx) = self.doc.active_line() {
                             if let Some(ev) = self
@@ -4878,6 +4883,10 @@ impl AppShell {
                     rects.grid = Some(gr);
                     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(gr));
                     child.set_clip_rect(gr);
+                    if self.any_modal_open() {
+                        child.disable();
+                        child.set_opacity(ui.opacity());
+                    }
                     let vid_cs = self.playback.as_ref().and_then(|pb| {
                         u64::try_from(pb.current_time_ms().max(0))
                             .ok()

@@ -618,6 +618,8 @@ pub struct SubtitleGridState {
     /// Spell-check underlines (byte ranges relative to each row's display text).
     pub spell: GridSpell,
     pub filter: GridFilter,
+    /// Timing revision represented by the Quick Filter mask when filtering by overlaps.
+    filter_timing_rev: u64,
     /// Bitmask of optional columns that contain at least one non-default value across the script
     /// (bit 0 = Layer, 1 = Effect, 2 = `MarginL`, 3 = `MarginR`, 4 = `MarginV`, 5 = Actor).
     non_default_cols: u8,
@@ -765,6 +767,7 @@ impl Default for SubtitleGridState {
             style_interner: Vec::with_capacity(16),
             old_text_buf: String::with_capacity(128),
             old_markers_buf: InlineMarkers::default(),
+            filter_timing_rev: 0,
             filter_scratch: String::with_capacity(128),
             context_menu_row: None,
             context_menu_anchor_pos: None,
@@ -1546,11 +1549,12 @@ impl SubtitleGridState {
         }
         self.filter_scratch = scratch;
         self.model.set_filter_mask(Some(mask));
+        self.filter_timing_rev = self.model.timing_rev();
     }
 
-    /// Incrementally updates a single row's visibility inside an active quick filter in O(1)/O(log V)
-    /// without rescanning the full script. Falls back to [`Self::apply_quick_filter_with_text_override`]
-    /// if no filter mask is currently installed.
+    /// Incrementally updates a single row's visibility inside an active quick filter in O(1)/O(log V).
+    /// A missing mask or changed overlap timings require a full scan via [`Self::apply_quick_filter_with_text_override`]
+    /// to reevaluate all rows affected by the timing change.
     pub fn update_quick_filter_row(
         &mut self,
         script: &ScriptFile,
@@ -1561,7 +1565,11 @@ impl SubtitleGridState {
             self.model.clear_filter();
             return false;
         }
-        if !self.model.has_filter_mask() {
+        // A single timing edit can change whether other rows overlap, even when
+        // the edited row still overlaps something. Refresh once for the new revision.
+        if !self.model.has_filter_mask()
+            || (self.filter.overlaps_only && self.filter_timing_rev != self.model.timing_rev())
+        {
             self.apply_quick_filter_with_text_override(script, text_override.map(|t| (row_idx, t)));
             return true;
         }

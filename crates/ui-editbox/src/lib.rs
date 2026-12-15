@@ -739,7 +739,8 @@ pub struct EditBoxState {
     cached_event: Option<AssEvent>,
     cached_event_key: Option<(u64, usize)>,
     cached_doc_rev: Option<u64>,
-    cached_script_addr: Option<usize>,
+    // The shell reuses inline storage when it installs a new document.
+    cached_doc_instance_id: Option<u64>,
     cached_tc_sig: Option<u64>,
     layer_edited_since_focus: bool,
     margin_l_edited_since_focus: bool,
@@ -916,7 +917,7 @@ impl Default for EditBoxState {
             cached_event: None,
             cached_event_key: None,
             cached_doc_rev: None,
-            cached_script_addr: None,
+            cached_doc_instance_id: None,
             cached_tc_sig: None,
             layer_edited_since_focus: false,
             margin_l_edited_since_focus: false,
@@ -1449,11 +1450,11 @@ impl EditBoxState {
         idx: usize,
         doc_rev: u64,
         non_text_rev: u64,
-        script_addr: usize,
+        doc_instance_id: u64,
         tc_sig: u64,
     ) -> bool {
         if self.active_line != Some(idx)
-            || self.cached_script_addr != Some(script_addr)
+            || self.cached_doc_instance_id != Some(doc_instance_id)
             || self.cached_event_key != Some((non_text_rev, idx))
             || self.cached_event.is_none()
         {
@@ -1493,12 +1494,12 @@ impl EditBoxState {
         let active = doc.active_line();
         let doc_rev = doc.revision();
         let non_text_rev = doc.non_text_revision();
-        let script_addr = std::ptr::from_ref(doc.script()).addr();
+        let doc_instance_id = doc.instance_id();
         let tc_sig = timecodes_sig(timecodes);
 
         if self.active_line == active
             && self.cached_doc_rev == Some(doc_rev)
-            && self.cached_script_addr == Some(script_addr)
+            && self.cached_doc_instance_id == Some(doc_instance_id)
             && self.cached_tc_sig == Some(tc_sig)
         {
             return;
@@ -1514,7 +1515,7 @@ impl EditBoxState {
             self.cached_event = None;
             self.cached_event_key = None;
             self.cached_doc_rev = Some(doc_rev);
-            self.cached_script_addr = Some(script_addr);
+            self.cached_doc_instance_id = Some(doc_instance_id);
             self.cached_tc_sig = Some(tc_sig);
             self.pending_external_cursor_sync = false;
             self.clear_line_buffers();
@@ -1527,17 +1528,19 @@ impl EditBoxState {
             idx,
             doc_rev,
             non_text_rev,
-            script_addr,
+            doc_instance_id,
             tc_sig,
         ) {
             return;
         }
 
-        let doc_changed = self.cached_script_addr.is_some_and(|a| a != script_addr);
+        let doc_changed = self
+            .cached_doc_instance_id
+            .is_some_and(|id| id != doc_instance_id);
         let line_changed = self.active_line != Some(idx) || doc_changed;
         self.active_line = Some(idx);
         self.cached_doc_rev = Some(doc_rev);
-        self.cached_script_addr = Some(script_addr);
+        self.cached_doc_instance_id = Some(doc_instance_id);
         self.cached_tc_sig = Some(tc_sig);
         self.focus_baseline_times = None;
         self.text_buf.clear();
@@ -2908,8 +2911,10 @@ fn commit_dirty_time_on_line_switch(
     let Some(prev_idx) = state.active_line else {
         return false;
     };
-    let script_addr = std::ptr::from_ref(doc.script()).addr();
-    if state.cached_script_addr.is_some_and(|a| a != script_addr) {
+    if state
+        .cached_doc_instance_id
+        .is_some_and(|id| id != doc.instance_id())
+    {
         return false;
     }
     if doc.active_line() == Some(prev_idx) {

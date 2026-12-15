@@ -359,6 +359,92 @@ fn quick_filter_matches_fields_and_overlaps_and_clears() {
 }
 
 #[test]
+fn quick_filter_rechecks_peers_when_one_row_changes_overlap() {
+    let mut script = ScriptFile::new_default();
+    let events = script.ensure_events_section_mut();
+    for (row, (start, end, text)) in [(100, 200, "A"), (150, 250, "B"), (300, 400, "show C")]
+        .into_iter()
+        .enumerate()
+    {
+        events.insert_event(
+            row,
+            AssEvent::dialogue(AssTime::from_cs(start), AssTime::from_cs(end), text),
+        );
+    }
+    let mut grid = SubtitleGridState::default();
+    grid.sync_from_script(&script);
+    grid.filter.overlaps_only = true;
+    grid.apply_quick_filter(&script);
+    grid.model.set_selection(Some(0), &[0]);
+
+    let visible = |grid: &SubtitleGridState| {
+        (0..grid.model.visible_row_count())
+            .map(|i| grid.model.logical_row_at_visible(i).expect("visible row"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(visible(&grid), vec![0, 1]);
+
+    // Same two operations the main Edit Box uses after committing one timing field.
+    let edit = |grid: &mut SubtitleGridState,
+                script: &mut ScriptFile,
+                start,
+                end,
+                text_override: Option<&str>| {
+        let a = script
+            .ensure_events_section_mut()
+            .get_event_mut(0)
+            .expect("row A");
+        a.set_start(AssTime::from_cs(start));
+        a.set_end(AssTime::from_cs(end));
+        let text = if let Some(text) = text_override {
+            text
+        } else {
+            a.text()
+        };
+        grid.sync_row_with_text(0, a, text);
+        let _ = grid.update_quick_filter_row(script, 0, text_override);
+    };
+    // Extending A introduces C while A and B still overlap.
+    edit(&mut grid, &mut script, 100, 330, None);
+    assert!(grid.model.is_overlapping(2), "timing index recognizes C");
+    assert_eq!(
+        visible(&grid),
+        vec![0, 1, 2],
+        "discover newly overlapping peer"
+    );
+    assert_eq!(grid.model.active_row(), Some(0));
+
+    // Moving A's start to B's end leaves A and C overlapping but excludes B.
+    edit(&mut grid, &mut script, 250, 330, None);
+    assert!(!grid.model.is_overlapping(1), "touching is not overlap");
+    assert_eq!(
+        visible(&grid),
+        vec![0, 2],
+        "drop no-longer-overlapping peer"
+    );
+    assert_eq!(grid.model.active_row(), Some(0));
+    assert_eq!(grid.model.selected_indices(), vec![0]);
+
+    // A full overlap refresh still honors a pending text edit and preserves a visible selection.
+    grid.filter.text = "show".to_owned();
+    grid.apply_quick_filter(&script);
+    assert_eq!(visible(&grid), vec![2]);
+    assert_eq!(grid.model.active_row(), Some(2));
+    edit(&mut grid, &mut script, 250, 320, Some("show unsaved A"));
+    assert_eq!(visible(&grid), vec![0, 2]);
+    assert_eq!(grid.model.active_row(), Some(2));
+    assert_eq!(grid.model.selected_indices(), vec![2]);
+    assert_eq!(grid.model.row_count(), 3);
+    assert_eq!(
+        script
+            .events()
+            .map(|ev| (ev.start().as_cs(), ev.end().as_cs(), ev.text()))
+            .collect::<Vec<_>>(),
+        vec![(250, 320, "A"), (150, 250, "B"), (300, 400, "show C")],
+    );
+}
+
+#[test]
 fn grid_filter_whitespace_only_is_inactive() {
     let mut f = GridFilter::default();
     assert!(!f.is_active());

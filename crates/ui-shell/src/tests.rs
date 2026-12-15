@@ -625,6 +625,77 @@ fn dialogue_timing_controller_and_snap_index_wired_through_shell_show() {
 }
 
 #[test]
+fn snap_index_tracks_replaced_document_at_same_revision_with_kept_media() {
+    let make_script = |peer_start_cs| {
+        let mut script = ScriptFile::new_default();
+        let events = script.ensure_events_section_mut();
+        events.insert_event(
+            0,
+            AssEvent::dialogue(AssTime::from_cs(100), AssTime::from_cs(200), "Active"),
+        );
+        events.insert_event(
+            1,
+            AssEvent::dialogue(
+                AssTime::from_cs(peer_start_cs),
+                AssTime::from_cs(peer_start_cs + 45),
+                "Peer",
+            ),
+        );
+        script
+    };
+    let mut shell = AppShell::new(make_script(300));
+    let timecodes = Timecodes::from_cfr(25, 1).expect("CFR media");
+    let keyframe_ms = timecodes.frame_to_time_ms(105, keyframes::TimeType::Start);
+    shell.attach_video(timecodes, 250, vec![105], 16, 9);
+    shell.attach_audio(10_000, TimelineMarkerIndex::default());
+
+    let snap = |shell: &AppShell, ms| {
+        shell.snap_index.snap_excluding(
+            ms,
+            25,
+            None,
+            &TimingControllerConfig::default(),
+            false,
+            Some(0),
+        )
+    };
+    shell.ensure_snap_index();
+    assert_eq!(
+        snap(&shell, 3_005).source,
+        Some(timing_controller::SnapSource::LineBoundary)
+    );
+    assert_eq!(snap(&shell, 3_005).snapped_ms, 3_000);
+    assert_eq!(snap(&shell, 5_005).source, None);
+
+    let media_epoch = shell.snap_index_epoch;
+    let replacement = DocumentController::new(make_script(500));
+    assert_ne!(shell.doc.instance_id(), replacement.instance_id());
+    assert_eq!(
+        shell.doc.non_text_revision(),
+        replacement.non_text_revision()
+    );
+    // As in a normal subtitle open with no new linked inputs, replace only the document.
+    shell.install_doc(replacement);
+    assert_eq!(shell.snap_index_epoch, media_epoch);
+    shell.ensure_snap_index();
+    assert_eq!(
+        snap(&shell, keyframe_ms + 5).source,
+        Some(timing_controller::SnapSource::Keyframe)
+    );
+    assert_eq!(snap(&shell, keyframe_ms + 5).snapped_ms, keyframe_ms);
+    assert_eq!(
+        snap(&shell, 3_005).source,
+        None,
+        "must not snap to the old peer"
+    );
+    assert_eq!(
+        snap(&shell, 5_005).source,
+        Some(timing_controller::SnapSource::LineBoundary)
+    );
+    assert_eq!(snap(&shell, 5_005).snapped_ms, 5_000);
+}
+
+#[test]
 fn quick_timing_batch_never_commits_an_invisible_ass_row() {
     let times = |shell: &AppShell| {
         shell
@@ -4886,6 +4957,61 @@ fn w14_ui_shell_unsaved_second_sub_and_modal_guards() {
 }
 
 #[test]
+fn w23_non_ass_warning_forgets_checkbox_on_cancel_escape_and_title_close() {
+    use crate::file_menu_state::{FileModal, NonAssSaveRequest};
+    let shell = AppShell::new(ScriptFile::new_default());
+    let (shell_rc, mut harness) = build_w12_harness(shell);
+    let notice = || {
+        FileModal::NonAssSaveNotice(NonAssSaveRequest::new(
+            std::path::PathBuf::from("qa-output.srt"),
+            "UTF-8".to_owned(),
+            false,
+            None,
+        ))
+    };
+    let checkbox = "Do not show this notice again";
+    for close_button in [Some("Cancel"), None, Some("Close window")] {
+        shell_rc.borrow_mut().file_menu.modal = Some(notice());
+        harness.run();
+        harness.get_by_label(checkbox).click();
+        harness.run();
+        assert!(matches!(
+            shell_rc.borrow().file_menu.modal,
+            Some(FileModal::NonAssSaveNotice(NonAssSaveRequest {
+                dont_show_again: true,
+                ..
+            }))
+        ));
+        if let Some(button) = close_button {
+            harness.get_by_label(button).click();
+        } else {
+            harness.key_press(Key::Escape);
+        }
+        harness.run();
+        let state = shell_rc.borrow();
+        assert!(state.file_menu.modal.is_none());
+        assert!(state.file_menu.confirmed_non_ass_save.is_none());
+        assert!(!state.file_menu.suppress_non_ass_save_notice);
+    }
+
+    // Reopen with the very same destination. Saving without rechecking must not opt out.
+    shell_rc.borrow_mut().file_menu.modal = Some(notice());
+    harness.run();
+    harness.get_by_label("Save").click();
+    harness.run();
+    let state = shell_rc.borrow();
+    assert!(state.file_menu.modal.is_none());
+    assert!(!state.file_menu.suppress_non_ass_save_notice);
+    assert!(matches!(
+        state.file_menu.confirmed_non_ass_save,
+        Some(NonAssSaveRequest {
+            dont_show_again: false,
+            ..
+        })
+    ));
+}
+
+#[test]
 fn w14_ui_shell_log_report_export_and_menu_cache_zero_misses() {
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -7242,6 +7368,137 @@ fn w19_g5_closed_second_style_target_must_not_fall_back_to_main() {
     assert_eq!(
         s.style_editor.error_message.as_deref(),
         s.catalog.get("err-no-second-subtitle")
+    );
+}
+
+#[test]
+fn w23_modal_owner_about_escape_preserves_audio_draft() {
+    let mut shell = make_w14_test_shell(3);
+    shell.doc.set_selection(Some(0), &[0]);
+    shell.audio.auto_commit = false;
+    let shell = std::rc::Rc::new(std::cell::RefCell::new(shell));
+    let shell_ui = std::rc::Rc::clone(&shell);
+    let audio = DummyAudio(10_000);
+    let mut inited = false;
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut s = shell_ui.borrow_mut();
+            if !inited {
+                s.theme.install_fonts(ui.ctx());
+                inited = true;
+            }
+            s.show(ui, None, Some(&audio), &ZeroClock);
+        });
+    h.run_steps(2);
+    let original = shell.borrow().dialogue_timing.selection_ms();
+    {
+        let mut s = shell.borrow_mut();
+        assert!(s.last_pane_rects.audio.is_some());
+        s.dialogue_timing.set_uncommitted_selection(10, 990);
+        assert!(s.dialogue_timing.is_dirty());
+        s.execute_command("app/about");
+    }
+    h.run_steps(2);
+    assert_eq!(shell.borrow().dialogs.open, Some(ActiveDialog::About));
+    h.key_press(Key::Escape);
+    h.run_steps(2);
+    {
+        let s = shell.borrow();
+        assert!(s.dialogs.open.is_none(), "Esc must close About");
+        assert!(
+            s.dialogue_timing.is_dirty(),
+            "Esc must not revert the draft behind About"
+        );
+        let range = s.dialogue_timing.selection_ms();
+        assert_eq!((range.start_ms, range.end_ms), (10, 990));
+    }
+    h.key_press(Key::Escape);
+    h.run_steps(2);
+    let s = shell.borrow();
+    assert!(
+        !s.dialogue_timing.is_dirty(),
+        "Esc still reverts audio timing without a modal"
+    );
+    let range = s.dialogue_timing.selection_ms();
+    assert_eq!(
+        (range.start_ms, range.end_ms),
+        (original.start_ms, original.end_ms)
+    );
+}
+
+#[test]
+fn w23_modal_owner_about_navigation_preserves_grid_and_document_selection() {
+    let mut shell = make_w14_test_shell(3);
+    shell.doc.set_selection(Some(0), &[0]);
+    shell.grid.model.set_selection(Some(0), &[0]);
+    shell.execute_command("app/about");
+    let (shell, mut h) = build_w12_harness(shell);
+    h.key_press(Key::End);
+    h.run_steps(2);
+    {
+        let s = shell.borrow();
+        assert_eq!(s.dialogs.open, Some(ActiveDialog::About));
+        assert_eq!(s.grid.model.active_row(), Some(0));
+        assert_eq!(s.doc.active_line(), Some(0));
+    }
+    h.key_press(Key::Escape);
+    h.run_steps(2);
+    assert!(shell.borrow().dialogs.open.is_none());
+    h.key_press(Key::End);
+    h.run_steps(2);
+    let s = shell.borrow();
+    assert_eq!(s.grid.model.active_row(), Some(2));
+    assert_eq!(s.doc.active_line(), Some(2));
+}
+
+#[test]
+fn w23_modal_owner_translation_help_preserves_draft_and_blocks_delete() {
+    let mut shell = make_w14_test_shell(3);
+    shell.doc.set_selection(Some(0), &[0]);
+    shell.execute_command("tool/translation_assistant");
+    shell.dialogs.translation_assistant.translation_buf = "QA translation draft".to_owned();
+    shell.dialogs.open_help = Some(HelpTopic::TranslationAssistant);
+    let (shell, mut h) = build_w12_harness(shell);
+
+    h.key_press(Key::Insert);
+    h.run_steps(2);
+    assert_eq!(
+        shell.borrow().dialogs.translation_assistant.translation_buf,
+        "QA translation draft",
+    );
+    h.key_press_modifiers(egui::Modifiers::CTRL, Key::Delete);
+    h.run_steps(2);
+    assert!(
+        !shell
+            .borrow()
+            .pending_commands
+            .iter()
+            .any(|cmd| cmd == "dialog/translation/delete")
+    );
+
+    h.key_press(Key::Escape);
+    h.run_steps(2);
+    {
+        let s = shell.borrow();
+        assert_eq!(s.dialogs.open, Some(ActiveDialog::TranslationAssistant));
+        assert!(s.dialogs.open_help.is_none());
+    }
+    h.key_press(Key::Insert);
+    h.run_steps(2);
+    assert_eq!(
+        shell.borrow().dialogs.translation_assistant.translation_buf,
+        "Row 0",
+    );
+    h.key_press_modifiers(egui::Modifiers::CTRL, Key::Delete);
+    h.run_steps(2);
+    assert!(
+        shell
+            .borrow()
+            .pending_commands
+            .iter()
+            .any(|cmd| cmd == "dialog/translation/delete")
     );
 }
 

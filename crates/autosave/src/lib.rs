@@ -1317,6 +1317,103 @@ pub struct RecoveryCandidate {
     pub modified: SystemTime,
 }
 
+/// Session-lock lookups for one read-only orphan recovery scan.
+///
+/// Secondary markers are indexed once, and each requested stem is classified once.
+/// This short-lived result is not an ownership check for any later write or discard.
+#[derive(Debug)]
+pub struct RecoveryLockIndex {
+    autosave_dir: PathBuf,
+    secondary: HashMap<String, Vec<PathBuf>>,
+    classified: HashMap<String, LockStatus>,
+    warnings: Vec<String>,
+}
+
+impl RecoveryLockIndex {
+    /// Indexes secondary session markers without reading any autosave payloads.
+    ///
+    /// # Errors
+    /// Returns an I/O error when the directory exists but cannot be read.
+    pub fn scan(autosave_dir: &Path) -> Result<Self, AutosaveError> {
+        let mut index = Self {
+            autosave_dir: autosave_dir.to_path_buf(),
+            secondary: HashMap::new(),
+            classified: HashMap::new(),
+            warnings: Vec::new(),
+        };
+        let entries = match fs::read_dir(autosave_dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(index),
+            Err(e) => return Err(classify_io_err(autosave_dir.to_path_buf(), e)),
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    index.warnings.push(format!(
+                        "could not read recovery lock directory entry ({e})"
+                    ));
+                    continue;
+                }
+            };
+            let file_name = entry.file_name();
+            let Some((stem, tag)) = file_name
+                .to_str()
+                .and_then(|name| name.strip_suffix(".session.lock"))
+                .and_then(|name| name.rsplit_once(".p"))
+            else {
+                continue;
+            };
+            if is_instance_tag(tag) {
+                index
+                    .secondary
+                    .entry(stem.to_owned())
+                    .or_default()
+                    .push(entry.path());
+            }
+        }
+        Ok(index)
+    }
+
+    /// Non-fatal directory entry errors from the index pass.
+    #[must_use]
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    /// Returns the primary/secondary lock status for a stem, with a live owner taking precedence.
+    pub fn status_for_stem(&mut self, doc_stem: &str) -> LockStatus {
+        self.status_for_stem_with(doc_stem, inspect_lock_file)
+    }
+
+    fn status_for_stem_with(
+        &mut self,
+        doc_stem: &str,
+        mut inspect: impl FnMut(&Path) -> LockStatus,
+    ) -> LockStatus {
+        let stem = sanitize_stem_with_limit(doc_stem, MAX_BASE_STEM_BYTES);
+        if let Some(status) = self.classified.get(stem.as_ref()) {
+            return status.clone();
+        }
+        // Preserve the direct primary lookup (including the filesystem's case handling).
+        let primary = self.autosave_dir.join(format!("{stem}.session.lock"));
+        let secondary = self.secondary.get(stem.as_ref()).into_iter().flatten();
+        let mut status = LockStatus::Absent;
+        for path in std::iter::once(&primary).chain(secondary) {
+            match inspect(path) {
+                live @ LockStatus::Live { .. } => {
+                    status = live;
+                    break;
+                }
+                LockStatus::Stale => status = LockStatus::Stale,
+                LockStatus::Absent => {}
+            }
+        }
+        self.classified.insert(stem.into_owned(), status.clone());
+        status
+    }
+}
+
 /// Result of scanning for recoverable autosaves on startup.
 #[derive(Debug, Clone, Default)]
 pub struct RecoveryReport {
@@ -2340,6 +2437,38 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create temp dir");
         dir
+    }
+
+    #[test]
+    fn w23_core02_probes_lock_paths_once_per_stem_not_per_snapshot() {
+        let dir = temp_test_dir("core02_probes");
+        let stem_count = 48;
+        let version_count = 25;
+        for stem in 0..stem_count {
+            fs::write(dir.join(format!("ep{stem}.p10-2.session.lock")), b"fixture")
+                .expect("indexable secondary marker");
+        }
+        let mut index = RecoveryLockIndex::scan(&dir).expect("lock index");
+        let mut probes = 0;
+        for _ in 0..version_count {
+            for stem in 0..stem_count {
+                let status = index.status_for_stem_with(&format!("ep{stem}"), |path| {
+                    probes += 1;
+                    if path.is_file() {
+                        LockStatus::Stale
+                    } else {
+                        LockStatus::Absent
+                    }
+                });
+                assert_eq!(status, LockStatus::Stale);
+            }
+        }
+        assert_eq!(
+            probes,
+            stem_count * 2,
+            "one primary and one secondary per stem"
+        );
+        fs::remove_dir_all(dir).expect("clean synthetic probe fixture");
     }
 
     #[test]

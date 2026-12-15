@@ -14,6 +14,23 @@ const fn cmd(
     }
 }
 
+/// Routes that require the path from a clicked Recent submenu row.
+/// Keep these out of the standalone command palette and shortcut catalog.
+pub(super) const RECENT_TIMING_ROUTES: &[CommandMeta] = &[
+    cmd(
+        "video/keyframes/open/recent",
+        "cmd-video-keyframes-open-recent",
+        "cmd-video-keyframes-open-recent-help",
+        "hlouis/video",
+    ),
+    cmd(
+        "video/timecodes/open/recent",
+        "cmd-video-timecodes-open-recent",
+        "cmd-video-timecodes-open-recent-help",
+        "hlouis/video",
+    ),
+];
+
 /// All in-scope Aegisub 3.5.1 commands plus `hlouis-sub-edit` Wave 2 additions.
 pub const COMMANDS: &[CommandMeta] = &[
     cmd(
