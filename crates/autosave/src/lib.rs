@@ -123,6 +123,9 @@ pub enum AutosaveError {
 /// Longest time a save waits for an old `.save.lock` that another program keeps delete-pending.
 #[cfg(windows)]
 const SAVE_LOCK_DELETE_PENDING_BUDGET: Duration = Duration::from_secs(1);
+/// Brief grace period when an open is denied but later probes cannot establish why.
+#[cfg(windows)]
+const SAVE_LOCK_AMBIGUOUS_DENIAL_BUDGET: Duration = Duration::from_millis(96);
 
 pub(crate) fn classify_io_err(path: PathBuf, err: std::io::Error) -> AutosaveError {
     match err.kind() {
@@ -948,28 +951,96 @@ fn is_windows_lock_contention(err: &std::io::Error) -> bool {
 }
 
 #[cfg(windows)]
-fn is_delete_pending(err: &std::io::Error, path: &Path) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SaveLockAccess {
+    DeletePending,
+    AmbiguousDenial,
+    Denied,
+}
+
+#[cfg(windows)]
+fn save_lock_access(err: &std::io::Error, path: &Path) -> SaveLockAccess {
     use std::os::windows::fs::OpenOptionsExt as _;
     if err.raw_os_error() == Some(303) {
-        return true; // ERROR_DELETE_PENDING
+        return SaveLockAccess::DeletePending;
     }
-    // Windows also reports ERROR_ACCESS_DENIED for a marker pending deletion. Its directory
-    // entry is still visible, but even opening with zero data access and full sharing fails.
-    // A read-only file, a directory or a denied create must not consume the pending budget.
-    ffi::is_access_denied_err(err)
-        && fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && !m.permissions().readonly())
-        && OpenOptions::new()
-            .access_mode(0)
-            .open(path)
-            .is_err_and(|e| matches!(e.raw_os_error(), Some(5 | 303)))
+    match fs::symlink_metadata(path) {
+        Ok(m) if !m.is_file() || m.permissions().readonly() => SaveLockAccess::Denied,
+        // A writable marker whose zero-access/full-sharing open is denied is consistent
+        // with pending deletion. Otherwise the old marker may already have gone away.
+        Ok(_)
+            if OpenOptions::new()
+                .access_mode(0)
+                .open(path)
+                .is_err_and(|e| matches!(e.raw_os_error(), Some(5 | 303))) =>
+        {
+            SaveLockAccess::DeletePending
+        }
+        _ => SaveLockAccess::AmbiguousDenial,
+    }
+}
+
+#[cfg(windows)]
+struct SaveLockOpenRetry {
+    started: Option<Instant>,
+    delay: Duration,
+    saw_pending: bool,
+}
+
+#[cfg(windows)]
+impl SaveLockOpenRetry {
+    const fn new() -> Self {
+        Self {
+            started: None,
+            delay: Duration::from_millis(1),
+            saw_pending: false,
+        }
+    }
+
+    fn next_wait(
+        &mut self,
+        observed_at: Instant,
+        access: SaveLockAccess,
+        path: &Path,
+        source: std::io::Error,
+    ) -> Result<Duration, AutosaveError> {
+        if access == SaveLockAccess::Denied {
+            return Err(classify_io_err(path.to_path_buf(), source));
+        }
+        self.saw_pending |= access == SaveLockAccess::DeletePending;
+        let budget = if self.saw_pending {
+            SAVE_LOCK_DELETE_PENDING_BUDGET
+        } else {
+            SAVE_LOCK_AMBIGUOUS_DENIAL_BUDGET
+        };
+        // Different opens/probes may see different generations of the marker. One
+        // monotonic deadline covers the entire sequence rather than restarting on each denial.
+        let elapsed =
+            observed_at.saturating_duration_since(*self.started.get_or_insert(observed_at));
+        let remaining = budget.saturating_sub(elapsed);
+        if remaining.is_zero() {
+            return Err(if access == SaveLockAccess::DeletePending {
+                AutosaveError::SaveLockBusy {
+                    path: path.to_path_buf(),
+                    source,
+                }
+            } else {
+                classify_io_err(path.to_path_buf(), source)
+            });
+        }
+        let wait = self.delay.min(remaining);
+        self.delay = (self.delay * 2).min(Duration::from_millis(32));
+        Ok(wait)
+    }
 }
 
 impl SaveLockGuard {
     /// Attempts to acquire the non-blocking exclusive `.save.lock` file for `dest` inside
     /// `autosave_dir`. Returns `Ok(None)` when another active saver holds the lock.
     ///
-    /// An active writer never waits for another writer. A previous lock left delete-pending
-    /// by an external handle is retried with bounded backoff for up to one second.
+    /// A sharing violation returns immediately. A previous lock left delete-pending by an
+    /// external handle is retried with bounded backoff for up to one second. Ambiguous Windows
+    /// access failures without signs of pending deletion use a shorter retry budget.
     ///
     /// # Errors
     /// Returns [`AutosaveError::SaveLockBusy`] when the old lock file stays delete-pending past the
@@ -991,33 +1062,17 @@ impl SaveLockGuard {
 
 fn acquire_save_lock_file(lock_path: &Path) -> Result<Option<fs::File>, AutosaveError> {
     #[cfg(windows)]
-    let (mut started, mut delay) = (None, Duration::from_millis(1));
-    #[cfg(windows)]
-    let mut denied = 0;
+    let mut retry = SaveLockOpenRetry::new();
     #[cfg(unix)]
     let mut stale = 0;
     loop {
         let file = match open_save_lock_file(lock_path) {
             Ok(file) => file,
             #[cfg(windows)]
-            Err(e) if is_delete_pending(&e, lock_path) => {
-                let waited = started.get_or_insert_with(Instant::now).elapsed();
-                let remaining = SAVE_LOCK_DELETE_PENDING_BUDGET.saturating_sub(waited);
-                if remaining.is_zero() {
-                    return Err(AutosaveError::SaveLockBusy {
-                        path: lock_path.to_path_buf(),
-                        source: e,
-                    });
-                }
-                thread::sleep(delay.min(remaining));
-                delay = (delay * 2).min(Duration::from_millis(32));
-                continue;
-            }
-            #[cfg(windows)]
-            Err(e) if ffi::is_access_denied_err(&e) && denied < 3 => {
-                // The last owner may have finished deleting the marker between open and probe.
-                denied += 1;
-                thread::yield_now();
+            Err(e) if ffi::is_access_denied_err(&e) || e.raw_os_error() == Some(303) => {
+                let observed_at = Instant::now();
+                let access = save_lock_access(&e, lock_path);
+                thread::sleep(retry.next_wait(observed_at, access, lock_path, e)?);
                 continue;
             }
             Err(e) if is_windows_lock_contention(&e) => return Ok(None),
@@ -3053,6 +3108,86 @@ mod tests {
         assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
         assert!(total_acquires.load(Ordering::SeqCst) > 0);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn w23_save_lock_ambiguous_denial_retries_on_one_bounded_deadline() {
+        let path = Path::new("synthetic.save.lock");
+        let mut retry = SaveLockOpenRetry::new();
+        let start = Instant::now();
+        let mut now = start;
+        for ms in [1, 2, 4, 8, 16, 32, 32, 1] {
+            let wait = retry
+                .next_wait(
+                    now,
+                    SaveLockAccess::AmbiguousDenial,
+                    path,
+                    std::io::Error::from_raw_os_error(5),
+                )
+                .expect("a vanished or changed marker should get a short retry");
+            assert_eq!(wait, Duration::from_millis(ms));
+            now += wait;
+        }
+        assert_eq!(now.duration_since(start), SAVE_LOCK_AMBIGUOUS_DENIAL_BUDGET);
+        assert!(matches!(
+            retry.next_wait(
+                now,
+                SaveLockAccess::AmbiguousDenial,
+                path,
+                std::io::Error::from_raw_os_error(5),
+            ),
+            Err(AutosaveError::ReadOnlyTarget { path: denied_path, source })
+                if denied_path == path && source.raw_os_error() == Some(5)
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn w23_save_lock_pending_budget_does_not_hide_an_actual_refusal() {
+        let path = Path::new("synthetic.save.lock");
+        let mut retry = SaveLockOpenRetry::new();
+        let start = Instant::now();
+        assert!(
+            retry
+                .next_wait(
+                    start,
+                    SaveLockAccess::DeletePending,
+                    path,
+                    std::io::Error::from_raw_os_error(303),
+                )
+                .is_ok()
+        );
+        let later = start + SAVE_LOCK_AMBIGUOUS_DENIAL_BUDGET;
+        assert!(
+            retry
+                .next_wait(
+                    later,
+                    SaveLockAccess::AmbiguousDenial,
+                    path,
+                    std::io::Error::from_raw_os_error(5),
+                )
+                .is_ok(),
+            "losing sight of the pending marker must not cut short its retry budget"
+        );
+        assert!(matches!(
+            retry.next_wait(
+                later,
+                SaveLockAccess::Denied,
+                path,
+                std::io::Error::from_raw_os_error(5),
+            ),
+            Err(AutosaveError::ReadOnlyTarget { source, .. }) if source.raw_os_error() == Some(5)
+        ));
+        assert!(matches!(
+            retry.next_wait(
+                start + SAVE_LOCK_DELETE_PENDING_BUDGET,
+                SaveLockAccess::DeletePending,
+                path,
+                std::io::Error::from_raw_os_error(303),
+            ),
+            Err(AutosaveError::SaveLockBusy { source, .. }) if source.raw_os_error() == Some(303)
+        ));
     }
 
     /// Puts `lock_path` into the Windows `STATUS_DELETE_PENDING` state and returns the handle that
