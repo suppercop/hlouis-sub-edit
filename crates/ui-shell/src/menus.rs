@@ -1546,7 +1546,7 @@ enum RecentMenuKind {
 
 fn render_recent_entries_list(
     ui: &mut Ui,
-    _tex_id: Option<TextureId>,
+    catalog: &Catalog,
     kind: RecentMenuKind,
     entries: &[crate::file_menu_state::RecentMenuEntry],
     empty_lbl: &str,
@@ -1560,7 +1560,7 @@ fn render_recent_entries_list(
         let _ = styled_menu_item_w(ui, None, None, empty_lbl, "", false, width);
     } else {
         for entry in entries {
-            if styled_menu_item_middle_elided_w(
+            let response = styled_menu_item_middle_elided_w(
                 ui,
                 None,
                 None,
@@ -1568,10 +1568,18 @@ fn render_recent_entries_list(
                 "",
                 entry.exists,
                 width,
-            )
-            .on_hover_text(entry.path.to_string_lossy().as_ref())
-            .clicked()
-            {
+            );
+            let response = if entry.exists {
+                response.on_hover_text(entry.path.to_string_lossy().as_ref())
+            } else {
+                response.on_hover_ui(|ui| {
+                    ui.label(entry.path.to_string_lossy().as_ref());
+                    ui.label(catalog.get("menu-file-recent-unavailable-hint").unwrap_or(
+                        "Not available at the saved path. Use Open to choose the new location.",
+                    ));
+                })
+            };
+            if response.clicked() {
                 clicked = Some((kind, entry.path.clone(), entry.exists));
                 ui.close();
             }
@@ -1967,7 +1975,7 @@ impl AppShell {
                             if let Some(hit) = self.file_menu.with_recent_kind(0, |entries| {
                                 render_recent_entries_list(
                                     ui,
-                                    tex_id,
+                                    &self.catalog,
                                     RecentMenuKind::Subtitle,
                                     entries,
                                     empty_lbl,
@@ -3166,7 +3174,7 @@ impl AppShell {
                                     recent_submenu_inner_w(ui, entries, empty_recent_lbl);
                                 render_recent_entries_list(
                                     ui,
-                                    tex_id,
+                                    &self.catalog,
                                     RecentMenuKind::Video,
                                     entries,
                                     empty_recent_lbl,
@@ -3402,7 +3410,7 @@ impl AppShell {
                                     if let Some(hit) = self.file_menu.with_recent_kind(2, |entries| {
                                         render_recent_entries_list(
                                             ui,
-                                            tex_id,
+                                            &self.catalog,
                                             RecentMenuKind::Timecodes,
                                             entries,
                                             empty_recent_lbl,
@@ -3506,7 +3514,7 @@ impl AppShell {
                                     if let Some(hit) = self.file_menu.with_recent_kind(3, |entries| {
                                         render_recent_entries_list(
                                             ui,
-                                            tex_id,
+                                            &self.catalog,
                                             RecentMenuKind::Keyframes,
                                             entries,
                                             empty_recent_lbl,
@@ -3961,7 +3969,7 @@ impl AppShell {
                                     recent_submenu_inner_w(ui, entries, empty_recent_lbl);
                                 render_recent_entries_list(
                                     ui,
-                                    tex_id,
+                                    &self.catalog,
                                     RecentMenuKind::Audio,
                                     entries,
                                     empty_recent_lbl,
