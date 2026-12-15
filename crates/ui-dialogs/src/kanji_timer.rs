@@ -1057,7 +1057,8 @@ fn tr(catalog: &Catalog, key: &str, fallback: &str) -> String {
 }
 
 fn handle_kanji_timer_keys(ui: &Ui, state: &mut KanjiTimerState) {
-    if !state.has_distinct_styles()
+    if !ui.is_enabled()
+        || !state.has_distinct_styles()
         || egui::Popup::is_any_open(ui.ctx())
         || ui.ctx().egui_wants_keyboard_input()
     {

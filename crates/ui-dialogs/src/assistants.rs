@@ -1357,7 +1357,7 @@ pub(crate) fn show_styling_assistant_dialog(
         });
     });
 
-    if out.is_none() {
+    if ui.is_enabled() && out.is_none() {
         let sa_style_id = ui.make_persistent_id("sa_set_style_input");
         let non_text_focused = ui
             .ctx()
@@ -1584,15 +1584,23 @@ pub(crate) fn show_translation_assistant_dialog(
 
     // Intercept keyboard shortcuts before TextEdit::multiline consumes Enter / Shift+Enter,
     // unless a non-text button/control currently holds keyboard focus.
-    let non_text_focused = ui.ctx().memory(|m| m.focused().is_some_and(|f| f != tr_id));
-    let shift_enter = ui.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::Enter));
-    let plain_enter =
-        !non_text_focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
-    let insert_key = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Insert));
-    let ctrl_delete = ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Delete));
-    let pgup = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageUp));
-    let pgdn = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageDown));
-    let f8 = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F8));
+    // Disabled assistant widgets still have access to the viewport's raw key events.
+    let (shift_enter, plain_enter, insert_key, ctrl_delete, pgup, pgdn, f8) = if ui.is_enabled() {
+        let non_text_focused = ui.ctx().memory(|m| m.focused().is_some_and(|f| f != tr_id));
+        ui.input_mut(|i| {
+            (
+                i.consume_key(Modifiers::SHIFT, Key::Enter),
+                !non_text_focused && i.consume_key(Modifiers::NONE, Key::Enter),
+                i.consume_key(Modifiers::NONE, Key::Insert),
+                i.consume_key(Modifiers::CTRL, Key::Delete),
+                i.consume_key(Modifiers::NONE, Key::PageUp),
+                i.consume_key(Modifiers::NONE, Key::PageDown),
+                i.consume_key(Modifiers::NONE, Key::F8),
+            )
+        })
+    } else {
+        (false, false, false, false, false, false, false)
+    };
 
     if shift_enter {
         if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), tr_id)
@@ -1730,7 +1738,7 @@ pub(crate) fn show_translation_assistant_dialog(
         );
     });
 
-    if out.is_none() {
+    if ui.is_enabled() && out.is_none() {
         let tr_focused = ui.ctx().memory(|m| m.has_focus(tr_id));
         let home = !tr_focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Home));
         let end = !tr_focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::End));

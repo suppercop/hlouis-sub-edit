@@ -800,7 +800,8 @@ pub fn show_subtitle_grid_with_second_sub(
             0,
             3.0,
         );
-        if any_filter_focus
+        if ui.is_enabled()
+            && any_filter_focus
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
             state.filter.open = false;
@@ -858,11 +859,11 @@ pub fn show_subtitle_grid_with_second_sub(
     let use_classic_light = state.classic_light_colors && is_light_palette(palette);
 
     // 1. Read keyboard modifiers, navigation, wheel/pointer flags in a single `input` lock acquisition.
-    let wants_kb = ctx.egui_wants_keyboard_input();
+    let keyboard_enabled = ui.is_enabled() && !ctx.egui_wants_keyboard_input();
     let (shift_down, ctrl_down, nav, has_wheel_event, pointer_down) = ui.input(|i| {
         let shift = i.modifiers.shift;
         let ctrl = i.modifiers.command || i.modifiers.ctrl;
-        let nav = if wants_kb
+        let nav = if !keyboard_enabled
             || total_rows == 0
             || i.modifiers.ctrl
             || i.modifiers.alt

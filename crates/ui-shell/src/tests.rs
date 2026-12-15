@@ -7372,6 +7372,137 @@ fn w19_g5_closed_second_style_target_must_not_fall_back_to_main() {
 }
 
 #[test]
+fn w23_modal_owner_about_escape_preserves_audio_draft() {
+    let mut shell = make_w14_test_shell(3);
+    shell.doc.set_selection(Some(0), &[0]);
+    shell.audio.auto_commit = false;
+    let shell = std::rc::Rc::new(std::cell::RefCell::new(shell));
+    let shell_ui = std::rc::Rc::clone(&shell);
+    let audio = DummyAudio(10_000);
+    let mut inited = false;
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut s = shell_ui.borrow_mut();
+            if !inited {
+                s.theme.install_fonts(ui.ctx());
+                inited = true;
+            }
+            s.show(ui, None, Some(&audio), &ZeroClock);
+        });
+    h.run_steps(2);
+    let original = shell.borrow().dialogue_timing.selection_ms();
+    {
+        let mut s = shell.borrow_mut();
+        assert!(s.last_pane_rects.audio.is_some());
+        s.dialogue_timing.set_uncommitted_selection(10, 990);
+        assert!(s.dialogue_timing.is_dirty());
+        s.execute_command("app/about");
+    }
+    h.run_steps(2);
+    assert_eq!(shell.borrow().dialogs.open, Some(ActiveDialog::About));
+    h.key_press(Key::Escape);
+    h.run_steps(2);
+    {
+        let s = shell.borrow();
+        assert!(s.dialogs.open.is_none(), "Esc must close About");
+        assert!(
+            s.dialogue_timing.is_dirty(),
+            "Esc must not revert the draft behind About"
+        );
+        let range = s.dialogue_timing.selection_ms();
+        assert_eq!((range.start_ms, range.end_ms), (10, 990));
+    }
+    h.key_press(Key::Escape);
+    h.run_steps(2);
+    let s = shell.borrow();
+    assert!(
+        !s.dialogue_timing.is_dirty(),
+        "Esc still reverts audio timing without a modal"
+    );
+    let range = s.dialogue_timing.selection_ms();
+    assert_eq!(
+        (range.start_ms, range.end_ms),
+        (original.start_ms, original.end_ms)
+    );
+}
+
+#[test]
+fn w23_modal_owner_about_navigation_preserves_grid_and_document_selection() {
+    let mut shell = make_w14_test_shell(3);
+    shell.doc.set_selection(Some(0), &[0]);
+    shell.grid.model.set_selection(Some(0), &[0]);
+    shell.execute_command("app/about");
+    let (shell, mut h) = build_w12_harness(shell);
+    h.key_press(Key::End);
+    h.run_steps(2);
+    {
+        let s = shell.borrow();
+        assert_eq!(s.dialogs.open, Some(ActiveDialog::About));
+        assert_eq!(s.grid.model.active_row(), Some(0));
+        assert_eq!(s.doc.active_line(), Some(0));
+    }
+    h.key_press(Key::Escape);
+    h.run_steps(2);
+    assert!(shell.borrow().dialogs.open.is_none());
+    h.key_press(Key::End);
+    h.run_steps(2);
+    let s = shell.borrow();
+    assert_eq!(s.grid.model.active_row(), Some(2));
+    assert_eq!(s.doc.active_line(), Some(2));
+}
+
+#[test]
+fn w23_modal_owner_translation_help_preserves_draft_and_blocks_delete() {
+    let mut shell = make_w14_test_shell(3);
+    shell.doc.set_selection(Some(0), &[0]);
+    shell.execute_command("tool/translation_assistant");
+    shell.dialogs.translation_assistant.translation_buf = "QA translation draft".to_owned();
+    shell.dialogs.open_help = Some(HelpTopic::TranslationAssistant);
+    let (shell, mut h) = build_w12_harness(shell);
+
+    h.key_press(Key::Insert);
+    h.run_steps(2);
+    assert_eq!(
+        shell.borrow().dialogs.translation_assistant.translation_buf,
+        "QA translation draft",
+    );
+    h.key_press_modifiers(egui::Modifiers::CTRL, Key::Delete);
+    h.run_steps(2);
+    assert!(
+        !shell
+            .borrow()
+            .pending_commands
+            .iter()
+            .any(|cmd| cmd == "dialog/translation/delete")
+    );
+
+    h.key_press(Key::Escape);
+    h.run_steps(2);
+    {
+        let s = shell.borrow();
+        assert_eq!(s.dialogs.open, Some(ActiveDialog::TranslationAssistant));
+        assert!(s.dialogs.open_help.is_none());
+    }
+    h.key_press(Key::Insert);
+    h.run_steps(2);
+    assert_eq!(
+        shell.borrow().dialogs.translation_assistant.translation_buf,
+        "Row 0",
+    );
+    h.key_press_modifiers(egui::Modifiers::CTRL, Key::Delete);
+    h.run_steps(2);
+    assert!(
+        shell
+            .borrow()
+            .pending_commands
+            .iter()
+            .any(|cmd| cmd == "dialog/translation/delete")
+    );
+}
+
+#[test]
 fn w19_g6_escape_only_closes_help_not_work_underneath() {
     let mut failed = Vec::new();
     for dialog in [
