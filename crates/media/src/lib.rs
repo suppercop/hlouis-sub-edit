@@ -214,6 +214,120 @@ impl MediaError {
     }
 }
 
+/// Check the source rate against every original timestamp, before any
+/// playback repair, time-origin normalization or millisecond rounding.
+/// Compare on the raw tick grid; never fit a rate to just the first frame.
+struct IndexedCfr {
+    rate: Option<(u64, u64)>,
+    ticks_num: u128,
+    ticks_den: u128,
+}
+
+impl IndexedCfr {
+    fn new(n: i64, d: i64, tb_ms_num: i64, tb_den: i64) -> Self {
+        let mut result = Self {
+            rate: None,
+            ticks_num: 0,
+            ticks_den: 0,
+        };
+        if n <= 0 || d <= 0 || tb_ms_num <= 0 || tb_den <= 0 {
+            return result;
+        }
+        let num = u128::from(d.cast_unsigned()) * 1000;
+        let Some(num) = num.checked_mul(u128::from(tb_den.cast_unsigned())) else {
+            return result;
+        };
+        let den = u128::from(n.cast_unsigned()) * u128::from(tb_ms_num.cast_unsigned());
+        // A coarser than millisecond timebase must have integral ticks/frame.
+        if num >= den && (tb_ms_num <= tb_den || num.is_multiple_of(den)) {
+            result.rate = Some((n.cast_unsigned(), d.cast_unsigned()));
+            result.ticks_num = num;
+            result.ticks_den = den;
+        }
+        result
+    }
+
+    // FFMS2 sometimes reports a whole-microsecond frame duration even
+    // when the track has finer ticks. Recover the exact fraction only when
+    // it rounds to that reported duration. Every subsequent PTS must then
+    // match the integral tick cadence exactly (not just to the nearest ms).
+    fn exact_tick_rate(&self, n: u64, d: u64, delta: u128) -> Option<(u64, u64)> {
+        let n = u128::from(n);
+        let d = u128::from(d);
+        let numerator = self.ticks_num / d;
+        let denominator = (self.ticks_den / n).checked_mul(delta)?;
+        let observed_us = denominator
+            .checked_mul(1_000_000)?
+            .checked_add(numerator / 2)?
+            / numerator;
+        if denominator == 0 || observed_us.checked_mul(n)? != d * 1_000_000 {
+            return None;
+        }
+        let (mut a, mut b) = (numerator, denominator);
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        Some((
+            u64::try_from(numerator / a).ok()?,
+            u64::try_from(denominator / a).ok()?,
+        ))
+    }
+
+    fn observe(&mut self, index: usize, pts: i64) {
+        let Some((n, d)) = self.rate else {
+            return;
+        };
+        let Ok(tick) = u128::try_from(pts) else {
+            self.rate = None;
+            return;
+        };
+        if index == 1
+            && !self.ticks_num.is_multiple_of(self.ticks_den)
+            && let Some(rate) = self.exact_tick_rate(n, d, tick)
+        {
+            self.rate = Some(rate);
+            self.ticks_num = tick;
+            self.ticks_den = 1;
+        }
+        let expected = self.ticks_num.checked_mul(index as u128);
+        let actual = self.ticks_den.checked_mul(tick);
+        if !matches!((expected, actual), (Some(e), Some(a)) if e.abs_diff(a) <= self.ticks_den / 2)
+        {
+            self.rate = None;
+        }
+    }
+
+    fn finish(self, count: usize) -> Option<(u64, u64)> {
+        self.rate.filter(|_| count >= 3)
+    }
+}
+
+/// Source tags captured before any software or hardware RGB conversion.
+/// Travel with each index snapshot, even if the next worker event is delayed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourceVideoMetadata {
+    /// Declared scalar rate verified against every indexed source PTS.
+    /// A preview or repaired timeline is never sufficient evidence.
+    pub verified_cfr: Option<(u64, u64)>,
+    /// Clockwise quarter-turn display rotation.
+    pub rotation_deg: i32,
+    /// Source `FFmpeg` `AVColorSpace` enum, 2 means unspecified.
+    pub colorspace: i32,
+    /// Source `FFmpeg` `AVColorRange` enum: 0 unknown, 1 limited, 2 full.
+    pub color_range: i32,
+}
+
+impl Default for SourceVideoMetadata {
+    fn default() -> Self {
+        Self {
+            verified_cfr: None,
+            rotation_deg: 0,
+            colorspace: 2,
+            color_range: 0,
+        }
+    }
+}
+
 /// Static metadata and frame index extracted after opening a video file.
 #[derive(Debug, Clone)]
 pub struct VideoInfo {
@@ -229,6 +343,7 @@ pub struct VideoInfo {
     /// Sample (pixel) aspect ratio of the stream; `0` means unknown (treated as `1:1`).
     pub sar_num: u32,
     pub sar_den: u32,
+    pub source: SourceVideoMetadata,
 }
 
 impl VideoInfo {
@@ -599,8 +714,8 @@ mod ffi {
                 VideoGuard(NonNull::new(src_ptr).ok_or_else(|| MediaError::Ffms(err.message()))?);
             drop(index);
 
-            let (width, height) = configure_rgba_output(source.0)?;
-            let info = extract_video_info(source.0, width, height)?;
+            let (width, height, tags) = configure_rgba_output(source.0)?;
+            let info = extract_video_info(source.0, width, height, tags)?;
 
             Ok(Self { source, info })
         }
@@ -714,7 +829,9 @@ mod ffi {
             .ok_or_else(|| MediaError::Ffms(err.message()))
     }
 
-    fn configure_rgba_output(source: NonNull<FFMS_VideoSource>) -> Result<(u32, u32), MediaError> {
+    fn configure_rgba_output(
+        source: NonNull<FFMS_VideoSource>,
+    ) -> Result<(u32, u32, super::SourceVideoMetadata), MediaError> {
         let mut err = ErrorBuf::new();
         let mut err_info = err.as_info();
 
@@ -727,6 +844,10 @@ mod ffi {
             return Err(MediaError::InvalidMetadata);
         }
 
+        let rotation_deg = match props.Rotation.rem_euclid(360) {
+            deg @ (90 | 180 | 270) => deg,
+            _ => 0,
+        };
         // SAFETY: `source` is valid and `NumFrames > 0`.
         let probe_ptr = unsafe { FFMS_GetFrame(source.as_ptr(), 0, &raw mut err_info) };
         if probe_ptr.is_null() {
@@ -736,6 +857,12 @@ mod ffi {
         let probe = unsafe { &*probe_ptr };
         let width = u32::try_from(probe.EncodedWidth).map_err(|_| MediaError::InvalidMetadata)?;
         let height = u32::try_from(probe.EncodedHeight).map_err(|_| MediaError::InvalidMetadata)?;
+        let tags = super::SourceVideoMetadata {
+            verified_cfr: None,
+            rotation_deg,
+            colorspace: probe.ColorSpace,
+            color_range: probe.ColorRange,
+        };
         let _ = crate::checked_rgba_frame_bytes(width, height)?;
 
         // SAFETY: `c"rgba"` is a static NUL-terminated C string.
@@ -762,13 +889,14 @@ mod ffi {
             return Err(MediaError::Ffms(err.message()));
         }
 
-        Ok((width, height))
+        Ok((width, height, tags))
     }
 
     fn extract_video_info(
         source: NonNull<FFMS_VideoSource>,
         width: u32,
         height: u32,
+        mut tags: super::SourceVideoMetadata,
     ) -> Result<VideoInfo, MediaError> {
         // SAFETY: `source` is valid.
         let props_ptr = unsafe { FFMS_GetVideoProperties(source.as_ptr()) };
@@ -789,6 +917,9 @@ mod ffi {
         // SAFETY: `tb_nn` is non-null and owned by `track`.
         let tb = unsafe { *tb_nn.as_ref() };
 
+        let raw_fps_num = i64::from(props.FPSNumerator);
+        let raw_fps_den = i64::from(props.FPSDenominator);
+        let mut grid = super::IndexedCfr::new(raw_fps_num, raw_fps_den, tb.Num, tb.Den);
         let mut keyframes = Vec::new();
         let mut frame_pts_ms = Vec::new();
         frame_pts_ms
@@ -799,6 +930,7 @@ mod ffi {
             // SAFETY: `track` is valid and `idx < num_frames`.
             let finfo_ptr = unsafe { FFMS_GetFrameInfo(track, frame_c) };
             if finfo_ptr.is_null() {
+                grid.observe(idx, i64::MIN);
                 frame_pts_ms.push(0);
             } else {
                 // SAFETY: `finfo_ptr` is non-null and owned by `track`.
@@ -806,13 +938,13 @@ mod ffi {
                 if finfo.KeyFrame != 0 {
                     keyframes.push(idx);
                 }
+                grid.observe(idx, finfo.PTS);
                 let pts_ms = super::pts_to_ms_rounded(finfo.PTS, tb.Num, tb.Den);
                 frame_pts_ms.push(pts_ms);
             }
         }
 
-        let raw_fps_num = i64::from(props.FPSNumerator);
-        let raw_fps_den = i64::from(props.FPSDenominator);
+        tags.verified_cfr = grid.finish(num_frames);
         let (fps_num, fps_den) = super::normalize_fps_pair(raw_fps_num, raw_fps_den);
         super::sanitize_frame_pts_ms(&mut frame_pts_ms, fps_num, fps_den);
         let (fps, duration_ms) = super::compute_ffms_fps_and_duration(
@@ -834,6 +966,7 @@ mod ffi {
             frame_pts_ms,
             sar_num: u32::try_from(props.SARNum).unwrap_or(0),
             sar_den: u32::try_from(props.SARDen).unwrap_or(0),
+            source: tags,
         })
     }
 }
@@ -981,6 +1114,39 @@ mod tests {
     }
 
     #[test]
+    fn w23_microdvd_only_raw_zero_origin_complete_cadence_is_verified() {
+        fn rate(n: i64, d: i64, pts: &[i64]) -> Option<(u64, u64)> {
+            let mut grid = IndexedCfr::new(n, d, 1, 1);
+            for (i, &tick) in pts.iter().enumerate() {
+                grid.observe(i, tick);
+            }
+            grid.finish(pts.len())
+        }
+        let rounded = [0, 42, 83, 125, 167];
+        assert_eq!(rate(24000, 1001, &rounded), Some((24000, 1001)));
+        assert_eq!(rate(0, 0, &rounded), None);
+        assert_eq!(rate(25, 1, &[0, 40]), None);
+        for pts in [
+            [0, 0, 0, 0],
+            [0, 40, 40, 120],
+            [0, 40, i64::MIN, 120],
+            [1000, 1040, 1080, 1120],
+            [-40, 0, 40, 80],
+            [0, 40, 80, 124],
+        ] {
+            assert_eq!(rate(25, 1, &pts), None, "{pts:?}");
+        }
+        // Rounded milliseconds cannot distinguish true 24 from 24000/1001
+        // over a few frames; require agreement with the whole source index.
+        let hour: Vec<_> = (0..86400).map(|i| (i * 1000 + 12) / 24).collect();
+        assert_eq!(rate(24, 1, &hour), Some((24, 1)));
+        assert_eq!(rate(24000, 1001, &hour), None);
+        let mut dropped = hour;
+        dropped[86_399] += 42;
+        assert_eq!(rate(24, 1, &dropped), None);
+    }
+
+    #[test]
     fn keyframe_navigation_works() {
         let info = VideoInfo {
             width: 1920,
@@ -994,6 +1160,7 @@ mod tests {
             frame_pts_ms: vec![0; 200],
             sar_num: 0,
             sar_den: 0,
+            source: crate::SourceVideoMetadata::default(),
         };
 
         assert!(info.is_keyframe(48));

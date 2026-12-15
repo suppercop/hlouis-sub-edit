@@ -327,6 +327,7 @@ bs_frame_props ExtractStreamVideoMeta(const AVStream *st) noexcept {
         break;
     }
     meta.colorspace = par->color_space;
+    meta.color_range = par->color_range;
     meta.primaries = par->color_primaries;
     meta.transfer = par->color_trc;
     meta.rotation_deg = ExtractStreamRotationDeg(st);
@@ -395,6 +396,10 @@ bs_frame_props PopulateFrameProps(const AVFrame *F, const bs_frame_props *Stream
         }
         if (F->colorspace != AVCOL_SPC_UNSPECIFIED)
             out.colorspace = F->colorspace;
+        if (IsFullRange(F))
+            out.color_range = AVCOL_RANGE_JPEG;
+        else if (F->color_range != AVCOL_RANGE_UNSPECIFIED)
+            out.color_range = F->color_range;
         if (F->color_primaries != AVCOL_PRI_UNSPECIFIED)
             out.primaries = F->color_primaries;
         if (F->color_trc != AVCOL_TRC_UNSPECIFIED)
@@ -2880,6 +2885,8 @@ struct bs_video {
             }
             if (StreamMeta.colorspace == AVCOL_SPC_UNSPECIFIED && F.colorspace != AVCOL_SPC_UNSPECIFIED)
                 StreamMeta.colorspace = F.colorspace;
+            if (StreamMeta.color_range == AVCOL_RANGE_UNSPECIFIED)
+                StreamMeta.color_range = F.color_range;
             if (StreamMeta.primaries == AVCOL_PRI_UNSPECIFIED && F.primaries != AVCOL_PRI_UNSPECIFIED)
                 StreamMeta.primaries = F.primaries;
             if (StreamMeta.transfer == AVCOL_TRC_UNSPECIFIED && F.transfer != AVCOL_TRC_UNSPECIFIED)
@@ -3557,6 +3564,7 @@ extern "C" void bs_video_get_props(const bs_video *v, bs_video_props *o) {
         o->interlaced_frame = v->StreamMeta.interlaced_frame;
         o->top_field_first = v->StreamMeta.top_field_first;
         o->colorspace = v->StreamMeta.colorspace;
+        o->color_range = v->StreamMeta.color_range;
         o->primaries = v->StreamMeta.primaries;
         o->transfer = v->StreamMeta.transfer;
         o->max_cll = v->StreamMeta.max_cll;
@@ -5261,6 +5269,7 @@ extern "C" void bs_quick_get_props(const bs_quick *q, bs_quick_props *o) {
         o->interlaced_frame = q->StreamMeta.interlaced_frame;
         o->top_field_first = q->StreamMeta.top_field_first;
         o->colorspace = q->StreamMeta.colorspace;
+        o->color_range = q->StreamMeta.color_range;
         o->primaries = q->StreamMeta.primaries;
         o->transfer = q->StreamMeta.transfer;
         o->max_cll = q->StreamMeta.max_cll;

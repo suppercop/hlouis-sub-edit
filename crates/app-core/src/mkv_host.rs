@@ -16,7 +16,7 @@ use mkv_import::{
 };
 use mkv_subs::{MkvError, list_tracks_cancellable};
 use ui_dialogs::ActiveDialog;
-use ui_mkv_import::MkvImportDialogState;
+use ui_mkv_import::{MAX_SEPARATE_TRACKS, MkvImportDialogState, separate_track_limit_message};
 
 use crate::{AppError, EditorApp};
 
@@ -59,6 +59,7 @@ pub(crate) struct MkvPreviewJob {
 pub(crate) struct MkvImportJob {
     pub doc_instance_id: u64,
     pub path: PathBuf,
+    record_recent: bool,
     pub cancel: Arc<AtomicBool>,
     pub progress_bits: Arc<AtomicU32>,
     pub rx: mpsc::Receiver<Result<(ImportOutput, Vec<String>), ImportError>>,
@@ -166,6 +167,7 @@ pub fn start_mkv_scan_job(app: &mut EditorApp, path: &Path) {
         retire_handle(app, job.handle.take());
     }
 
+    app.mkv_picker_records_recent = false;
     let path_owned = path.to_path_buf();
     let cancel = Arc::new(AtomicBool::new(false));
     let progress_bits = Arc::new(AtomicU32::new(0.0f32.to_bits()));
@@ -262,6 +264,35 @@ pub fn start_mkv_preview_job(app: &mut EditorApp, track_num: u64) {
     }
 }
 
+fn separate_capacity_error(app: &EditorApp) -> AppError {
+    AppError::Mkv(separate_track_limit_message(&app.shell.catalog).to_owned())
+}
+
+pub(crate) fn validate_mkv_separate_selection(
+    app: &EditorApp,
+    selected: &[u64],
+    mode: MultiTrackMode,
+) -> Result<(), AppError> {
+    if mode != MultiTrackMode::SeparateScripts || selected.len() <= MAX_SEPARATE_TRACKS {
+        return Ok(());
+    }
+
+    // Preserve the extractor's deduplication for direct callers. Picker rows are already unique.
+    let mut seen = [0; MAX_SEPARATE_TRACKS];
+    let mut count = 0;
+    for &track in selected {
+        if seen[..count].contains(&track) {
+            continue;
+        }
+        let Some(slot) = seen.get_mut(count) else {
+            return Err(separate_capacity_error(app));
+        };
+        *slot = track;
+        count += 1;
+    }
+    Ok(())
+}
+
 /// Starts a non-blocking cancellable MKV track import worker for `mkv/import` (`#50` & `#53`).
 pub fn start_mkv_import_job(app: &mut EditorApp) -> Result<(), AppError> {
     let mkv_path = app
@@ -282,6 +313,8 @@ pub fn start_mkv_import_job(app: &mut EditorApp) -> Result<(), AppError> {
             "no selectable MKV tracks selected".to_owned(),
         ));
     }
+
+    validate_mkv_separate_selection(app, &selected, mode)?;
 
     if let Some(mut old) = app.transport.mkv_import_job.take() {
         old.cancel.store(true, Ordering::Relaxed);
@@ -332,6 +365,7 @@ pub fn start_mkv_import_job(app: &mut EditorApp) -> Result<(), AppError> {
     app.transport.mkv_import_job = Some(MkvImportJob {
         doc_instance_id,
         path: mkv_path,
+        record_recent: app.mkv_picker_records_recent,
         cancel,
         progress_bits,
         rx,
@@ -342,6 +376,10 @@ pub fn start_mkv_import_job(app: &mut EditorApp) -> Result<(), AppError> {
 
 /// Cancels any active MKV scan/preview/import job cleanly (`mkv/cancel_reading`).
 pub fn cancel_mkv_jobs(app: &mut EditorApp) {
+    // Cancelling a running import can leave the picker open to retry; closing it ends that intent.
+    if app.shell.dialogs.open != Some(ActiveDialog::MkvImport) {
+        app.mkv_picker_records_recent = false;
+    }
     app.shell
         .mkv_dialog
         .cancel_flag
@@ -378,61 +416,20 @@ pub(crate) fn cancel_scan_and_preview_jobs(app: &mut EditorApp) {
     }
 }
 
-fn attach_extra_separate_mkv_tracks(
-    app: &mut EditorApp,
-    mkv_path: &Path,
-    stem: &str,
-    mut extra_tracks: Vec<(mkv_subs::TrackInfo, ass_core::ScriptFile)>,
-) {
-    if extra_tracks.is_empty() {
-        return;
-    }
-    let (sec_info, sec_script) = extra_tracks.remove(0);
-    let sec_label_path = mkv_path.with_file_name(format!("{stem}.track{}.ass", sec_info.number));
-    app.open_second_subtitle_script(
-        sec_script,
-        Some(sec_label_path),
-        second_sub::SecondSubFormat::Ass,
-    );
-    app.set_second_subtitle_mode(second_sub::SecondSubMode::Editable);
-    crate::second_sub_bridge::update_second_sub_dirty_menu_flags(app);
-    if !extra_tracks.is_empty() {
-        let skipped: Vec<String> = extra_tracks
-            .iter()
-            .map(|(t, _)| format!("#{}", t.number))
-            .collect();
-        let track_s = sec_info.number.to_string();
-        let skipped_cnt_s = skipped.len().to_string();
-        let skipped_list = skipped.join(", ");
-        let note = app.fmt_msg(
-            "warn-mkv-extra-tracks-skipped",
-            &[
-                ("track", &track_s),
-                ("count", &skipped_cnt_s),
-                ("skipped", &skipped_list),
-            ],
-            &format!(
-                "Loaded first track in main editor and track #{track_s} in Secondary Subtitle; {skipped_cnt_s} additional track(s) skipped: {skipped_list}"
-            ),
-        );
-        app.push_log_line(format!("WARN  {note}"));
-        match app.shell.mkv_dialog.status_warning {
-            Some(ref mut existing) => {
-                existing.push_str("; ");
-                existing.push_str(&note);
-            }
-            None => app.shell.mkv_dialog.status_warning = Some(note),
-        }
-    }
-}
-
 /// Applies extracted MKV subtitle script(s) and extraction warnings onto `EditorApp`.
 pub(crate) fn apply_imported_mkv_output(
     app: &mut EditorApp,
     mkv_path: &Path,
     out: ImportOutput,
     warnings: &[String],
+    record_recent: bool,
 ) -> Result<usize, AppError> {
+    // Defend the apply boundary as well: no partial document installation, even if a
+    // caller supplies ready-made output without going through either host import route.
+    if matches!(&out, ImportOutput::Separate(tracks) if tracks.len() > MAX_SEPARATE_TRACKS) {
+        return Err(separate_capacity_error(app));
+    }
+
     app.shell
         .mkv_dialog
         .record_import_result_with_warnings(Ok(&out), warnings, &app.shell.catalog);
@@ -450,14 +447,14 @@ pub(crate) fn apply_imported_mkv_output(
         .unwrap_or("no tracks imported")
         .to_owned();
 
-    let (primary_script, extra_tracks) = match out {
-        ImportOutput::Merged(s) => (s, Vec::new()),
-        ImportOutput::Separate(mut list) => {
-            if list.is_empty() {
+    let (primary_script, secondary_track) = match out {
+        ImportOutput::Merged(s) => (s, None),
+        ImportOutput::Separate(list) => {
+            let mut tracks = list.into_iter();
+            let Some((_, first)) = tracks.next() else {
                 return Err(AppError::Mkv(no_tracks_msg));
-            }
-            let (_, first) = list.remove(0);
-            (first, list)
+            };
+            (first, tracks.next())
         }
     };
 
@@ -491,7 +488,12 @@ pub(crate) fn apply_imported_mkv_output(
     app.sync_ui_from_doc();
     app.shell.file_menu.autosave_dir = Some(app.autosave_cfg.autosave_dir.clone());
 
-    attach_extra_separate_mkv_tracks(app, mkv_path, stem, extra_tracks);
+    if let Some((info, script)) = secondary_track {
+        let label = mkv_path.with_file_name(format!("{stem}.track{}.ass", info.number));
+        app.open_second_subtitle_script(script, Some(label), second_sub::SecondSubFormat::Ass);
+        app.set_second_subtitle_mode(second_sub::SecondSubMode::Editable);
+        crate::second_sub_bridge::update_second_sub_dirty_menu_flags(app);
+    }
 
     let lines_str = imported_lines.to_string();
     let path_disp = mkv_path.display().to_string();
@@ -525,6 +527,10 @@ pub(crate) fn apply_imported_mkv_output(
     } else if app.shell.dialogs.open == Some(ActiveDialog::MkvImport) {
         app.shell.dialogs.open = None;
         app.last_open_dialog = None;
+    }
+
+    if record_recent {
+        app.shell.record_recent_file(mkv_path.to_path_buf());
     }
 
     Ok(imported_lines)
@@ -614,7 +620,7 @@ fn handle_mkv_scan_result(app: &mut EditorApp, res: MkvScanResult) {
             output,
             warnings,
         } => {
-            if let Err(err) = apply_imported_mkv_output(app, &path, output, &warnings) {
+            if let Err(err) = apply_imported_mkv_output(app, &path, output, &warnings, false) {
                 app.notify_error(format!("MKV import failed: {err}"));
             }
         }
@@ -744,6 +750,7 @@ fn poll_import_job(app: &mut EditorApp) {
     match job.rx.try_recv() {
         Ok(res) => {
             let path = job.path.clone();
+            let record_recent = job.record_recent;
             if let Some(mut done_job) = app.transport.mkv_import_job.take() {
                 retire_handle(app, done_job.handle.take());
             }
@@ -763,7 +770,9 @@ fn poll_import_job(app: &mut EditorApp) {
             }
             match res {
                 Ok((out, warnings)) => {
-                    if let Err(err) = apply_imported_mkv_output(app, &path, out, &warnings) {
+                    if let Err(err) =
+                        apply_imported_mkv_output(app, &path, out, &warnings, record_recent)
+                    {
                         app.notify_error(format!("mkv/import: {err}"));
                     }
                     app.transport.invalidate();
@@ -785,7 +794,8 @@ fn poll_import_job(app: &mut EditorApp) {
                     );
                     app.shell.dialogs.open = Some(ActiveDialog::MkvImport);
                     app.last_open_dialog = app.shell.dialogs.open;
-                    app.notify_error(format!("mkv/import: {err}"));
+                    let message = ui_mkv_import::import_error_message(&err, &app.shell.catalog);
+                    app.notify_error(format!("mkv/import: {message}"));
                 }
             }
         }
@@ -878,6 +888,7 @@ mod tests {
                 ));
             s
         };
+        let before = app.shell.doc.instance_id();
         let tracks = vec![
             (make_track(1, "eng", true), make_non_empty_script("Track 1")),
             (
@@ -889,16 +900,33 @@ mod tests {
                 make_non_empty_script("Track 3"),
             ),
         ];
-
-        apply_imported_mkv_output(
+        let err = apply_imported_mkv_output(
             &mut app,
             Path::new("movie.mkv"),
             ImportOutput::Separate(tracks),
-            &["track 2 had minor warning".to_owned()],
+            &[],
+            false,
         )
-        .expect("import separate mkv");
+        .expect_err("defensive apply boundary must reject excess separate tracks");
+        assert!(err.to_string().contains("at most 2"));
+        assert_eq!(app.shell.doc.instance_id(), before);
+        assert_eq!(
+            app.second_sub.as_ref().and_then(|s| s.path.as_deref()),
+            Some(Path::new("stale_second.ass")),
+        );
 
-        // Extra track #3 triggered status_warning -> dialog must stay open so user sees the warning.
+        // Keep showing real import warnings, including a zero-events result if supplied.
+        apply_imported_mkv_output(
+            &mut app,
+            Path::new("movie.mkv"),
+            ImportOutput::Separate(vec![
+                (make_track(1, "eng", true), make_non_empty_script("Track 1")),
+                (make_track(2, "jpn", false), ScriptFile::new_default()),
+            ]),
+            &["track 2 had a minor warning".to_owned()],
+            false,
+        )
+        .expect("apply a two-track result with warnings");
         assert!(app.shell.mkv_dialog.status_warning.is_some());
         assert_eq!(app.shell.dialogs.open, Some(ActiveDialog::MkvImport));
 
@@ -909,6 +937,7 @@ mod tests {
             Path::new("movie2.mkv"),
             ImportOutput::Merged(make_non_empty_script("Merged clean")),
             &[],
+            false,
         )
         .expect("import merged mkv");
         assert!(app.second_sub.is_none());

@@ -82,6 +82,121 @@ fn e2e_apply_karaoke_template_direct_without_dialog_preserves_templates_and_undo
         && e.text() != "stale fx line"));
 }
 
+// Exercise the menu's queued, off-thread Apply, not just the templater library.
+fn apply_karaoke_templates(app: &mut EditorApp) {
+    app.shell.dialogs.kara_last_log.clear();
+    app.shell.execute_command("automation/kara_templater/apply");
+    app.media_post_show(&egui::Context::default(), &ZeroClock);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while app.is_kara_templater_running() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "template job timed out"
+        );
+        app.media_pre_show(&ZeroClock);
+        std::thread::yield_now();
+    }
+    assert!(
+        !app.shell.dialogs.kara_last_log.is_empty(),
+        "{:?}",
+        app.notice
+    );
+}
+
+#[test]
+fn resampled_karaoke_reapplies_at_current_playres_without_rescaling_lua() {
+    const SCRIPT: &str = r#"[Script Info]
+ScriptType: v4.00+
+PlayResX: 1920
+PlayResY: 960
+LayoutResX: 1920
+LayoutResY: 960
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,kt_x = meta.res_x / 4; kt_y = meta.res_y / 2
+Comment: 4,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl noblank,!retime("syl",0,0)!{\pos(!kt_x!,!kt_y!)\fs!line.styleref.fontsize!\clip(0,0,!meta.res_x!,!meta.res_y!)}
+Comment: 7,0:00:00.00,0:00:00.00,Default,,0,0,0,template pre-line notext,{\pos(120,240)\fs30\clip(0,0,480,320)}Fixed
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{\k40}Ka{\k60}ra
+"#;
+    const ORIGINAL: &str = r"{\pos(480,480)\fs48\clip(0,0,1920,960)}";
+    const DOUBLE: &str = r"{\pos(960,960)\fs96\clip(0,0,3840,1920)}";
+    const FIXED: &str = r"{\pos(120,240)\fs30\clip(0,0,480,320)}Fixed";
+    const FIXED_SCALED: &str = r"{\pos(240,480)\fs60\clip(0,0,960,640)}Fixed";
+
+    let check = |app: &EditorApp, responsive: &str, fixed: &str| {
+        let script = app.shell.doc.script();
+        let saved = ass_core::serialize_ass(script);
+        for source in SCRIPT.lines().filter(|s| s.starts_with("Comment:")) {
+            assert!(
+                saved.lines().any(|s| s == source),
+                "source changed: {source}"
+            );
+        }
+        let mut fx: Vec<_> = script
+            .events()
+            .filter(|e| e.effect() == "fx")
+            .map(|e| {
+                assert_eq!(e.kind(), EventKind::Dialogue);
+                (
+                    e.layer(),
+                    e.start().as_cs(),
+                    e.end().as_cs(),
+                    e.text().to_owned(),
+                )
+            })
+            .collect();
+        fx.sort_unstable();
+        assert_eq!(
+            fx,
+            [
+                (4, 100, 140, format!("{responsive}Ka")),
+                (4, 140, 200, format!("{responsive}ra")),
+                (7, 100, 200, fixed.to_owned()),
+            ]
+        );
+    };
+
+    let mut app = EditorApp::new_without_demo_media(parse_ass(SCRIPT).value);
+    apply_karaoke_templates(&mut app);
+    check(&app, ORIGINAL, FIXED);
+
+    app.execute_command("tool/resample").expect("open resample");
+    app.shell.dialogs.models.resample.dest_x = 3840;
+    app.shell.dialogs.models.resample.dest_y = 1920;
+    app.execute_command("dialog/resample/apply")
+        .expect("resample");
+    let info = app.shell.doc.script().script_info().expect("script info");
+    assert_eq!(info.get("PlayResX"), Some("3840"));
+    assert_eq!(info.get("PlayResY"), Some("1920"));
+    assert_eq!(info.get("LayoutResX"), Some("1920"));
+    assert_eq!(info.get("LayoutResY"), Some("960"));
+    // Resampling scales existing output without running the template.
+    check(&app, DOUBLE, FIXED_SCALED);
+    app.notice.take().expect("template notice");
+
+    // A saved and reopened script has no in-memory record of the original resolution.
+    let resampled = ass_core::serialize_ass(app.shell.doc.script());
+    let mut reopened = EditorApp::new_without_demo_media(parse_ass(&resampled).value);
+    apply_karaoke_templates(&mut reopened);
+    check(&reopened, DOUBLE, FIXED);
+
+    // Only manual Apply regenerates FX. The literal control returns to authored
+    // coordinates, while resolution-aware FX agree with the scaled result.
+    apply_karaoke_templates(&mut app);
+    check(&app, DOUBLE, FIXED);
+    let saved = ass_core::serialize_ass(app.shell.doc.script());
+    apply_karaoke_templates(&mut app);
+    check(&app, DOUBLE, FIXED);
+    assert_eq!(ass_core::serialize_ass(app.shell.doc.script()), saved);
+    app.execute_command("edit/undo").expect("undo reapply");
+    check(&app, DOUBLE, FIXED_SCALED);
+}
+
 #[test]
 fn e2e_auto_leadin_clean_tags_select_overlaps_strip_tags_and_undo() {
     let script = parse_ass(

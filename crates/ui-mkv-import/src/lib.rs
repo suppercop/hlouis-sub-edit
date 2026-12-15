@@ -19,6 +19,17 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// Open Separately uses the main editor and its single Secondary Subtitle slot.
+pub const MAX_SEPARATE_TRACKS: usize = 2;
+
+/// Preflight explanation shared by the picker and the editor host.
+#[must_use]
+pub fn separate_track_limit_message(catalog: &Catalog) -> &str {
+    catalog.get("mkv-import-separate-limit").unwrap_or(
+        "Open Separately supports at most 2 tracks. Deselect tracks or use Merge to import them all.",
+    )
+}
+
 /// Action emitted by [`show_mkv_import_dialog`] and [`show_mkv_import_window`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MkvImportAction {
@@ -89,6 +100,26 @@ impl Default for MkvImportDialogState {
     }
 }
 
+/// One message for the track picker, direct import and background error notice.
+#[must_use]
+pub fn import_error_message(error: &ImportError, catalog: &Catalog) -> String {
+    if let ImportError::IncompatibleAssGrid { first, second, key } = error {
+        let mut message = String::new();
+        if catalog.format_into(
+            "mkv-import-grid-conflict",
+            &[
+                ("first", &first.to_string()),
+                ("second", &second.to_string()),
+                ("key", key),
+            ],
+            &mut message,
+        ) {
+            return message;
+        }
+    }
+    error.to_string()
+}
+
 impl MkvImportDialogState {
     /// Initializes dialog state from a populated [`TrackPickerModel`].
     #[must_use]
@@ -133,7 +164,7 @@ impl MkvImportDialogState {
                 self.status_warning = Some(format!("{zero_msg}: {err}"));
             }
             Err(err) => {
-                self.status_warning = Some(err.to_string());
+                self.status_warning = Some(import_error_message(err, catalog));
             }
             Ok(output) => {
                 let empty = match output {
@@ -980,24 +1011,6 @@ pub fn show_mkv_import_dialog(
         state.status_warning = None;
         state.import_warnings.clear();
     }
-    if let Some(tn) = double_click_import {
-        state.focused_track = Some(tn);
-        action = MkvImportAction::ImportSelected {
-            track_numbers: vec![tn],
-            mode: state.multi_mode,
-        };
-    } else if let Some(tn) = focus_track {
-        state.focused_track = Some(tn);
-        if action == MkvImportAction::None
-            && state
-                .picker
-                .rows()
-                .iter()
-                .any(|r| r.track_number == tn && r.selectable)
-        {
-            action = MkvImportAction::RequestPreview(tn);
-        }
-    }
 
     ui.add_space(6.0);
 
@@ -1019,7 +1032,7 @@ pub fn show_mkv_import_dialog(
             MultiTrackMode::SeparateScripts,
             catalog
                 .get("mkv-import-separate")
-                .unwrap_or("Open each selected track as a separate document"),
+                .unwrap_or("Open selected tracks separately"),
         );
     });
     ui.add_space(3.0);
@@ -1035,6 +1048,27 @@ pub fn show_mkv_import_dialog(
         .iter()
         .filter(|r| r.selected && r.selectable)
         .count();
+    let over_separate_limit =
+        state.multi_mode == MultiTrackMode::SeparateScripts && selected_count > MAX_SEPARATE_TRACKS;
+    if let Some(tn) = double_click_import.filter(|_| !over_separate_limit) {
+        state.focused_track = Some(tn);
+        action = MkvImportAction::ImportSelected {
+            track_numbers: vec![tn],
+            mode: state.multi_mode,
+        };
+    } else if let Some(tn) = focus_track {
+        state.focused_track = Some(tn);
+        if action == MkvImportAction::None
+            && state
+                .picker
+                .rows()
+                .iter()
+                .any(|r| r.track_number == tn && r.selectable)
+        {
+            action = MkvImportAction::RequestPreview(tn);
+        }
+    }
+
     if selected_count > 1 {
         let mut selected_desc = catalog
             .get("mkv-import-selected-tracks")
@@ -1060,7 +1094,12 @@ pub fn show_mkv_import_dialog(
             }
         }
         ui.add(egui::Label::new(egui::RichText::new(selected_desc).weak()).truncate());
-        if state.multi_mode == MultiTrackMode::SeparateScripts {
+        if over_separate_limit {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                separate_track_limit_message(catalog),
+            );
+        } else if state.multi_mode == MultiTrackMode::SeparateScripts {
             ui.colored_label(
                 ui.visuals().warn_fg_color,
                 catalog.get("mkv-import-separate-multi-hint").unwrap_or(
@@ -1084,7 +1123,7 @@ pub fn show_mkv_import_dialog(
             });
     }
 
-    let enabled = selected_count > 0 && !state.in_progress;
+    let enabled = selected_count > 0 && !state.in_progress && !over_separate_limit;
     let ok_prefix = catalog.get("btn-ok").unwrap_or("OK");
     let ok_lbl = state.ok_button_text(ok_prefix, selected_count);
     let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
@@ -1251,6 +1290,23 @@ mod tests {
     }
 
     #[test]
+    fn incompatible_grid_message_names_tracks_and_gives_a_safe_next_step() {
+        let err = ImportError::IncompatibleAssGrid {
+            first: 12,
+            second: 23,
+            key: "LayoutResX",
+        };
+        for (locale, action) in [(Locale::En, "one at a time"), (Locale::Vi, "từng track")] {
+            let mut state = MkvImportDialogState::default();
+            state.record_import_result(Err(&err), &Catalog::for_locale(locale));
+            let warning = state.status_warning.expect("visible conflict warning");
+            for part in ["12", "23", "LayoutResX", action] {
+                assert!(warning.contains(part), "{warning}");
+            }
+        }
+    }
+
+    #[test]
     fn non_zero_event_error_does_not_prepend_zero_events_message() {
         let mut state = MkvImportDialogState::default();
         let cat = Catalog::for_locale(Locale::En);
@@ -1402,7 +1458,7 @@ mod tests {
         let cancel_label = cat.get("btn-cancel").unwrap_or("Cancel").to_owned();
         let separate_label = cat
             .get("mkv-import-separate")
-            .unwrap_or("Open each selected track as a separate document")
+            .unwrap_or("Open selected tracks separately")
             .to_owned();
         let merge_label = cat
             .get("mkv-import-merge")
@@ -1759,6 +1815,119 @@ mod tests {
             assert!(
                 harness.query_by_label_contains(hint_needle).is_some(),
                 "{loc_name}: Separate-mode hint must warn about Secondary Subtitle replacement"
+            );
+        }
+    }
+
+    fn push_test_double_click(events: &mut Vec<egui::Event>, center: egui::Pos2) {
+        events.push(egui::Event::PointerMoved(center));
+        events.extend(
+            [true, false, true, false].map(|pressed| egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }),
+        );
+    }
+
+    #[test]
+    fn separate_over_capacity_disables_import_without_discarding_selection_en_and_vi() {
+        use egui_kittest::kittest::NodeT;
+        let mkv = build_synthetic_mkv_with_68_sub_tracks();
+        let tracks = list_tracks(Cursor::new(&mkv)).expect("list tracks");
+        for locale in [Locale::En, Locale::Vi] {
+            let picker = TrackPickerModel::from_tracks(&tracks);
+            let mut state = MkvImportDialogState::from_picker(picker);
+            state.multi_mode = MultiTrackMode::SeparateScripts;
+            state.picker.toggle_select(2);
+            state.picker.toggle_select(3);
+            let cat = Catalog::for_locale(locale);
+            let ok = cat.get("btn-ok").expect("OK label");
+            let ok3 = format!("{ok} (3)");
+            let ok2 = format!("{ok} (2)");
+            let shared = Rc::new(RefCell::new((state, Vec::new())));
+            let captured = Rc::clone(&shared);
+            let fonts = ui_theme::build_fast_font_definitions();
+            let mut first_frame = true;
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(880.0, 600.0))
+                .with_accessibility_check(false)
+                .build_ui(move |ui| {
+                    if first_frame {
+                        ui.ctx().set_fonts(fonts.clone());
+                        first_frame = false;
+                    }
+                    let (state, actions) = &mut *captured.borrow_mut();
+                    let action = show_mkv_import_dialog(ui, state, &cat);
+                    if matches!(action, MkvImportAction::ImportSelected { .. }) {
+                        actions.push(action);
+                    }
+                });
+            harness.run();
+            let button = harness.get_by_label(&ok3);
+            assert!(
+                button.accesskit_node().is_disabled(),
+                "{locale:?}: three Separate tracks must not be submitted"
+            );
+            button.click();
+            harness.key_press(egui::Key::Enter);
+            harness.run();
+            assert!(shared.borrow().1.is_empty(), "{locale:?}: no import action");
+            let notice = Catalog::for_locale(locale)
+                .get("mkv-import-separate-limit")
+                .expect("localized maximum-two warning")
+                .to_owned();
+            assert!(
+                harness.query_by_label_contains(&notice).is_some(),
+                "{locale:?}: preflight notice"
+            );
+            assert_eq!(shared.borrow().0.selected_track_numbers(), [1, 2, 3]);
+
+            if locale == Locale::En {
+                let center = harness
+                    .get_by_label("#2 S_TEXT/UTF8 | vie | Track 2 [Default]")
+                    .rect()
+                    .center();
+                push_test_double_click(&mut harness.input_mut().events, center);
+                harness.run();
+                assert!(
+                    shared.borrow().1.is_empty(),
+                    "double-click must not bypass the warning"
+                );
+            }
+
+            // Switching to Merge can submit the same three without silent deselection.
+            shared.borrow_mut().0.multi_mode = MultiTrackMode::MergeSeparateStyles;
+            harness.run();
+            let button = harness.get_by_label(&ok3);
+            assert!(!button.accesskit_node().is_disabled());
+            button.click();
+            harness.run();
+            assert_eq!(
+                shared.borrow_mut().1.pop(),
+                Some(MkvImportAction::ImportSelected {
+                    track_numbers: vec![1, 2, 3],
+                    mode: MultiTrackMode::MergeSeparateStyles,
+                })
+            );
+
+            // Unticking down to two in Separate mode enables the footer again.
+            let mut s = shared.borrow_mut();
+            s.0.multi_mode = MultiTrackMode::SeparateScripts;
+            s.0.picker.toggle_select(3);
+            drop(s);
+            harness.run();
+            let button = harness.get_by_label(&ok2);
+            assert!(!button.accesskit_node().is_disabled());
+            button.click();
+            harness.run();
+            assert_eq!(
+                shared.borrow_mut().1.pop(),
+                Some(MkvImportAction::ImportSelected {
+                    track_numbers: vec![1, 2],
+                    mode: MultiTrackMode::SeparateScripts,
+                })
             );
         }
     }

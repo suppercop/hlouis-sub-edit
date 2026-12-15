@@ -57,6 +57,13 @@ struct ActiveLinePlayback {
     end_ms: i64,
 }
 
+/// The authored seek may still be in transit when the backend refines a provisional timeline.
+#[derive(Clone, Copy)]
+struct StartupProjectSeek {
+    authored_frame: u32,
+    applied_position: (i64, u32),
+}
+
 /// Per-session transport bookkeeping (what was last pushed to the providers).
 #[allow(clippy::struct_excessive_bools)]
 pub struct TransportState {
@@ -143,6 +150,9 @@ pub struct TransportState {
     pub(crate) cached_frame_bounds: Option<CachedFrameBounds>,
     /// Tracks whether playback/audio was active before a video seekbar drag started (`#94`).
     pub(crate) seek_drag_resume: bool,
+    /// Subtitle document active when the current file-backed video was opened. An inherited
+    /// video can remain visible without taking ownership of the next document's authored link.
+    pub(crate) video_opened_for_document: Option<u64>,
     /// Extra links awaiting the same decision as the project video.
     pub(crate) pending_sidecars: crate::linked_inputs::Sidecars,
     /// Pending `[Aegisub Project Garbage]` `Video Position` frame restored when `save_ui_state_in_script` is enabled.
@@ -155,6 +165,7 @@ pub struct TransportState {
     /// Set when a saved video position was just applied while the active line is still unsynced:
     /// the next active-line sync must not seek the video back to that line.
     pub(crate) keep_restored_video_pos: bool,
+    startup_project_seek: Option<StartupProjectSeek>,
     /// Tracked launcher threads for `File -> New Window` (`I-11`).
     pub(crate) new_window_launchers: Vec<WindowLauncherHandle>,
 }
@@ -220,11 +231,13 @@ impl Default for TransportState {
             vad_scan_pending_key: None,
             cached_frame_bounds: None,
             seek_drag_resume: false,
+            video_opened_for_document: None,
             pending_sidecars: crate::linked_inputs::Sidecars::default(),
             pending_project_video_pos: None,
             pending_project_video_zoom: None,
             pending_project_video_target: None,
             keep_restored_video_pos: false,
+            startup_project_seek: None,
             new_window_launchers: Vec::new(),
         }
     }
@@ -292,6 +305,10 @@ pub(crate) struct PendingVideoTrackRestore {
 }
 
 impl TransportState {
+    pub(crate) fn clear_startup_project_seek(&mut self) {
+        self.startup_project_seek = None;
+    }
+
     /// Forces the next frame to re-push the script and re-request the displayed frame.
     pub fn invalidate(&mut self) {
         self.video_gen = self.video_gen.wrapping_add(1);
@@ -460,6 +477,8 @@ impl EditorApp {
         self.video
             .set_deinterlace_mode(self.shell.settings.video.deinterlace_mode);
         self.video_path = Some(path.to_path_buf());
+        self.transport.clear_startup_project_seek();
+        self.transport.video_opened_for_document = Some(self.shell.doc.instance_id());
         self.pending_remembered_video = None;
         self.transport.pending_sidecars = crate::linked_inputs::Sidecars::default();
         self.shell.file_menu.video_path_loaded = true;
@@ -718,6 +737,7 @@ impl EditorApp {
         self.shell.video_tracks = tracks;
         self.shell.active_video_track = Some(stream_index);
         self.transport.pending_track_restore = Some(restore);
+        self.transport.clear_startup_project_seek();
         self.transport.invalidate();
         let label = self
             .shell
@@ -746,6 +766,8 @@ impl EditorApp {
         crate::sign_tracker_host::reset_for_video_change(self);
         self.video = Box::new(provider);
         self.video_path = None;
+        self.transport.clear_startup_project_seek();
+        self.transport.video_opened_for_document = None;
         self.shell.file_menu.video_path_loaded = false;
         self.shell.file_menu.video_has_subtitles = false;
         self.transport.video_sub_probe_rx = None;
@@ -786,10 +808,10 @@ impl EditorApp {
     /// Applies stream Display Matrix rotation (`0`/`90`/`180`/`270` degrees clockwise) unless
     /// the user has manually overridden rotation for the active video.
     pub fn apply_auto_display_rotation(&mut self, deg: i32) {
-        if self.transport.manual_rotation_override {
-            return;
+        if !self.transport.manual_rotation_override {
+            self.shell.video.display.rotation = deg_to_rotation(deg);
         }
-        self.shell.video.display.rotation = deg_to_rotation(deg);
+        self.refresh_video_script_target();
     }
 
     /// Sets manual display rotation and blocks automatic Display Matrix updates until the next
@@ -797,9 +819,39 @@ impl EditorApp {
     pub fn set_manual_video_rotation(&mut self, rotation: Rotation) {
         self.transport.manual_rotation_override = true;
         self.shell.video.display.rotation = rotation;
+        self.refresh_video_script_target();
         let deg = self.effective_display_rotation_deg();
         self.video.set_manual_rotation_override(Some(deg));
         self.transport.invalidate();
+    }
+
+    // Exact-index metadata can arrive while a prompt is visible. Keep the
+    // read-only target in sync without touching any user-entered draft.
+    fn refresh_video_script_target(&mut self) {
+        use ui_dialogs::ActiveDialog;
+        let (w, h) = self.video_script_dimensions();
+        self.shell.video_details.display_size = Some((w, h));
+        let matrix = self.shell.video_details.ycbcr_matrix;
+        let target = self.shell.video_details.ass_matrix_target();
+        match self.shell.dialogs.open {
+            Some(ActiveDialog::MismatchPrompt) => {
+                self.shell.ycbcr_mismatch.video_res = format!("{w}x{h}");
+                self.shell.ycbcr_mismatch.video_matrix = matrix;
+            }
+            Some(ActiveDialog::Properties) => {
+                let props = &mut self.shell.dialogs.properties_extra;
+                props.video_width = w;
+                props.video_height = h;
+                target.clone_into(&mut props.video_ycbcr_matrix);
+            }
+            Some(ActiveDialog::Resample) => {
+                let re = &mut self.shell.dialogs.resample_extra;
+                re.video_width = w;
+                re.video_height = h;
+                target.clone_into(&mut re.video_ycbcr_matrix);
+            }
+            _ => {}
+        }
     }
 
     /// Returns the effective display rotation angle in clockwise degrees (`0`, `90`, `180`, `270`).
@@ -811,6 +863,15 @@ impl EditorApp {
             Rotation::Deg180 => 180,
             Rotation::Deg270 => 270,
         }
+    }
+
+    /// Square-pixel destination for ASS. Keep coded dimensions for raster and tracker tools.
+    #[must_use]
+    pub(crate) fn video_script_dimensions(&self) -> (u32, u32) {
+        self.shell
+            .video
+            .display
+            .script_dimensions(self.video.width(), self.video.height())
     }
 
     /// Returns the upright post-rotation video dimensions `(width, height)` in pixels (`H08-01`).
@@ -1305,12 +1366,11 @@ impl EditorApp {
     }
 
     fn apply_refined_meta(&mut self, meta: &VideoMeta, position: Option<(i64, u32)>) {
+        self.drop_superseded_startup_project_seek();
         let kfs = self.timeline_keyframes(&meta.keyframes);
         let Some(pb) = self.shell.playback.as_mut() else {
             return;
         };
-        let (pts_ms, frame) =
-            position.unwrap_or_else(|| (pb.current_time_ms(), pb.current_frame()));
         let effective_tc = if self.shell.timecodes_path.is_some() {
             self.shell
                 .loaded_timecodes
@@ -1320,6 +1380,13 @@ impl EditorApp {
             self.shell.loaded_timecodes = Some(meta.timecodes.clone());
             meta.timecodes.clone()
         };
+        let restored = self.transport.startup_project_seek.map(|seek| {
+            let frame = seek.authored_frame.min(meta.frame_count.saturating_sub(1));
+            (effective_tc.frame_to_time_ms(frame, TimeType::Exact), frame)
+        });
+        let (pts_ms, frame) = restored
+            .or(position)
+            .unwrap_or_else(|| (pb.current_time_ms(), pb.current_frame()));
         self.shell.loaded_keyframes.clone_from(&kfs);
         pb.replace_timeline(effective_tc, meta.frame_count, kfs.clone(), pts_ms, frame);
         self.shell.editbox.invalidate_cache();
@@ -1330,7 +1397,11 @@ impl EditorApp {
         let tc = self.active_video_timecodes();
         self.refresh_markers(&kfs, &tc);
         crate::dialogs_extra_bridge::sync_video_details_from_provider(self);
-        if !self.video.presented_frame_exact(cur_frame) {
+        if let Some(ref mut seek) = self.transport.startup_project_seek {
+            seek.applied_position = (cur_ms, cur_frame);
+            // A request against the provisional timeline may have been clamped or remapped.
+            self.transport.requested_frame = None;
+        } else if !self.video.presented_frame_exact(cur_frame) {
             self.transport.requested_frame = None;
         }
         self.transport.last_snippet_frame_cs = None;
@@ -1820,6 +1891,18 @@ impl EditorApp {
     /// Per-frame work before the UI is laid out: drain provider events and feed the audio master
     /// clock into the playback controller.
     pub fn media_pre_show(&mut self, clock: &dyn Clock) {
+        self.drop_superseded_startup_project_seek();
+        // Only retire against a frame presented before this batch. Packet/ExactReady can be
+        // in the same poll as a Frame event and describe an older worker position.
+        if self.transport.startup_project_seek.is_some_and(|seek| {
+            let frame = seek.authored_frame;
+            seek.applied_position.1 == frame
+                && self.transport.requested_frame == Some(frame)
+                && self.video.presented_frame() == Some(frame)
+                && self.video.presented_frame_exact(frame)
+        }) {
+            self.transport.clear_startup_project_seek();
+        }
         let mut events = Vec::new();
         self.video.poll(&mut events);
         if let Some(a) = self.audio.as_mut() {
@@ -2315,7 +2398,16 @@ impl EditorApp {
 
     /// Called right after a saved project video position was applied: when the active line has not
     /// been synced to the transport yet, the next sync must not seek the video away from that position.
-    pub(crate) fn arm_keep_restored_video_pos(&mut self) {
+    pub(crate) fn arm_keep_restored_video_pos(&mut self, authored_frame: u32) {
+        self.transport.startup_project_seek = self
+            .shell
+            .playback
+            .as_ref()
+            .filter(|pb| !pb.is_playing())
+            .map(|pb| StartupProjectSeek {
+                authored_frame,
+                applied_position: (pb.current_time_ms(), pb.current_frame()),
+            });
         let active_idx = self.shell.doc.active_line();
         let active_sid = active_idx.and_then(|idx| {
             self.shell
@@ -2327,6 +2419,17 @@ impl EditorApp {
         });
         self.transport.keep_restored_video_pos = active_idx != self.transport.last_active_line
             || active_sid != self.transport.last_active_line_id;
+    }
+
+    fn drop_superseded_startup_project_seek(&mut self) {
+        if self.transport.startup_project_seek.is_some_and(|seek| {
+            !self.shell.playback.as_ref().is_some_and(|pb| {
+                !pb.is_playing()
+                    && (pb.current_time_ms(), pb.current_frame()) == seek.applied_position
+            })
+        }) {
+            self.transport.clear_startup_project_seek();
+        }
     }
 
     /// Synchronizes both `transport.last_active_line` and `transport.last_active_line_id` so
@@ -2527,6 +2630,8 @@ impl EditorApp {
         self.stage1_timeline = None;
         self.pending_reconcile = None;
         self.video_path = None;
+        self.transport.clear_startup_project_seek();
+        self.transport.video_opened_for_document = None;
         self.shell.file_menu.video_path_loaded = false;
         self.shell.file_menu.video_has_subtitles = false;
         self.transport.video_sub_probe_rx = None;
@@ -6015,6 +6120,30 @@ mod debounce_tests {
             Some(15)
         );
         assert!(app.shell.status_message.contains("Angle 2 720p"));
+    }
+
+    #[test]
+    fn w23_sar_late_rotation_refreshes_prompt_preserving_manual_override() {
+        let mut app = EditorApp::new_without_demo_media(build_demo_script(2));
+        app.attach_video_provider(
+            Box::new(crate::media::DummyVideoProvider::new(720, 576, 24, 1)),
+            None,
+        );
+        app.shell.set_video_sar(64, 45);
+        app.shell.dialogs.open = Some(ui_dialogs::ActiveDialog::MismatchPrompt);
+        app.handle_media_event(MediaEvent::VideoDisplayRotation(90));
+        assert_eq!(app.shell.ycbcr_mismatch.video_res, "576x1024");
+        app.set_manual_video_rotation(Rotation::Deg180);
+        app.handle_media_event(MediaEvent::VideoDisplayRotation(270));
+        assert_eq!(app.shell.ycbcr_mismatch.video_res, "1024x576");
+        app.shell.dialogs.open = Some(ui_dialogs::ActiveDialog::Resample);
+        app.shell.dialogs.resample_extra.source_x = 314;
+        app.set_manual_video_rotation(Rotation::Deg90);
+        let re = &app.shell.dialogs.resample_extra;
+        assert_eq!(
+            (re.video_width, re.video_height, re.source_x),
+            (576, 1024, 314)
+        );
     }
 
     #[test]

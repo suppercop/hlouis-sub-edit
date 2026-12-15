@@ -29,7 +29,7 @@ pub enum CollectorAction {
     SymlinkToFolder,
     /// Copy all required font files into the saved subtitle script's parent directory.
     CopyToScriptFolder,
-    /// Package all required font files into a standard uncompressed (STORE) ZIP archive.
+    /// Package required font files into a standard uncompressed (STORE) ZIP archive if any were found.
     CopyToZip,
     /// Read all required font files into memory (`(filename, bytes)`) for `[Fonts]` attachment.
     AttachToSubtitles,
@@ -85,6 +85,7 @@ pub struct CollectorResult {
     pub log: Vec<CollectorLogEntry>,
     pub collected_files: Vec<PathBuf>,
     pub attached_fonts: Vec<(String, Vec<u8>)>,
+    /// The archive written by a ZIP collection, or `None` if no archive was written.
     pub zip_path: Option<PathBuf>,
 }
 
@@ -969,7 +970,8 @@ fn read_font_entries(
 /// - [`CollectorAction::CopyToScriptFolder`]: copies required font files to `script_path`'s
 ///   parent folder (returns [`FontsCollectorError::ScriptNotSaved`] if `script_path` is `None`).
 /// - [`CollectorAction::CopyToZip`]: writes a standard uncompressed ZIP archive at `destination`
-///   (or `destination/fonts.zip` if `destination` is an existing directory).
+///   (or `destination/fonts.zip` if `destination` is an existing directory). If there are no font
+///   files to collect, logs a warning and leaves the destination untouched.
 /// - [`CollectorAction::AttachToSubtitles`]: reads required font bytes into
 ///   [`CollectorResult::attached_fonts`] ready to embed into `[Fonts]`.
 ///
@@ -1011,6 +1013,29 @@ pub fn run_fonts_collector_localized(
     )
 }
 
+fn validate_collector_destination(
+    action: CollectorAction,
+    destination: Option<&Path>,
+    script_path: Option<&Path>,
+) -> Result<(), FontsCollectorError> {
+    match action {
+        CollectorAction::CheckOnly | CollectorAction::AttachToSubtitles => {}
+        CollectorAction::CopyToFolder
+        | CollectorAction::SymlinkToFolder
+        | CollectorAction::CopyToZip => {
+            if destination.is_none() {
+                return Err(FontsCollectorError::MissingDestination);
+            }
+        }
+        CollectorAction::CopyToScriptFolder => {
+            if script_path.is_none() {
+                return Err(FontsCollectorError::ScriptNotSaved);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Cancellable variant of [`run_fonts_collector_localized`] polling `cancel` before font lookup
 /// and across every filesystem/ZIP/attachment step.
 ///
@@ -1028,21 +1053,7 @@ pub fn run_fonts_collector_localized_cancellable(
     if is_cancelled(cancel) {
         return Err(FontsCollectorError::Cancelled);
     }
-    match action {
-        CollectorAction::CheckOnly | CollectorAction::AttachToSubtitles => {}
-        CollectorAction::CopyToFolder
-        | CollectorAction::SymlinkToFolder
-        | CollectorAction::CopyToZip => {
-            if destination.is_none() {
-                return Err(FontsCollectorError::MissingDestination);
-            }
-        }
-        CollectorAction::CopyToScriptFolder => {
-            if script_path.is_none() {
-                return Err(FontsCollectorError::ScriptNotSaved);
-            }
-        }
-    }
+    validate_collector_destination(action, destination, script_path)?;
 
     let report = check_fonts(script, provider);
     if is_cancelled(cancel) {
@@ -1077,6 +1088,14 @@ pub fn run_fonts_collector_localized_cancellable(
                 .unwrap_or_else(|| Path::new("."));
             collected_files =
                 copy_font_files_to_dir(&source_files, dest_dir, &mut log, vi, cancel)?;
+        }
+        CollectorAction::CopyToZip if source_files.is_empty() => {
+            let msg = if vi {
+                "Không có tệp phông để đóng gói. Không tạo hay thay đổi tệp ZIP."
+            } else {
+                "No font files to archive. No ZIP was created or changed."
+            };
+            push_log(&mut log, CollectorLogSeverity::Warning, msg.to_owned());
         }
         CollectorAction::CopyToZip => {
             let dest = destination.ok_or(FontsCollectorError::MissingDestination)?;
@@ -1279,6 +1298,97 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Hello {\\fnRoboto\\b1}Tiếng 
         assert_eq!(res_script.collected_files.len(), 2);
         assert!(script_dir.join("segoeui.ttf").exists());
         assert!(script_dir.join("Roboto-Bold.ttf").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn collector_empty_zip_leaves_existing_archive_unchanged() {
+        let base = temp_collector_dir("zip_empty_existing");
+        let archive_dir = base.join("archive");
+        fs::create_dir(&archive_dir).expect("create archive directory");
+        let font = base.join("segoeui.ttf");
+        fs::write(&font, [42; 41]).expect("seed font fixture");
+        let mut provider = MockFontFileProvider::default();
+        provider.add_full_font(FontSpec::new("Segoe UI", WEIGHT_NORMAL, false), vec![font]);
+        let script = sample_script();
+        let archive = archive_dir.join("fonts.zip");
+
+        // Create a valid, nonempty archive via the same entry point (despite one missing font).
+        let seeded = run_fonts_collector(
+            &script,
+            &provider,
+            CollectorAction::CopyToZip,
+            Some(&archive_dir),
+            None,
+        )
+        .expect("seed archive");
+        assert_eq!(seeded.zip_path.as_deref(), Some(archive.as_path()));
+        let before = fs::read(&archive).expect("read seed archive");
+        assert_eq!(before.len(), 161);
+
+        let empty = run_fonts_collector(
+            &script,
+            &MockFontFileProvider::default(),
+            CollectorAction::CopyToZip,
+            Some(&archive_dir),
+            None,
+        )
+        .expect("inspect fonts with none available");
+        let after = fs::read(&archive).expect("read archive after empty collection");
+        assert_eq!(
+            after.len(),
+            before.len(),
+            "empty collection replaced the archive"
+        );
+        assert_eq!(after, before);
+        assert_eq!(
+            fs::read_dir(&archive_dir)
+                .expect("list archive directory")
+                .count(),
+            1
+        );
+        assert!(empty.zip_path.is_none());
+        assert_eq!(empty.collected_files, [] as [PathBuf; 0]);
+        assert_eq!(empty.report.missing_fonts.len(), 2);
+        assert!(empty.log.iter().any(|entry| {
+            entry.severity == CollectorLogSeverity::Warning
+                && entry.message == "No font files to archive. No ZIP was created or changed."
+        }));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn collector_empty_zip_does_not_create_destination() {
+        let base = temp_collector_dir("zip_empty_new");
+        let new_dir = base.join("new");
+        let archive = new_dir.join("fonts.zip");
+        let mut provider = MockFontFileProvider::default();
+        provider.add_full_font(FontSpec::new("Segoe UI", WEIGHT_NORMAL, false), Vec::new());
+        provider.add_full_font(FontSpec::new("Roboto", WEIGHT_BOLD, false), Vec::new());
+
+        let result = run_fonts_collector_localized(
+            &sample_script(),
+            &provider,
+            CollectorAction::CopyToZip,
+            Some(&archive),
+            None,
+            true,
+        )
+        .expect("inspect fonts with no backing files");
+        assert!(!archive.exists(), "empty collection created an archive");
+        assert!(
+            !new_dir.exists(),
+            "empty collection created destination directory"
+        );
+        assert!(result.zip_path.is_none());
+        assert_eq!(result.report.missing_fonts, [] as [crate::FontUsage; 0]);
+        assert!(result.log.iter().any(|entry| {
+            entry.severity == CollectorLogSeverity::Warning
+                && entry.message
+                    == "Không có tệp phông để đóng gói. Không tạo hay thay đổi tệp ZIP."
+        }));
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -27,7 +27,8 @@ pub use karaoke::{
     rebuild_karaoke_line_into, split_syllable,
 };
 pub use resample::{
-    AspectRatioMode, ResampleOptions, resample_resolution, resample_resolution_with_source_matrix,
+    AspectRatioMode, ResampleOptions, VideoResample, resample_resolution,
+    resample_resolution_for_video, resample_resolution_with_source_matrix,
 };
 pub use select::{MatchMode, SelectField, SelectLinesOptions, SelectionAction, select_lines};
 pub use shift::{
@@ -52,6 +53,8 @@ pub enum ToolsError {
     EmptyFrameTable,
     #[error("invalid target resolution {0}x{1} (must be > 0)")]
     InvalidResolution(u32, u32),
+    #[error("Manual offsets must leave a positive width and height.")]
+    InvalidManualCanvas,
     #[error(
         "the script's {key} is `{value}`, which is not a positive integer; set it or pass an explicit source resolution"
     )]

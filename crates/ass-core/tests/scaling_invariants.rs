@@ -207,3 +207,33 @@ fn single_line_undo_redo_is_constant_o1() {
         "40k undo/redo allocated {undo_allocs_40}"
     );
 }
+
+#[test]
+fn custom_columns_do_not_allocate_during_warm_text_undo_redo() {
+    let raw = include_str!("fixtures/custom-columns.ass");
+    let mut script = parse_ass(raw).value;
+    let mut history = UndoHistory::default();
+    history
+        .execute(
+            &mut script,
+            EditCommand::ModifyEventText {
+                index: 0,
+                before: "QA custom event A".into(),
+                after: "QA custom event A edited".into(),
+            },
+        )
+        .unwrap();
+    assert!(history.undo(&mut script).unwrap());
+    assert!(history.redo(&mut script).unwrap());
+    let ((), allocations) = ffi::measure(|| {
+        for _ in 0..100 {
+            assert!(history.undo(&mut script).unwrap());
+            assert!(history.redo(&mut script).unwrap());
+        }
+    });
+    assert_eq!(allocations, 0);
+    assert_eq!(
+        serialize_ass(&script),
+        raw.replace("event A", "event A edited")
+    );
+}

@@ -18,7 +18,8 @@
 
 use ass_core::{
     AssError, AssTime, DEFAULT_MAX_HISTORY_BYTES, DEFAULT_MIN_HISTORY_STEPS, EditCommand,
-    EventTimeChange, ParseWarning, ScriptFile, UndoHistory, serialize_ass, serialize_ass_bytes,
+    EventTimeChange, KeyValueSection, ParseWarning, ScriptFile, Section, UndoHistory,
+    serialize_ass, serialize_ass_bytes,
 };
 use autosave::{AutosaveError, write_atomic_fast, write_atomic_with_durability};
 use std::borrow::Cow;
@@ -424,6 +425,7 @@ pub struct DocumentController {
     descs: VecDeque<DescEntry>,
     desc_cursor: usize,
     selection: Vec<usize>,
+    selection_revision: u64,
     path: Option<PathBuf>,
     encoding: String,
     detected_encoding: String,
@@ -474,6 +476,7 @@ impl DocumentController {
             descs: VecDeque::with_capacity(64),
             desc_cursor: 0,
             selection,
+            selection_revision: 0,
             path: None,
             encoding: "UTF-8".to_owned(),
             detected_encoding: "UTF-8".to_owned(),
@@ -566,6 +569,12 @@ impl DocumentController {
         &self.selection
     }
 
+    /// Changes when a different set of rows can receive a pending editor draft.
+    #[must_use]
+    pub const fn selection_revision(&self) -> u64 {
+        self.selection_revision
+    }
+
     fn clamp_selection(&mut self) {
         let count = self
             .script
@@ -633,6 +642,7 @@ impl DocumentController {
         } else {
             self.active_line = None;
         }
+        self.selection_revision = self.selection_revision.wrapping_add(1);
         self.notify(CommitType::SELECTION, false);
     }
 
@@ -677,6 +687,7 @@ impl DocumentController {
                 self.selection.sort_unstable();
             }
         }
+        self.selection_revision = self.selection_revision.wrapping_add(1);
         self.notify(CommitType::SELECTION, false);
     }
 
@@ -1657,6 +1668,38 @@ impl DocumentController {
         self.autosave_dirty = false;
         self.last_disk_stamp = Some(DiskStamp::from_bytes(&meta, bytes));
         Ok(())
+    }
+
+    /// Records the project metadata that was actually written when moving the save directory.
+    /// The validated section index comes from the save patch prepared against this document.
+    /// Relative media paths in this metadata now belong to the new backing file, independently
+    /// of the undo/redo history for subtitle edits. No text, timing or selection is changed.
+    pub fn record_saved_project_garbage(
+        &mut self,
+        index: usize,
+        section: Option<KeyValueSection>,
+        invalidate_line_endings: bool,
+    ) {
+        let sections = &mut self.script.sections;
+        let present = matches!(sections.get(index), Some(Section::AegisubGarbage(_)));
+        let topology_changed = match (present, section) {
+            (true, Some(next)) => {
+                sections[index] = Section::AegisubGarbage(next);
+                false
+            }
+            (true, None) => {
+                sections.remove(index);
+                true
+            }
+            (false, Some(new)) if index <= sections.len() => {
+                sections.insert(index, Section::AegisubGarbage(new));
+                true
+            }
+            _ => false,
+        };
+        if topology_changed || invalidate_line_endings {
+            self.script.line_endings = None;
+        }
     }
 
     /// Marks an open script as saved to `dest` under `encoding`, clearing dirty flags (`I-06`).

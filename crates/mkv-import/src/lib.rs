@@ -33,6 +33,14 @@ pub enum ImportError {
     UnsupportedTrack { track: u64, codec: String },
     #[error("track {track} contains 0 subtitle events ({reason})")]
     ZeroEventsTrack { track: u64, reason: String },
+    #[error(
+        "Tracks {first} and {second} have different ASS resolutions ({key}). Import one at a time and resample to a common grid before combining them."
+    )]
+    IncompatibleAssGrid {
+        first: u64,
+        second: u64,
+        key: &'static str,
+    },
     #[error("Matroska reader error: {0}")]
     Mkv(#[from] MkvError),
 }
@@ -474,7 +482,7 @@ pub fn list_tracks_cancellable<R: Read + Seek>(
 ///
 /// # Errors
 /// Returns [`ImportError`] if no tracks are selected, a track uses an unsupported codec, or a
-/// track yields 0 events.
+/// track yields 0 events or a merge has incompatible ASS dimensions.
 pub fn import_tracks_with_warnings<R: Read + Seek>(
     reader: R,
     track_numbers: &[u64],
@@ -487,7 +495,8 @@ pub fn import_tracks_with_warnings<R: Read + Seek>(
 /// directly into [`mkv_subs::extract_tracks_with_text_transform`].
 ///
 /// # Errors
-/// Returns [`ImportError`] on cancellation, no tracks selected, unsupported codec, or 0-event tracks.
+/// Returns [`ImportError`] on cancellation, no tracks selected, unsupported codec,
+/// 0-event tracks or incompatible ASS dimensions in a merge.
 pub fn import_tracks_with_warnings_cancellable<R: Read + Seek>(
     reader: R,
     track_numbers: &[u64],
@@ -543,7 +552,7 @@ pub fn import_tracks_with_warnings_cancellable<R: Read + Seek>(
         MultiTrackMode::SeparateScripts => {
             ImportOutput::Separate(ordered.into_iter().map(|e| (e.track, e.script)).collect())
         }
-        MultiTrackMode::MergeSeparateStyles => ImportOutput::Merged(merge_extracted(ordered)),
+        MultiTrackMode::MergeSeparateStyles => ImportOutput::Merged(merge_extracted(ordered)?),
     };
     Ok((output, warnings))
 }
@@ -555,7 +564,7 @@ pub fn import_tracks_with_warnings_cancellable<R: Read + Seek>(
 ///
 /// # Errors
 /// Returns [`ImportError`] if no tracks are selected, a track is an unsupported codec, or a track
-/// yields 0 events.
+/// yields 0 events or a merge has incompatible ASS dimensions.
 pub fn import_tracks<R: Read + Seek>(
     reader: R,
     track_numbers: &[u64],
@@ -578,11 +587,71 @@ fn normalize_mkv_text_script_info(script: &mut ScriptFile) {
     info.set("ScaledBorderAndShadow", "yes");
 }
 
-fn merge_extracted(mut tracks: Vec<ExtractedTrack>) -> ScriptFile {
+const ASS_GRID_KEYS: [&str; 4] = ["PlayResX", "PlayResY", "LayoutResX", "LayoutResY"];
+
+fn same_dimension(first: Option<&str>, second: Option<&str>) -> bool {
+    let first = first.map(str::trim);
+    let second = second.map(str::trim);
+    if first == second {
+        return true;
+    }
+    // Numeric spellings such as 0720 and 720 describe the same grid.
+    let parse = |value: Option<&str>| value?.parse::<u32>().ok();
+    matches!((parse(first), parse(second)), (Some(a), Some(b)) if a > 0 && a == b)
+}
+
+// A single ASS document has one coordinate grid. Matching aspect ratios (or a
+// lack of position tags) are insufficient: styles, margins and font sizes also
+// use it. Never invent a missing LayoutRes from the target video or PlayRes.
+fn prepare_merge_grid(
+    tracks: &[ExtractedTrack],
+    merged: &mut ScriptFile,
+) -> Result<(), ImportError> {
+    let mut authored = tracks.iter().filter(|entry| {
+        matches!(
+            entry.track.subtitle_codec,
+            SubtitleCodec::Ass | SubtitleCodec::Ssa
+        )
+    });
+    let Some(reference) = authored.next() else {
+        return Ok(());
+    };
+    let base = reference.script.script_info();
+    for other in authored {
+        let info = other.script.script_info();
+        for key in ASS_GRID_KEYS {
+            if !same_dimension(base.and_then(|s| s.get(key)), info.and_then(|s| s.get(key))) {
+                return Err(ImportError::IncompatibleAssGrid {
+                    first: reference.track.number,
+                    second: other.track.number,
+                    key,
+                });
+            }
+        }
+    }
+
+    // SRT/WebVTT do not author these coordinates. If a plain-text track
+    // comes first, keep its metadata and event order, not its empty grid.
+    if tracks
+        .first()
+        .is_some_and(|first| first.track.number != reference.track.number)
+        && let Some(base) = base
+    {
+        let info = merged.ensure_script_info_mut();
+        for key in ASS_GRID_KEYS {
+            if let Some(value) = base.get(key) {
+                info.set(key, value);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn merge_extracted(mut tracks: Vec<ExtractedTrack>) -> Result<ScriptFile, ImportError> {
     if tracks.len() == 1
         && let Some(first) = tracks.pop()
     {
-        return first.script;
+        return Ok(first.script);
     }
     let mut merged = ScriptFile::new_default();
     // Preserve `[Script Info]` from the first track instead of wiping resolution/color-matrix
@@ -592,6 +661,7 @@ fn merge_extracted(mut tracks: Vec<ExtractedTrack>) -> ScriptFile {
     {
         *merged.ensure_script_info_mut() = info.clone();
     }
+    prepare_merge_grid(&tracks, &mut merged)?;
 
     let total_events: usize = tracks
         .iter()
@@ -687,7 +757,7 @@ fn merge_extracted(mut tracks: Vec<ExtractedTrack>) -> ScriptFile {
             ev_sec.push_event(cloned);
         }
     }
-    merged
+    Ok(merged)
 }
 
 fn rewrite_r_tags_in_text(
@@ -1903,7 +1973,8 @@ mod tests {
                 event_count: 1,
                 warnings: Vec::new(),
             },
-        ]);
+        ])
+        .expect("compatible ASS grids");
         let style_names: Vec<&str> = merged.styles().map(ass_core::AssStyle::name).collect();
         assert!(
             !style_names.contains(&"Default"),
@@ -1977,7 +2048,8 @@ mod tests {
                 event_count: 0,
                 warnings: Vec::new(),
             },
-        ]);
+        ])
+        .expect("compatible ASS grids");
         let out_ev = merged.events().next().expect("ev");
         assert_eq!(out_ev.style(), "*Track1_Sign");
         assert_eq!(

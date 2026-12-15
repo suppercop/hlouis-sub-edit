@@ -1877,7 +1877,7 @@ fn parse_cli_args() -> anyhow::Result<CliAction> {
             }
             if s == "-V" || s == "--version" {
                 win32_window::attach_parent_console_if_present();
-                println!("hlouis-sub-edit {}", env!("CARGO_PKG_VERSION"));
+                println!("hlouis-sub-edit {}", ui_shell::AppShell::APP_VERSION_LABEL);
                 return Ok(CliAction::ExitOk);
             }
             if s.starts_with('-') && s.len() > 1 {

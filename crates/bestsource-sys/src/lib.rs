@@ -121,6 +121,7 @@ pub struct bs_video_props {
     pub max_fall: u32,
     pub mastering_max_nits: f64,
     pub rotation_deg: c_int,
+    pub color_range: c_int,
     pub pts_origin: i64,
 }
 
@@ -136,6 +137,7 @@ pub struct bs_frame_props {
     pub max_fall: u32,
     pub mastering_max_nits: f64,
     pub rotation_deg: c_int,
+    pub color_range: c_int,
 }
 
 #[repr(C)]
@@ -569,6 +571,7 @@ pub struct bs_quick_props {
     pub max_fall: u32,
     pub mastering_max_nits: f64,
     pub rotation_deg: c_int,
+    pub color_range: c_int,
     pub pts_origin: i64,
 }
 

@@ -125,6 +125,7 @@ impl PartialEq for FrameCheckDialogState {
 /// opt-in and asynchronous off the UI thread.
 #[derive(Debug, Clone)]
 pub struct UpdateCheckerUiState {
+    /// Exclusive stable-tag eligibility floor, not the displayed beta's version.
     pub current: SemVerWithPre,
     pub dialog: UpdateDialogState,
     pub checking: bool,
@@ -134,17 +135,16 @@ pub struct UpdateCheckerUiState {
 
 impl Default for UpdateCheckerUiState {
     fn default() -> Self {
-        let current = SemVerWithPre::parse(env!("CARGO_PKG_VERSION")).unwrap_or(SemVerWithPre {
-            core: SemVer {
-                major: 0,
-                minor: 1,
-                patch: 0,
-            },
-            is_prerelease: false,
-        });
-        let current_str = "HLouisSub Beta 18".to_owned();
+        // No published beta-to-SemVer mapping. Preserve the existing stable-only
+        // feed boundary independently of both the display label and this UI crate.
+        const STABLE_TAG_FLOOR: SemVer = SemVer {
+            major: 0,
+            minor: 1,
+            patch: 0,
+        };
+        let current_str = format!("{} {}", crate::APP_NAME, crate::APP_VERSION_LABEL);
         Self {
-            current,
+            current: SemVerWithPre::stable(STABLE_TAG_FLOOR),
             dialog: UpdateDialogState::default(),
             checking: false,
             current_str,
@@ -965,7 +965,7 @@ mod tests {
         assert!(
             h.query_by_label("Current version: HLouisSub Beta 18")
                 .is_some(),
-            "Check for Updates must display HLouisSub Beta 18 instead of 0.1.0"
+            "Check for Updates must display the product label, not the UI crate version"
         );
     }
 }

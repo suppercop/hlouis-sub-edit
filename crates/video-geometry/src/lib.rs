@@ -158,6 +158,24 @@ impl VideoDisplayState {
         self
     }
 
+    /// Upright square-pixel ASS target for a coded frame. Do not apply viewport
+    /// zoom, pan, temporary aspect overrides or a second pixel-aspect correction.
+    #[must_use]
+    pub fn script_dimensions(&self, width: u32, height: u32) -> (u32, u32) {
+        let corrected = (f64::from(width) * self.sar).round();
+        // Only accept representable, positive targets; zero remains a missing dimension.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let w = if (1.0..=f64::from(u32::MAX)).contains(&corrected) {
+            corrected as u32
+        } else {
+            width
+        };
+        match self.rotation {
+            Rotation::Deg0 | Rotation::Deg180 => (w, height),
+            Rotation::Deg90 | Rotation::Deg270 => (height, w),
+        }
+    }
+
     #[inline]
     fn sanitize_dim(v: f64) -> f64 {
         if v.is_finite() && v > 0.0 { v } else { 1.0 }

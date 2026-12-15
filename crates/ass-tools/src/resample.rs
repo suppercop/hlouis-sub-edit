@@ -18,7 +18,9 @@
 //!   `\xshad`, `\fscx`, `\pbo`, including tags nested inside `\t(...)`; `\blur` and `\be`
 //!   are never scaled!) plus `\p>0` vector drawing coordinates.
 //! - `[UPGRADE]`: Accurately reads, computes, and updates `LayoutResX`/`LayoutResY` alongside
-//!   `PlayResX`/`PlayResY`, and never scales `\blur` or `\be`.
+//!   `PlayResX`/`PlayResY` and never scales `\blur` or `\be`. The editor uses [`resample_resolution_for_video`]
+//!   to keep explicit renderer units on uniform resizes, including letterboxing and cropping.
+//!   Templater source comments are programs, not rendered ASS; generated dialogue is resampled.
 
 use crate::{ToolsError, scan_override_block_fast, update_drawing_level};
 use ass_core::{AssStyle, EditCommand, EventEntry, RawOverrideItem, ScriptFile};
@@ -324,7 +326,7 @@ fn resolve_color_converter(
 /// returned command is executed.
 ///
 /// # Errors
-/// Returns [`ToolsError`] if source or destination dimensions are zero or invalid.
+/// Returns [`ToolsError`] if the source, effective manual canvas, or destination has invalid dimensions.
 pub fn resample_resolution(
     script: &ScriptFile,
     opts: &ResampleOptions,
@@ -337,13 +339,49 @@ pub fn resample_resolution(
 /// `[Script Info] YCbCr Matrix` when `None`, empty, or `"None"`).
 ///
 /// # Errors
-/// Returns [`ToolsError`] if source or destination dimensions are zero or invalid.
-#[allow(clippy::too_many_lines)]
+/// Returns [`ToolsError`] if the source, effective manual canvas, or destination has invalid dimensions.
 pub fn resample_resolution_with_source_matrix(
     script: &ScriptFile,
     opts: &ResampleOptions,
     source_ycbcr_matrix: Option<&str>,
 ) -> Result<EditCommand, ToolsError> {
+    Ok(build_resample(script, opts, source_ycbcr_matrix, LayoutMode::Destination)?.command)
+}
+
+/// Atomic document edit plus a warning for the editor when automation must be retuned.
+pub struct VideoResample {
+    pub command: EditCommand,
+    pub unscaled_templates: bool,
+}
+
+/// Editor variant of [`resample_resolution_with_source_matrix`]. For uniform video resizes keep
+/// the authored layout pixel density, so libass blur, perspective and unscaled borders follow
+/// the image. Never invent a layout when the video supplies it. Manual and anamorphic changes
+/// retain the destination-layout convention of the compatibility API.
+///
+/// # Errors
+/// Returns [`ToolsError`] if the source, effective manual canvas, or destination has invalid dimensions.
+pub fn resample_resolution_for_video(
+    script: &ScriptFile,
+    opts: &ResampleOptions,
+    source_ycbcr_matrix: Option<&str>,
+) -> Result<VideoResample, ToolsError> {
+    build_resample(script, opts, source_ycbcr_matrix, LayoutMode::Video)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LayoutMode {
+    Destination,
+    Video,
+}
+
+#[allow(clippy::too_many_lines)]
+fn build_resample(
+    script: &ScriptFile,
+    opts: &ResampleOptions,
+    source_ycbcr_matrix: Option<&str>,
+    layout_mode: LayoutMode,
+) -> Result<VideoResample, ToolsError> {
     if opts.dest_x == 0 || opts.dest_y == 0 {
         return Err(ToolsError::InvalidResolution(opts.dest_x, opts.dest_y));
     }
@@ -367,7 +405,7 @@ pub fn resample_resolution_with_source_matrix(
         layout_y,
         opts,
         scaled_border_and_shadow,
-    );
+    )?;
     state.color_conv = resolve_color_converter(script, opts, source_ycbcr_matrix);
 
     let ev_cap = script
@@ -375,8 +413,7 @@ pub fn resample_resolution_with_source_matrix(
         .map_or(0, ass_core::EventsSection::event_count);
     let st_cap = script.styles_section().map_or(0, |s| s.entries.len());
     let mut cmds = Vec::with_capacity(ev_cap + st_cap + 6);
-    let width_str = opts.dest_x.to_string();
-    let height_str = opts.dest_y.to_string();
+    let mut templates = false;
 
     let push_info = |cmds: &mut Vec<EditCommand>, key: &str, next: String| {
         let prev = info.and_then(|s| s.get(key)).map(str::to_owned);
@@ -389,15 +426,42 @@ pub fn resample_resolution_with_source_matrix(
         }
     };
 
-    push_info(&mut cmds, "PlayResX", width_str.clone());
-    push_info(&mut cmds, "PlayResY", height_str.clone());
-    if info.and_then(|s| s.get("LayoutResX")).is_some() {
-        push_info(&mut cmds, "LayoutResX", width_str);
+    push_info(&mut cmds, "PlayResX", opts.dest_x.to_string());
+    push_info(&mut cmds, "PlayResY", opts.dest_y.to_string());
+    let has_x = info.and_then(|s| s.get("LayoutResX")).is_some();
+    let has_y = info.and_then(|s| s.get("LayoutResY")).is_some();
+    let preserve = layout_mode == LayoutMode::Video
+        && has_x
+        && has_y
+        && opts.ar_mode != AspectRatioMode::Manual
+        && (state.ar - 1.0).abs() < 1e-9
+        && opts.source_override.is_none_or(|(x, y)| {
+            let read = |k| info.and_then(|s| s.get(k))?.trim().parse::<u32>().ok();
+            read("PlayResX") == Some(x)
+                && read("PlayResY") == Some(y)
+                && read("LayoutResX") == Some(layout_x)
+                && read("LayoutResY") == Some(layout_y)
+        });
+    // PlayRes is the new coordinate grid. LayoutRes counts the original display units
+    // spanning the new canvas, including the added (or removed) borders. E.g. 1920x960
+    // fitted into 3840x2160 at 2x has 60 extra source units on each side vertically.
+    let layout_dim = |dest: u32| {
+        if preserve {
+            let scale = state.ry * f64::from(play_y) / f64::from(layout_y);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let units = (f64::from(dest) / scale).round().max(1.0) as u32;
+            units.to_string()
+        } else {
+            dest.to_string()
+        }
+    };
+    if has_x {
+        push_info(&mut cmds, "LayoutResX", layout_dim(opts.dest_x));
     }
-    if info.and_then(|s| s.get("LayoutResY")).is_some() {
-        push_info(&mut cmds, "LayoutResY", height_str);
+    if has_y {
+        push_info(&mut cmds, "LayoutResY", layout_dim(opts.dest_y));
     }
-    if !scaled_border_and_shadow {
+    if !scaled_border_and_shadow && !preserve {
         push_info(&mut cmds, "ScaledBorderAndShadow", "yes".to_owned());
     }
     if let Some(ref matrix) = opts.ycbcr_matrix {
@@ -428,20 +492,24 @@ pub fn resample_resolution_with_source_matrix(
     if let Some(events_sec) = script.events_section() {
         let mut scratch = String::with_capacity(256);
         let mut process_ev = |idx: usize, ev: &ass_core::AssEvent| {
+            // Match the templater's exact class token, not a substring or the actor name.
+            // Lua and inline expressions can contain ASS-looking fragments at mixed scales.
+            if ev.kind() == ass_core::EventKind::Comment
+                && ev.effect().split_whitespace().next().is_some_and(|kind| {
+                    kind.eq_ignore_ascii_case("code")
+                        || kind.eq_ignore_ascii_case("template")
+                        || kind.eq_ignore_ascii_case("mixin")
+                })
+            {
+                templates = true;
+                return;
+            }
             let (margin_left, margin_right, margin_vert) =
                 if ev.margin_l() == 0 && ev.margin_r() == 0 && ev.margin_v() == 0 {
                     (0, 0, 0)
                 } else {
-                    let ml = if ev.margin_l() == 0 {
-                        0
-                    } else {
-                        scale_margin(ev.margin_l(), state.rx, state.shift_x)
-                    };
-                    let mr = if ev.margin_r() == 0 {
-                        0
-                    } else {
-                        scale_margin(ev.margin_r(), state.rx, state.shift_right)
-                    };
+                    let ml = scale_event_margin(ev.margin_l(), state.rx, state.shift_x);
+                    let mr = scale_event_margin(ev.margin_r(), state.rx, state.shift_right);
                     let mv = if ev.margin_v() == 0 {
                         0
                     } else {
@@ -452,7 +520,7 @@ pub fn resample_resolution_with_source_matrix(
                             &style_alignments_list,
                         );
                         let v_shift = vertical_shift_for_alignment(align, &state);
-                        scale_margin(ev.margin_v(), state.ry, v_shift)
+                        scale_event_margin(ev.margin_v(), state.ry, v_shift)
                     };
                     (ml, mr, mv)
                 };
@@ -505,7 +573,14 @@ pub fn resample_resolution_with_source_matrix(
         }
     }
 
-    Ok(EditCommand::Batch(cmds))
+    let geometry_changed = (state.rx - 1.0).abs() > 1e-9
+        || (state.ry - 1.0).abs() > 1e-9
+        || state.shift_x.abs() > 1e-9
+        || state.shift_y.abs() > 1e-9;
+    Ok(VideoResample {
+        command: EditCommand::Batch(cmds),
+        unscaled_templates: templates && geometry_changed,
+    })
 }
 
 #[inline]
@@ -640,7 +715,7 @@ fn compute_state(
     layout_y: u32,
     opts: &ResampleOptions,
     scaled_border_and_shadow: bool,
-) -> ResampleState {
+) -> Result<ResampleState, ToolsError> {
     let (margin_left, margin_right, margin_top, margin_bottom) =
         if opts.ar_mode == AspectRatioMode::Manual {
             (
@@ -652,10 +727,11 @@ fn compute_state(
         } else {
             (0, 0, 0, 0)
         };
-    let eff_layout_x =
-        (f64::from(layout_x) + f64::from(margin_left) + f64::from(margin_right)).max(1.0);
-    let eff_layout_y =
-        (f64::from(layout_y) + f64::from(margin_top) + f64::from(margin_bottom)).max(1.0);
+    let eff_layout_x = f64::from(layout_x) + f64::from(margin_left) + f64::from(margin_right);
+    let eff_layout_y = f64::from(layout_y) + f64::from(margin_top) + f64::from(margin_bottom);
+    if eff_layout_x <= 0.0 || eff_layout_y <= 0.0 {
+        return Err(ToolsError::InvalidManualCanvas);
+    }
     let lx = f64::from(opts.dest_x) / eff_layout_x;
     let ly = f64::from(opts.dest_y) / eff_layout_y;
 
@@ -684,7 +760,7 @@ fn compute_state(
         (ar, 1.0)
     };
 
-    ResampleState {
+    Ok(ResampleState {
         rx,
         ry,
         ar,
@@ -695,7 +771,7 @@ fn compute_state(
         shift_y: f64::from(margin_top) * scale_vert + border_y,
         shift_bottom: f64::from(margin_bottom) * scale_vert + border_y,
         color_conv: None,
-    }
+    })
 }
 
 fn resample_style(st: &AssStyle, s: &ResampleState) -> AssStyle {
@@ -726,6 +802,19 @@ fn resample_style(st: &AssStyle, s: &ResampleState) -> AssStyle {
         }
     }
     out
+}
+
+// Only event margins reserve zero for "inherit". Keep a positive subpixel
+// result explicit without changing the handling of off-canvas or signed margins.
+fn scale_event_margin(val: i32, factor: f64, shift: f64) -> i32 {
+    if val == 0 {
+        return 0;
+    }
+    let target = f64::from(val) * factor + shift;
+    let minimum = i32::from(val > 0 && target > 0.0);
+    #[allow(clippy::cast_possible_truncation)]
+    let rounded = target.round() as i32;
+    rounded.max(minimum)
 }
 
 fn scale_margin(val: i32, factor: f64, shift: f64) -> i32 {
@@ -772,8 +861,18 @@ fn resample_event_text_into(text: &str, state: &ResampleState, out: &mut String)
                 // dividing X by ar avoids double-stretching when Stretch scales ScaleX/\fscx by ar.
                 let drawing_rx = state.rx / state.ar;
                 let before = out.len();
-                scale_drawing_commands(out, segment, drawing_rx, state.ry, 0.0, 0.0, drawing_level);
-                if out[before..] != *segment {
+                if !scale_drawing_commands(
+                    out,
+                    segment,
+                    drawing_rx,
+                    state.ry,
+                    0.0,
+                    0.0,
+                    drawing_level,
+                ) {
+                    out.truncate(before);
+                    out.push_str(segment);
+                } else if out[before..] != *segment {
                     changed = true;
                 }
             } else {
@@ -810,9 +909,7 @@ fn write_resampled_tag(
             }
         }
         "move" => {
-            if let Some((vals, count)) = parse_paren_f64_up_to_6(raw_args)
-                && (count == 4 || count == 6)
-            {
+            if let Some((vals, times)) = parse_move(raw_args) {
                 *changed = true;
                 out.push('(');
                 write_num(out, vals[0] * s.rx + s.shift_x);
@@ -822,15 +919,9 @@ fn write_resampled_tag(
                 write_num(out, vals[2] * s.rx + s.shift_x);
                 out.push(',');
                 write_num(out, vals[3] * s.ry + s.shift_y);
-                if count == 6 {
-                    #[allow(clippy::cast_possible_truncation)]
-                    let a = vals[4].round() as i64;
-                    #[allow(clippy::cast_possible_truncation)]
-                    let b = vals[5].round() as i64;
+                if let Some(times) = times {
                     out.push(',');
-                    write_i64_ascii(out, a);
-                    out.push(',');
-                    write_i64_ascii(out, b);
+                    out.push_str(times);
                 }
                 out.push(')');
                 return;
@@ -855,22 +946,25 @@ fn write_resampled_tag(
             }
         }
         "fs" => {
-            if write_scaled_scalar(out, raw_args, s.ry, changed, true) {
+            // Signed \fs is relative to the current font size, not script pixels.
+            if !raw_args.trim_start().starts_with(['+', '-'])
+                && write_scaled_scalar(out, raw_args, s.ry, changed)
+            {
                 return;
             }
         }
         "fsp" => {
-            if write_scaled_scalar(out, raw_args, s.ry, changed, false) {
+            if write_scaled_scalar(out, raw_args, s.ry, changed) {
                 return;
             }
         }
         "bord" | "ybord" | "shad" | "yshad" => {
-            if write_scaled_scalar(out, raw_args, s.border_ry, changed, false) {
+            if write_scaled_scalar(out, raw_args, s.border_ry, changed) {
                 return;
             }
         }
         "xbord" | "xshad" => {
-            if write_scaled_scalar(out, raw_args, s.border_rx, changed, false) {
+            if write_scaled_scalar(out, raw_args, s.border_rx, changed) {
                 return;
             }
         }
@@ -880,8 +974,7 @@ fn write_resampled_tag(
             }
         }
         "fscx"
-            if (s.ar - 1.0).abs() > 1e-6
-                && write_scaled_scalar(out, raw_args, s.ar, changed, false) =>
+            if (s.ar - 1.0).abs() > 1e-6 && write_scaled_scalar(out, raw_args, s.ar, changed) =>
         {
             return;
         }
@@ -900,7 +993,7 @@ fn write_resampled_clip(
     let Some(inner) = strip_outer_parens(raw_args) else {
         return false;
     };
-    *changed = true;
+    let before = out.len();
     out.push('(');
     if let Some([x1, y1, x2, y2]) = parse_csv_f64_4(inner) {
         write_num(out, x1 * s.rx + s.shift_x);
@@ -919,9 +1012,17 @@ fn write_resampled_clip(
             write_i64_ascii(out, i64::from(scale));
             out.push(',');
         }
-        scale_drawing_commands(out, cmds, s.rx, s.ry, s.shift_x, s.shift_y, scale);
+        if scale == 0
+            || !cmds.starts_with(['m', 'n'])
+            || !scale_drawing_commands(out, cmds, s.rx, s.ry, s.shift_x, s.shift_y, scale)
+        {
+            // Fall through to the original raw arguments, never a partial rewrite.
+            out.truncate(before);
+            return false;
+        }
     }
     out.push(')');
+    *changed = true;
     true
 }
 
@@ -933,77 +1034,12 @@ fn write_resampled_transform(
     changed: &mut bool,
     depth: u8,
 ) {
-    let mut comma_positions = [0usize; 3];
-    let mut comma_count = 0usize;
-    let mut depth_parens: u32 = 0;
-    for (idx, b) in inner.bytes().enumerate() {
-        match b {
-            b'(' => depth_parens = depth_parens.saturating_add(1),
-            b')' => depth_parens = depth_parens.saturating_sub(1),
-            b'\\' if depth_parens == 0 => break,
-            b',' if depth_parens == 0 && comma_count < 3 => {
-                comma_positions[comma_count] = idx;
-                comma_count += 1;
-            }
-            _ => {}
-        }
-    }
-
-    let (t1, t2, accel, tags_str) = match comma_count {
-        0 => (None, None, None, inner),
-        1 => {
-            let c0 = comma_positions[0];
-            if let Some(a) = fast_parse_f64(&inner[..c0]) {
-                (None, None, Some(a), &inner[c0 + 1..])
-            } else {
-                (None, None, None, inner)
-            }
-        }
-        2 => {
-            let c0 = comma_positions[0];
-            let c1 = comma_positions[1];
-            if let (Ok(a), Ok(b)) = (
-                inner[..c0].trim().parse::<i64>(),
-                inner[c0 + 1..c1].trim().parse::<i64>(),
-            ) {
-                (Some(a), Some(b), None, &inner[c1 + 1..])
-            } else {
-                (None, None, None, inner)
-            }
-        }
-        _ => {
-            let c0 = comma_positions[0];
-            let c1 = comma_positions[1];
-            let c2 = comma_positions[2];
-            if let (Ok(a), Ok(b)) = (
-                inner[..c0].trim().parse::<i64>(),
-                inner[c0 + 1..c1].trim().parse::<i64>(),
-            ) {
-                if let Some(acc) = fast_parse_f64(&inner[c1 + 1..c2]) {
-                    (Some(a), Some(b), Some(acc), &inner[c2 + 1..])
-                } else {
-                    (Some(a), Some(b), None, &inner[c1 + 1..])
-                }
-            } else {
-                (None, None, None, inner)
-            }
-        }
-    };
-
+    // The scanner emits everything before the first backslash verbatim. Timing and
+    // acceleration slots aren't coordinates; neither parse nor round them.
     let save_len = out.len();
     out.push('(');
-    if let (Some(a), Some(b)) = (t1, t2) {
-        write_i64_ascii(out, a);
-        out.push(',');
-        write_i64_ascii(out, b);
-        out.push(',');
-    }
-    if let Some(acc) = accel {
-        write_num_precise(out, acc);
-        out.push(',');
-    }
     let mut inner_changed = false;
-    scan_override_block_fast(tags_str, 0, |item| match item {
+    scan_override_block_fast(inner, 0, |item| match item {
         RawOverrideItem::Comment(c) => out.push_str(c),
         RawOverrideItem::Tag { name, raw_args } => {
             write_resampled_tag(out, name, raw_args, s, &mut inner_changed, depth + 1);
@@ -1019,13 +1055,7 @@ fn write_resampled_transform(
 }
 
 #[inline]
-fn write_scaled_scalar(
-    out: &mut String,
-    raw: &str,
-    factor: f64,
-    changed: &mut bool,
-    preserve_plus: bool,
-) -> bool {
+fn write_scaled_scalar(out: &mut String, raw: &str, factor: f64, changed: &mut bool) -> bool {
     let trimmed = raw.trim();
     let Some(val) = fast_parse_f64(trimmed) else {
         return false;
@@ -1034,11 +1064,7 @@ fn write_scaled_scalar(
         return false;
     }
     *changed = true;
-    let res = val * factor;
-    if preserve_plus && trimmed.starts_with('+') && res > 0.0 {
-        out.push('+');
-    }
-    write_num(out, res);
+    write_num(out, val * factor);
     true
 }
 
@@ -1197,19 +1223,19 @@ fn parse_csv_f64_4(inner: &str) -> Option<[f64; 4]> {
 }
 
 #[inline]
-fn parse_paren_f64_up_to_6(raw: &str) -> Option<([f64; 6], usize)> {
-    let inner = strip_outer_parens(raw)?;
-    let mut vals = [0.0f64; 6];
-    let mut count = 0usize;
-    for part in inner.split(',') {
-        if count >= 6 {
-            return None;
-        }
-        let v = fast_parse_f64(part)?;
-        vals[count] = v;
-        count += 1;
+fn parse_move(raw: &str) -> Option<([f64; 4], Option<&str>)> {
+    let mut parts = strip_outer_parens(raw)?.splitn(5, ',');
+    let mut vals = [0.0; 4];
+    for val in &mut vals {
+        *val = fast_parse_f64(parts.next()?)?;
     }
-    Some((vals, count))
+    let times = parts.next();
+    if let Some(times) = times {
+        let (start, end) = times.split_once(',')?;
+        fast_parse_f64(start)?;
+        fast_parse_f64(end)?;
+    }
+    Some((vals, times))
 }
 
 fn parse_ass_hex_abgr(raw: &str) -> Option<(u8, u8, u8, u8)> {
@@ -1240,7 +1266,8 @@ fn convert_ass_style_colour(raw: &str, conv: YcbcrConverter) -> Option<String> {
 }
 
 /// Scales `(x, y)` coordinate pairs inside an ASS vector drawing string (`m`, `n`, `l`, `b`, `s`, `p`, `c`),
-/// including commands without a space after the command letter (e.g. `m0 0 l100 50`), appending to `out`.
+/// including adjacent commands (e.g. `m0 0 l100 50`), appending to `out`.
+/// On malformed input, returns false so the caller can roll back the entire path.
 fn scale_drawing_commands(
     out: &mut String,
     cmds: &str,
@@ -1249,53 +1276,66 @@ fn scale_drawing_commands(
     shift_x: f64,
     shift_y: f64,
     scale_level: u32,
-) {
+) -> bool {
     let scale_mul = f64::from(1u32 << scale_level.saturating_sub(1).min(16));
     let sx = shift_x * scale_mul;
     let sy = shift_y * scale_mul;
 
-    let mut is_x = true;
-    // Splitting on ASCII whitespace (`0x09..=0x0D`, `0x20`) always preserves UTF-8 boundaries,
-    // avoiding a full duplicate `cmds.is_ascii()` pre-scan on every vector drawing line.
+    // A command delimits numbers on BOTH sides (e.g. "m0 0l48 0"). Only
+    // ASCII commands and whitespace split tokens, preserving UTF-8 boundaries.
+    let is_command = |b| matches!(b, b'm' | b'n' | b'l' | b'b' | b's' | b'p' | b'c');
+    let complete = |command, count: usize| match command {
+        None => count.is_multiple_of(2), // continuation after an override block
+        Some(b'c') => count == 0,
+        Some(b'b') => count >= 6 && count.is_multiple_of(6),
+        Some(b's') => count >= 6 && count.is_multiple_of(2),
+        _ => count >= 2 && count.is_multiple_of(2),
+    };
     let bytes = cmds.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    let mut first = true;
-    while i < len {
-        while i < len && bytes[i].is_ascii_whitespace() {
+    let before = out.len();
+    let mut command = None;
+    let mut count = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        let sep = i;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
-        if i >= len {
+        if i == bytes.len() {
             break;
         }
-        let start = i;
-        i += 1;
-        while i < len && !bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if !first {
+        if sep != i && out.len() != before {
             out.push(' ');
         }
-        first = false;
-        let mut tok = &cmds[start..i];
-        if tok.len() > 1 && tok.as_bytes()[0].is_ascii_alphabetic() {
-            out.push(char::from(tok.as_bytes()[0]));
-            is_x = true;
-            tok = &tok[1..];
+        if is_command(bytes[i]) {
+            if !complete(command, count) {
+                return false;
+            }
+            command = Some(bytes[i]);
+            count = 0;
+            out.push(char::from(bytes[i]));
+            i += 1;
+            continue;
         }
-        let b0 = tok.as_bytes()[0];
-        if tok.len() == 1 && b0.is_ascii_alphabetic() {
-            is_x = true;
-            out.push_str(tok);
-        } else if let Some(v) = fast_parse_f64(tok) {
-            let scaled = if is_x { v * rx + sx } else { v * ry + sy };
-            write_num(out, scaled);
-            is_x = !is_x;
+        let start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && !is_command(bytes[i]) {
+            i += 1;
+        }
+        let Some(value) = fast_parse_f64(&cmds[start..i]) else {
+            return false;
+        };
+        let scaled = if count.is_multiple_of(2) {
+            value * rx + sx
         } else {
-            is_x = true;
-            out.push_str(tok);
+            value * ry + sy
+        };
+        if !scaled.is_finite() {
+            return false;
         }
+        write_num(out, scaled);
+        count += 1;
     }
+    complete(command, count)
 }
 
 fn round_2(v: f64) -> f64 {
@@ -1381,51 +1421,6 @@ fn write_num(out: &mut String, v: f64) {
         out.push(char::from(b'0' + tens));
         if ones != 0 {
             out.push(char::from(b'0' + ones));
-        }
-    }
-}
-
-/// Appends `v` without rounding small fractional parameters (like `\t` `accel = 0.004`) to zero.
-#[inline]
-fn write_num_precise(out: &mut String, v: f64) {
-    if !v.is_finite() {
-        out.push('0');
-        return;
-    }
-    if v == 0.0 {
-        out.push('0');
-        return;
-    }
-    let scaled_f = (v * 1_000_000.0).round();
-    if scaled_f.abs() >= 1e14 || (scaled_f == 0.0 && v != 0.0) {
-        let _ = write!(out, "{v}");
-        return;
-    }
-    #[allow(clippy::cast_possible_truncation)]
-    let scaled = scaled_f as i64;
-    if scaled < 0 {
-        out.push('-');
-    }
-    let abs = scaled.unsigned_abs();
-    let whole = abs / 1_000_000;
-    let mut frac = abs % 1_000_000;
-    push_u64_digits(out, whole);
-    if frac != 0 {
-        out.push('.');
-        let mut digits = [0u8; 6];
-        for i in (0..6).rev() {
-            #[allow(clippy::cast_possible_truncation)]
-            {
-                digits[i] = b'0' + (frac % 10) as u8;
-            }
-            frac /= 10;
-        }
-        let mut len = 6;
-        while len > 0 && digits[len - 1] == b'0' {
-            len -= 1;
-        }
-        for &d in &digits[..len] {
-            out.push(char::from(d));
         }
     }
 }
@@ -2089,5 +2084,243 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\c&H00FF00&}Green
         // `\t` accel 0.004 must not round to 0; `\pos` ignores margins when not Manual (320*2=640, 180*2=360).
         assert!(text.contains(r"\t(0,500,0.004,\fs80)"), "got: {text}");
         assert!(text.contains(r"\pos(640,360)"), "got: {text}");
+    }
+
+    fn video_script(layout: &str) -> ScriptFile {
+        parse_ass(&format!(r"[Script Info]
+ScriptType: v4.00+
+PlayResX: 1920
+PlayResY: 960
+ScaledBorderAndShadow: no
+{layout}
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 1,0:00:01.00,0:00:03.00,Default,,0,0,0,,{{\pos(960,480)\bord2\shad3\blur4\fry30\fs+4\t(1.002345678,\fs-2\fs20)}}Test
+")).value
+    }
+
+    #[test]
+    fn video_resample_preserves_explicit_units_across_fit_crop_and_refit() {
+        let mut script = video_script("LayoutResX: 1920\nLayoutResY: 960\n");
+        for (width, height, mode, layout_x, layout_y, pos) in [
+            (
+                3840,
+                1920,
+                AspectRatioMode::AddBorders,
+                "1920",
+                "960",
+                r"\pos(1920,960)",
+            ),
+            (
+                3840,
+                2160,
+                AspectRatioMode::AddBorders,
+                "1920",
+                "1080",
+                r"\pos(1920,1080)",
+            ),
+            (
+                1920,
+                960,
+                AspectRatioMode::RemoveBorders,
+                "1920",
+                "960",
+                r"\pos(960,480)",
+            ),
+            (
+                1920,
+                1080,
+                AspectRatioMode::RemoveBorders,
+                "1707",
+                "960",
+                r"\pos(960,540)",
+            ),
+        ] {
+            let mut opts = ResampleOptions::new(width, height);
+            opts.ar_mode = mode;
+            resample_resolution_for_video(&script, &opts, None)
+                .expect("resample")
+                .command
+                .apply(&mut script)
+                .expect("apply");
+            let info = script.script_info().expect("info");
+            assert_eq!(info.get("LayoutResX"), Some(layout_x));
+            assert_eq!(info.get("LayoutResY"), Some(layout_y));
+            assert_eq!(info.get("ScaledBorderAndShadow"), Some("no"));
+            let text = script.events().next().expect("event").text();
+            assert!(text.contains(pos), "{text}");
+            assert!(
+                text.contains(r"\bord2\shad3\blur4\fry30\fs+4\t(1.002345678,\fs-2"),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn video_resample_uses_authored_layout_not_playres_and_never_invents_one() {
+        for (layout, expected) in [
+            ("", (None, None)),
+            (
+                "LayoutResX: 960\nLayoutResY: 480\n",
+                (Some("960"), Some("540")),
+            ),
+        ] {
+            let mut script = video_script(layout);
+            let opts = ResampleOptions::new(3840, 2160);
+            resample_resolution_for_video(&script, &opts, None)
+                .expect("resample")
+                .command
+                .apply(&mut script)
+                .expect("apply");
+            let info = script.script_info().expect("info");
+            assert_eq!((info.get("LayoutResX"), info.get("LayoutResY")), expected);
+            let text = script.events().next().expect("event").text();
+            assert!(text.contains(r"\pos(1920,1080)"), "{text}");
+            assert!(text.contains(r"\fs40"), "{text}");
+        }
+    }
+
+    #[test]
+    fn video_resample_scales_compact_paths_like_spaced_paths() {
+        for (src, expected) in [
+            (
+                r"{\pos(50,70)\clip(2,m40 100l60 100 60 300 40 300)\p2}m0 0l48 0 48 32 0 32{\p0}",
+                r"{\pos(100,260)\clip(2,m80 440l120 440 120 840 80 840)\p2}m0 0l96 0 96 64 0 64{\p0}",
+            ),
+            (
+                r"{\t(0100,0900,1.125,\iclip(m 20 50 l 30 50 30 150 20 150))\p1}m 0 0 l 48 0 48 32 0 32{\r}Times 100 200",
+                r"{\t(0100,0900,1.125,\iclip(m 40 220 l 60 220 60 420 40 420))\p1}m 0 0 l 96 0 96 64 0 64{\r}Times 100 200",
+            ),
+            (
+                r"{\t(005,0200,\iclip(m-1 2l3.5 -4))\p1}m.5 2b1 2 3 4 5 6n-1 3s1 2 3 4 5 6p7 8c",
+                r"{\t(005,0200,\iclip(m-2 124l7 112))\p1}m1 4b2 4 6 8 10 12n-2 6s2 4 6 8 10 12p14 16c",
+            ),
+        ] {
+            let mut script = video_script("");
+            script
+                .ensure_events_section_mut()
+                .get_event_mut(0)
+                .unwrap()
+                .set_text(src);
+            let before = script.clone();
+            let plan =
+                resample_resolution_for_video(&script, &ResampleOptions::new(3840, 2160), None)
+                    .unwrap();
+            plan.command.apply(&mut script).unwrap();
+            let event = script.events().next().unwrap();
+            assert_eq!(event.text(), expected);
+            let old = before.events().next().unwrap();
+            assert_eq!((event.start(), event.end()), (old.start(), old.end()));
+            plan.command.revert(&mut script).unwrap();
+            assert_eq!(script, before);
+        }
+    }
+
+    #[test]
+    fn video_resample_never_partially_rewrites_unrecognized_vectors() {
+        for bad in [
+            "m1 2l3",
+            "m1 2 q 3 4",
+            "m1 2b3 4",
+            "m1 2l3 4文字",
+            "m1 2l. 3",
+            "m1 2l3 4,5 6",
+        ] {
+            let mut script = video_script("");
+            let src = format!(r"{{\pos(1,2)\clip(2,{bad})\p1}}{bad}");
+            script
+                .ensure_events_section_mut()
+                .get_event_mut(0)
+                .unwrap()
+                .set_text(src);
+            resample_resolution_for_video(&script, &ResampleOptions::new(3840, 2160), None)
+                .unwrap()
+                .command
+                .apply(&mut script)
+                .unwrap();
+            assert_eq!(
+                script.events().next().unwrap().text(),
+                format!(r"{{\pos(2,124)\clip(2,{bad})\p1}}{bad}")
+            );
+        }
+    }
+
+    #[test]
+    fn manual_offsets_require_positive_effective_layout_before_planning() {
+        // PlayRes is larger and cannot be used to validate the layout-space offsets.
+        let script = video_script("LayoutResX: 640\nLayoutResY: 360\n");
+        let mut opts = ResampleOptions::new(960, 540);
+        for (left, right, top, bottom) in [
+            (-320, -320, 0, 0),
+            (-691, 50, 0, 0),
+            (0, 0, -200, -160),
+            (0, 0, -181, -181),
+            (i32::MIN, i32::MIN, 0, 0),
+        ] {
+            opts.margin_left = left;
+            opts.margin_right = right;
+            opts.margin_top = top;
+            opts.margin_bottom = bottom;
+            opts.ar_mode = AspectRatioMode::AddBorders;
+            assert!(resample_resolution_for_video(&script, &opts, None).is_ok());
+            opts.ar_mode = AspectRatioMode::Manual;
+            assert!(matches!(
+                resample_resolution_for_video(&script, &opts, None),
+                Err(ToolsError::InvalidManualCanvas)
+            ));
+            assert!(matches!(
+                resample_resolution(&script, &opts),
+                Err(ToolsError::InvalidManualCanvas)
+            ));
+        }
+        opts.margin_left = -320;
+        opts.margin_right = -319;
+        opts.margin_top = -180;
+        opts.margin_bottom = -179;
+        assert!(resample_resolution_for_video(&script, &opts, None).is_ok());
+    }
+
+    #[test]
+    fn positive_event_margins_do_not_turn_into_inheritance_on_downscale() {
+        let raw = r"[Script Info]
+ScriptType: v4.00+
+PlayResX: 960
+PlayResY: 540
+LayoutResX: 960
+LayoutResY: 540
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,30,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,1,2,60,60,60,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,1,1,1,,{\an7}Left
+Dialogue: 0,0:00:02.00,0:00:03.00,Default,,0,1,1,,{\an3}Right
+Dialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,Inherit
+Dialogue: 0,0:00:04.00,0:00:05.00,Default,,4,5,6,,Mixed
+";
+        let mut script = parse_ass(raw).value;
+        let before = script.clone();
+        let plan =
+            resample_resolution_for_video(&script, &ResampleOptions::new(320, 180), None).unwrap();
+        plan.command.apply(&mut script).unwrap();
+        let style = script.styles().next().unwrap();
+        assert_eq!(
+            (style.margin_l(), style.margin_r(), style.margin_v()),
+            (20, 20, 20)
+        );
+        let margins: Vec<_> = script
+            .events()
+            .map(|e| (e.margin_l(), e.margin_r(), e.margin_v()))
+            .collect();
+        assert_eq!(margins, [(1, 1, 1), (0, 1, 1), (0, 0, 0), (1, 2, 2)]);
+        assert_eq!(scale_margin(1, 0.25, 0.0), 0); // styles do not inherit
+        assert_eq!(scale_event_margin(0, 0.25, 10.0), 0);
+        assert_eq!(scale_event_margin(1, 0.25, -0.25), 0);
+        assert_eq!(scale_event_margin(1, 0.25, -1.0), 0);
+        assert_eq!(scale_event_margin(-1, 0.25, 0.5), 0);
+        plan.command.revert(&mut script).unwrap();
+        assert_eq!(script, before);
     }
 }

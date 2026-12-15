@@ -669,31 +669,26 @@ pub(crate) fn poll_second_sub_autosave(app: &mut EditorApp, now_ns: u64) -> Resu
         .second_sub_session_lock
         .as_ref()
         .map(|l| l.autosave_stem().to_owned());
+    let draft_changed = app.recovery_draft_changed(true);
     let (cid, stem, snap) = {
         let Some(ref sec) = app.second_sub else {
             return Ok(false);
         };
-        if !second_sub_has_unsaved_changes(sec) {
+        if sec.mode != SecondSubMode::Editable
+            || (!draft_changed
+                && (!second_sub_has_unsaved_changes(sec)
+                    || sec.autosave_enqueued_commit == Some(sec.doc.commit_id())))
+        {
             return Ok(false);
         }
         let cid = sec.doc.commit_id();
-        if sec.autosave_enqueued_commit == Some(cid) {
-            return Ok(false);
-        }
         let stem = locked_stem
             .unwrap_or_else(|| second_sub_autosave_stem(sec.path.as_deref(), untitled_seq));
         let snap = sec.doc.snapshot_script_with_pending_amend();
         (cid, stem, snap)
     };
-    let enq = app
-        .ensure_autosave_worker()?
-        .enqueue_snapshot_tracked(stem, move || ass_core::serialize_ass_bytes(&snap))
-        .map_err(|e| AppError::Autosave(e.to_string()))?;
-    app.record_enqueued_autosave_job(enq, true, cid);
-    app.second_sub_last_autosave_ns = now_ns;
-    if let Some(ref mut sec) = app.second_sub {
-        sec.autosave_enqueued_commit = Some(cid);
-    }
+    let draft = app.capture_recovery_draft(true);
+    app.enqueue_autosave_snapshot(stem, snap, cid, now_ns, true, draft)?;
     Ok(true)
 }
 
@@ -1187,7 +1182,15 @@ impl EditorApp {
     }
 
     /// Saves the second subtitle to `dest` (Mode B only).
+    /// Rejects immediate `WebVTT` writes: use interactive Save As for explicit confirmation.
     pub fn save_second_subtitle_as(&mut self, dest: &Path) -> Result<(), AppError> {
+        if second_sub::detect_format(dest) == Some(second_sub::SecondSubFormat::WebVtt) {
+            // This immediate API cannot defer. Interactive callers use the review gate.
+            let key = "err-second-vtt-confirm";
+            return Err(AppError::Document(
+                self.shell.catalog.get(key).unwrap_or(key).to_owned(),
+            ));
+        }
         self.save_second_subtitle_as_inner(dest, None)
     }
 
@@ -1285,14 +1288,13 @@ impl EditorApp {
         Ok(())
     }
 
-    /// Saves the second subtitle directly if it has a path, otherwise opens Save As via
-    /// `self.file_dialogs`. Returns `Ok(true)` if saved or `Ok(false)` if Save As was cancelled.
+    /// Returns true only once saved. Save As cancellation and pending `WebVTT`
+    /// confirmation both leave the document open and return false.
     pub fn save_second_subtitle_or_save_as(&mut self) -> Result<bool, AppError> {
-        let has_path = self
-            .second_sub
-            .as_ref()
-            .is_some_and(|sec| sec.path.is_some());
-        if has_path {
+        if let Some(dest) = self.second_sub.as_ref().and_then(|sec| sec.path.as_ref()) {
+            if second_sub::detect_format(dest) == Some(second_sub::SecondSubFormat::WebVtt) {
+                return crate::file_menu::prompt_second_vtt_save(self, dest.clone());
+            }
             let _ = self.save_second_subtitle()?;
             return Ok(true);
         }

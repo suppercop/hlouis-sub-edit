@@ -74,6 +74,11 @@ use template_doctor::{Diagnostic, Severity};
 use theme::Palette;
 use ui_theme::{GalleyEpoch, exact_color_edit_button_srgb_localized, rgba};
 
+/// Product identity shared by the window title, dialogs, reports and CLI.
+pub const APP_NAME: &str = "HLouisSub";
+/// Human release label. Cargo package versions are internal build metadata.
+pub const APP_VERSION_LABEL: &str = "Beta 18";
+
 #[inline]
 pub(crate) fn labeled_drag_info(enabled: bool, value: f64, label: &str) -> WidgetInfo {
     let mut info = WidgetInfo::drag_value(enabled, value);
@@ -3163,6 +3168,8 @@ fn show_active_dialog_inner(
     timecodes: Option<&Timecodes>,
 ) -> Option<DialogAction> {
     let enabled = ui.is_enabled();
+    // Enter choosing a mode must not also apply it in the same frame.
+    let needs_aspect_choice = host.resample_extra.needs_aspect_choice;
     let (esc_or_enter, esc_pressed, enter_pressed) = if enabled {
         ui.input(|i| {
             let esc = i.key_pressed(egui::Key::Escape);
@@ -4715,7 +4722,7 @@ fn show_active_dialog_inner(
                         ui.vertical(|ui| {
                             ui.label(RichText::new("HLouis Sub Edit").strong());
                             ui.label(
-                                RichText::new("Beta 18")
+                                RichText::new(APP_VERSION_LABEL)
                                     .small()
                                     .color(rgba(palette.text_secondary)),
                             );
@@ -5506,6 +5513,7 @@ fn show_active_dialog_inner(
                         .validate()
                         .ok()
                         .map(|()| DialogAction::ApplySelectLines),
+                    ActiveDialog::Resample if needs_aspect_choice => None,
                     ActiveDialog::Resample => host
                         .models
                         .resample

@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 const AEGISUB_FPS_CHOICES: [(&str, Option<f64>); 12] = [
-    ("From video (VFR)", None),
+    ("From video (CFR)", None),
     ("15", Some(15.0)),
     ("23.976", Some(24_000.0 / 1_001.0)),
     ("24", Some(24.0)),
@@ -76,12 +76,23 @@ pub enum FileModal {
         path: PathBuf,
         encoding: Option<String>,
     },
+    SecondVttSave {
+        dest: PathBuf,
+        doc_id: u64,
+    },
     NonAssSaveNotice {
         dest: PathBuf,
         encoding: String,
         is_second: bool,
         microdvd_fps: Option<f64>,
     },
+}
+
+/// A deliberate choice for one secondary `WebVTT` destination and document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecondVttChoice {
+    SaveAsAss,
+    WriteVtt,
 }
 
 /// One pre-formatted row for the `File -> Recent >` submenu.
@@ -167,6 +178,8 @@ pub struct FileMenuState {
     pub modal: Option<FileModal>,
     /// Selected index into [`AEGISUB_FPS_CHOICES`] for the `MicroDVD` FPS prompt (defaults to `23.976`).
     pub microdvd_fps_index: usize,
+    /// Exact video rate offered when the prompt opened, rechecked by the host before use.
+    pub microdvd_video_rate: Option<(u64, u64)>,
     /// Confirmed `MicroDVD` open/save parameters drained by `app-core`.
     #[allow(clippy::type_complexity)]
     pub confirmed_microdvd: Option<(PathBuf, Option<String>, Option<f64>, bool, bool)>,
@@ -180,6 +193,7 @@ pub struct FileMenuState {
     pub non_ass_dont_show_again: bool,
     /// Confirmed non-ASS Save As parameters drained by `app-core`.
     pub confirmed_non_ass_save: Option<(PathBuf, String, bool, Option<f64>)>,
+    pub confirmed_second_vtt: Option<(u64, PathBuf, SecondVttChoice)>,
     /// Lazily built Cyber-HUD icon atlas covering File, Edit, and Subtitle menus.
     menu_icon_atlas: MenuIconAtlasCache,
     /// Per-menu-session cache of `Path::exists()` checks so open Recent submenus do not hit disk
@@ -217,12 +231,14 @@ impl Default for FileMenuState {
             modal: None,
             microdvd_fps_index: 2, // 23.976
             confirmed_microdvd: None,
+            microdvd_video_rate: None,
             txt_actor_separator: ":".to_owned(),
             txt_comment_starter: "#".to_owned(),
             txt_include_blank_lines: false,
             confirmed_txt_import: None,
             non_ass_dont_show_again: false,
             confirmed_non_ass_save: None,
+            confirmed_second_vtt: None,
             menu_icon_atlas: MenuIconAtlasCache::default(),
             recent_exists_cache: RefCell::new(HashMap::new()),
             recent_entries_cache: RefCell::new([None, None, None, None, None]),
@@ -542,8 +558,7 @@ impl AppShell {
             self.dialogs.properties_extra.video_width = vw;
             self.dialogs.properties_extra.video_height = vh;
             self.video_details
-                .ycbcr_matrix
-                .as_str()
+                .ass_matrix_target()
                 .clone_into(&mut self.dialogs.properties_extra.video_ycbcr_matrix);
             // Keep allocation reuse across dialog opens.
         } else {
@@ -850,6 +865,11 @@ impl AppShell {
                 .get("dlg-txt-import-title")
                 .unwrap_or("Text Import Options")
                 .to_owned(),
+            FileModal::SecondVttSave { .. } => self
+                .catalog
+                .get("dlg-second-vtt-title")
+                .unwrap_or("Save second subtitle as WebVTT?")
+                .to_owned(),
             FileModal::NonAssSaveNotice { .. } => self
                 .catalog
                 .get("dlg-non-ass-save-title")
@@ -873,11 +893,18 @@ impl AppShell {
             .get("dlg-microdvd-fps-prompt")
             .unwrap_or("Please choose the appropriate FPS for the subtitles:")
             .to_owned();
-        let fps_from_video = self
-            .catalog
-            .get("dlg-microdvd-fps-from-video")
-            .unwrap_or("From video (VFR)")
-            .to_owned();
+        let fps_from_video = if let Some((num, den)) = self.file_menu.microdvd_video_rate {
+            let label = self
+                .catalog
+                .get("dlg-microdvd-fps-from-cfr")
+                .unwrap_or("From video (CFR)");
+            format!("{label} {num}/{den}")
+        } else {
+            self.catalog
+                .get("dlg-microdvd-fps-no-cfr")
+                .unwrap_or("From video (CFR unavailable)")
+                .to_owned()
+        };
         let txt_actor_lbl = self
             .catalog
             .get("dlg-txt-import-actor-sep")
@@ -908,6 +935,7 @@ impl AppShell {
             FileModal::ErrorLoading { .. } => Vec2::new(420.0, 155.0),
             FileModal::MicroDvdFps { .. } => Vec2::new(340.0, 320.0),
             FileModal::TxtImportOptions { .. } => Vec2::new(370.0, 210.0),
+            FileModal::SecondVttSave { .. } => Vec2::new(520.0, 245.0),
             FileModal::NonAssSaveNotice { .. } => Vec2::new(450.0, 195.0),
         };
         let mut close_modal = false;
@@ -954,6 +982,7 @@ impl AppShell {
                     ui.label(&fps_prompt);
                     ui.add_space(4.0);
                     let count = AEGISUB_FPS_CHOICES.len();
+                    let min_idx = usize::from(self.file_menu.microdvd_video_rate.is_none());
                     let cur = self
                         .file_menu
                         .microdvd_fps_index
@@ -969,12 +998,12 @@ impl AppShell {
                         } else if ui
                             .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp))
                         {
-                            next = cur.saturating_sub(1);
+                            next = cur.saturating_sub(1).max(min_idx);
                             moved_by_key = true;
                         } else if ui
                             .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Home))
                         {
-                            next = 0;
+                            next = min_idx;
                             moved_by_key = true;
                         } else if ui
                             .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::End))
@@ -1000,8 +1029,14 @@ impl AppShell {
                                     } else {
                                         choice.0
                                     };
-                                    let selected = self.file_menu.microdvd_fps_index == idx;
-                                    let resp = ui.selectable_label(selected, lbl);
+                                    let enabled = idx >= min_idx;
+                                    let selected =
+                                        enabled && self.file_menu.microdvd_fps_index == idx;
+                                    let resp = ui
+                                        .add_enabled_ui(enabled, |ui| {
+                                            ui.selectable_label(selected, lbl)
+                                        })
+                                        .inner;
                                     if just_opened && selected {
                                         resp.request_focus();
                                     }
@@ -1011,19 +1046,21 @@ impl AppShell {
                                     if moved_by_key && selected {
                                         resp.scroll_to_me(Some(egui::Align::Center));
                                     }
-                                    if resp.clicked() {
+                                    if enabled && resp.clicked() {
                                         self.file_menu.microdvd_fps_index = idx;
                                     }
-                                    if resp.double_clicked() {
+                                    if enabled && resp.double_clicked() {
                                         self.file_menu.microdvd_fps_index = idx;
                                         confirm = true;
                                     }
                                 }
                             });
                     });
+                    // Losing the video must not silently select the next preset (15 fps).
+                    let can_confirm = self.file_menu.microdvd_fps_index >= min_idx;
                     let [ok_clicked, cancel_clicked] = ui_theme::dialog_footer_buttons(
                         ui,
-                        [(&ok_lbl, true, true), (&cancel_lbl, true, false)],
+                        [(&ok_lbl, can_confirm, true), (&cancel_lbl, true, false)],
                     );
                     let mut cancel = false;
                     if !ok_clicked && !cancel_clicked && ui.is_enabled() {
@@ -1042,7 +1079,7 @@ impl AppShell {
                             cancel = true;
                         }
                     }
-                    if ok_clicked || confirm {
+                    if can_confirm && (ok_clicked || confirm) {
                         let fps = AEGISUB_FPS_CHOICES
                             .get(self.file_menu.microdvd_fps_index)
                             .and_then(|c| c.1);
@@ -1105,6 +1142,43 @@ impl AppShell {
                             .push("file/txt_import_confirmed".to_owned());
                         close_modal = true;
                     } else if cancel_clicked || key_cancel {
+                        close_modal = true;
+                    }
+                }
+                FileModal::SecondVttSave { dest, doc_id } => {
+                    let text = |key| self.catalog.get(key).unwrap_or(key);
+                    let name = dest
+                        .file_name()
+                        .unwrap_or(dest.as_os_str())
+                        .to_string_lossy();
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(name.as_ref()).strong()).truncate(),
+                    )
+                    .on_hover_text(dest.display().to_string());
+                    ui.label(text("dlg-second-vtt-loss"));
+                    let cancel_key = ui.is_enabled()
+                        && ui
+                            .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+                    let [save_ass, write_vtt, cancel] = ui_theme::dialog_footer_buttons(
+                        ui,
+                        [
+                            (text("dlg-second-vtt-save-ass"), true, true),
+                            (text("dlg-second-vtt-write"), true, false),
+                            (&cancel_lbl, true, false),
+                        ],
+                    );
+                    if cancel || cancel_key {
+                        close_modal = true;
+                    } else if save_ass || write_vtt {
+                        // No Enter-to-overwrite and no generic "don't ask again" here.
+                        let choice = if save_ass {
+                            SecondVttChoice::SaveAsAss
+                        } else {
+                            SecondVttChoice::WriteVtt
+                        };
+                        self.file_menu.confirmed_second_vtt = Some((*doc_id, dest.clone(), choice));
+                        self.pending_commands
+                            .push("file/non_ass_save_confirmed".to_owned());
                         close_modal = true;
                     }
                 }

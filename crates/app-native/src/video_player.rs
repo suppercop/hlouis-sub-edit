@@ -5083,6 +5083,7 @@ mod tests {
             frame_pts_ms: vec![0; 10],
             sar_num: 1,
             sar_den: 1,
+            source: media::SourceVideoMetadata::default(),
         };
 
         // Unsupported SW-only codecs disable HW quietly without banner.

@@ -609,7 +609,10 @@ fn build_bestsource_timeline(
         .try_reserve_exact(num_frames)
         .map_err(|_| MediaError::InvalidMetadata)?;
     let mut keyframes = Vec::new();
+    let mut grid =
+        crate::IndexedCfr::new(i64::from(p.fps_num), i64::from(p.fps_den), tb_num, tb_den);
     for (i, (&t, &k)) in pts.iter().zip(key.iter()).enumerate() {
+        grid.observe(i, t);
         let norm_t = if t == i64::MIN || pts_origin == 0 {
             t
         } else {
@@ -631,17 +634,7 @@ fn build_bestsource_timeline(
     let fps = fps_num as f64 / fps_den as f64;
     let replaced_constant = crate::sanitize_frame_pts_ms(&mut frame_pts_ms, fps_num, fps_den);
     if replaced_constant {
-        let first_ns = pts_ns
-            .first()
-            .copied()
-            .filter(|&ns| ns != i64::MIN)
-            .unwrap_or(0);
-        for (i, slot) in pts_ns.iter_mut().enumerate() {
-            let num = i128::try_from(i).unwrap_or(i128::MAX) * i128::from(fps_den) * 1_000_000_000;
-            let den = i128::from(fps_num);
-            let delta = i64::try_from((num + den / 2) / den).unwrap_or(i64::MAX);
-            *slot = first_ns.saturating_add(delta);
-        }
+        rebuild_bestsource_cfr_ns(&mut pts_ns, fps_num, fps_den);
     }
     let first = frame_pts_ms.first().copied().unwrap_or(0);
     let last = frame_pts_ms.last().copied().unwrap_or(0);
@@ -666,8 +659,49 @@ fn build_bestsource_timeline(
         frame_pts_ms,
         sar_num: u32::try_from(p.sar_num).unwrap_or(0),
         sar_den: u32::try_from(p.sar_den).unwrap_or(0),
+        source: crate::SourceVideoMetadata {
+            verified_cfr: if pts_origin == 0 && key.len() == num_frames {
+                grid.finish(num_frames)
+            } else {
+                None
+            },
+            rotation_deg: p.rotation_deg,
+            colorspace: p.colorspace,
+            color_range: p.color_range,
+        },
     };
-    let map_duration_ns = if !replaced_constant
+    let map_duration_ns = bestsource_map_duration_ns(p, pts_first, duration_ms, replaced_constant);
+    Ok((
+        info,
+        keyframes::FrameTimeMap {
+            pts_ns,
+            keyframes: time_map_keyframes,
+            duration_ns: map_duration_ns,
+        },
+    ))
+}
+
+fn rebuild_bestsource_cfr_ns(pts_ns: &mut [i64], fps_num: i64, fps_den: i64) {
+    let first_ns = pts_ns
+        .first()
+        .copied()
+        .filter(|&ns| ns != i64::MIN)
+        .unwrap_or(0);
+    for (i, slot) in pts_ns.iter_mut().enumerate() {
+        let num = i128::try_from(i).unwrap_or(i128::MAX) * i128::from(fps_den) * 1_000_000_000;
+        let den = i128::from(fps_num);
+        let delta = i64::try_from((num + den / 2) / den).unwrap_or(i64::MAX);
+        *slot = first_ns.saturating_add(delta);
+    }
+}
+
+fn bestsource_map_duration_ns(
+    p: &bestsource_sys::bs_video_props,
+    pts_first: i64,
+    duration_ms: f64,
+    replaced_constant: bool,
+) -> i64 {
+    if !replaced_constant
         && p.duration > 0
         && p.time_base_num > 0
         && p.time_base_den > 0
@@ -680,15 +714,7 @@ fn build_bestsource_timeline(
         )
     } else {
         duration_ms_to_ns(duration_ms)
-    };
-    Ok((
-        info,
-        keyframes::FrameTimeMap {
-            pts_ns,
-            keyframes: time_map_keyframes,
-            duration_ns: map_duration_ns,
-        },
-    ))
+    }
 }
 
 fn planar_bytes_per_sample(bits: i32) -> Result<usize, MediaError> {

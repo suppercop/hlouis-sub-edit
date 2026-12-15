@@ -16,6 +16,7 @@ pub mod media;
 pub mod mkv_host;
 pub mod owner_defaults;
 pub mod reconcile;
+mod recovery_draft;
 pub mod scene_detection;
 pub mod second_sub_bridge;
 mod sign_tracker_host;
@@ -36,8 +37,8 @@ use ass_core::{
 use ass_tools::{
     FindReplaceOptions, JoinMode, ResampleOptions, SelectLinesOptions, ShiftAffect, ShiftAmount,
     ShiftDirection, ShiftOptions, ShiftTarget, SplitMode, TppOptions, find_and_replace_filtering,
-    join_lines, resample_resolution, resample_resolution_with_source_matrix, select_lines,
-    shift_times, split_line, split_selected_by_karaoke, timing_post_process_selected,
+    join_lines, resample_resolution_for_video, select_lines, shift_times, split_line,
+    split_selected_by_karaoke, timing_post_process_selected,
 };
 use audio_view::TimelineMarkerIndex;
 use autosave::{
@@ -61,6 +62,7 @@ use media::{
 use mkv_import::{TrackPickerModel, import_tracks_with_warnings_cancellable, srt_text_to_ass_into};
 use mkv_subs::list_tracks_cancellable;
 use playback::Clock;
+use recovery_draft::{DraftStamp, RecoveryDraft};
 use settings::{AppSettings, LinkedFilesMode};
 pub use sign_tracker_host::wait_for_sign_tracker_job;
 use std::collections::{BTreeSet, VecDeque};
@@ -92,6 +94,7 @@ pub(crate) struct AutosaveSliceState {
     event_ordinal: usize,
     line_idx: usize,
     buf: String,
+    draft: Option<Box<RecoveryDraft>>,
 }
 
 impl AutosaveSliceState {
@@ -102,6 +105,7 @@ impl AutosaveSliceState {
         self.event_ordinal = 0;
         self.line_idx = 0;
         self.buf.clear();
+        self.draft = None;
     }
 }
 
@@ -244,6 +248,8 @@ pub(crate) struct TrackedAutosaveJob {
     pub(crate) is_second: bool,
     pub(crate) commit_id: u64,
     pub(crate) cancelled: bool,
+    doc_id: Option<u64>,
+    draft: Option<DraftStamp>,
 }
 
 /// Catalog key of the status shown when a close request is refused by an open dialog.
@@ -255,9 +261,12 @@ pub struct EditorApp {
     pub shell: AppShell,
     pub current_path: Option<PathBuf>,
     pub mkv_source_path: Option<PathBuf>,
+    // Only pickers from File > Open Subtitles may publish to its Recent list.
+    mkv_picker_records_recent: bool,
     pub autosave_cfg: AutosaveConfig,
     autosave_worker: Option<AutosaveWorker>,
     autosave_worker_dir: Option<PathBuf>,
+    protected_autosave_draft: [Option<DraftStamp>; 2],
     autosave_in_flight: usize,
     autosave_stale_cancellations: usize,
     autosave_enqueued_commit: Option<u64>,
@@ -713,9 +722,11 @@ impl EditorApp {
             shell,
             current_path: None,
             mkv_source_path: None,
+            mkv_picker_records_recent: false,
             autosave_cfg,
             autosave_worker: None,
             autosave_worker_dir: None,
+            protected_autosave_draft: [None; 2],
             autosave_in_flight: 0,
             autosave_stale_cancellations: 0,
             autosave_enqueued_commit: None,
@@ -817,13 +828,15 @@ impl EditorApp {
         );
         let prefs_log_max = shell.settings.advanced.log_max_entries;
         shell.dialogs.models.sync_from_settings(&shell.settings);
-        let mut app = Self {
+        Self {
             shell,
             current_path: None,
             mkv_source_path: None,
+            mkv_picker_records_recent: false,
             autosave_cfg,
             autosave_worker: None,
             autosave_worker_dir: None,
+            protected_autosave_draft: [None; 2],
             autosave_in_flight: 0,
             autosave_stale_cancellations: 0,
             autosave_enqueued_commit: None,
@@ -900,11 +913,17 @@ impl EditorApp {
             pending_drop_batch: None,
             second_sub_editable_by_recovery: false,
             kara_templater_job: None,
-        };
-        app.shell.ring_log.set_capacity(prefs_log_max);
-        dialogs_exec::sync_properties_from_script(&mut app);
-        app.init_document_storage();
-        app
+        }
+        .init_headless_shell()
+    }
+
+    fn init_headless_shell(mut self) -> Self {
+        self.shell
+            .ring_log
+            .set_capacity(self.shell.settings.advanced.log_max_entries);
+        dialogs_exec::sync_properties_from_script(&mut self);
+        self.init_document_storage();
+        self
     }
 
     fn init_document_storage(&mut self) {
@@ -1326,9 +1345,7 @@ impl EditorApp {
         if fmt != subtitle_formats::SubtitleFormat::Ass {
             let enc = self.shell.doc.encoding().to_owned();
             let fps = if fmt == subtitle_formats::SubtitleFormat::MicroDvd {
-                let tc = self.video.timecodes();
-                let ms = tc.frame_to_time_ms(1, keyframes::TimeType::Exact);
-                (ms > 0).then(|| 1000.0 / (ms as f64))
+                Some(file_menu::microdvd_save_rate(self)?)
             } else {
                 None
             };
@@ -1407,6 +1424,12 @@ impl EditorApp {
             .flush_amend()
             .map_err(|e| AppError::Document(e.to_string()))?;
         let garbage_patch = self.save_garbage_patch_for_dest(Some(dest));
+        // A directory change also changes the base of every stored relative sidecar.
+        // Keep only the small metadata patch for publication after the write succeeds;
+        // neither the normal Save hot path nor a failed Save As changes live metadata.
+        let rebased_garbage = (self.current_path.as_deref().and_then(Path::parent)
+            != dest.parent())
+        .then(|| garbage_patch.clone());
         let payload = self.encode_save_payload(dest, enc, has_bom, garbage_patch)?;
         let mut autobackup_err: Option<String> = None;
         if self.shell.applied_settings().autosave.backup_enabled
@@ -1432,6 +1455,31 @@ impl EditorApp {
                 self.push_log_line(format!("ERROR {msg}"));
             }
             return Err(AppError::Document(e.to_string()));
+        }
+        if let Some(patch) = rebased_garbage {
+            use project::GarbageSectionPatch::{Inserted, Removed, Replaced, Unchanged};
+
+            match patch {
+                Unchanged => {}
+                Removed(index) => self
+                    .shell
+                    .doc
+                    .record_saved_project_garbage(index, None, true),
+                Replaced {
+                    index,
+                    section,
+                    invalidate_line_endings,
+                } => self.shell.doc.record_saved_project_garbage(
+                    index,
+                    Some(section),
+                    invalidate_line_endings,
+                ),
+                Inserted { index, section } => {
+                    self.shell
+                        .doc
+                        .record_saved_project_garbage(index, Some(section), true);
+                }
+            }
         }
         if let Some(msg) = autobackup_err {
             self.notify_error(msg);
@@ -1620,15 +1668,12 @@ impl EditorApp {
                 .and_then(|p| p.to_str());
             project::rebase_project_links_for_save(&mut links, old_dir, new_dir);
         }
-        // The open video's view and its file are written together (after the rebase, so the new link
-        // is not rebased twice); with no video open the existing link/position/zoom stay untouched.
+        // The view belongs to the video written beside it. Do not let a video carried over from
+        // a previous subtitle replace this document's authored video or its saved view.
         if let Some(video) = self.video_path.as_deref()
             && video.is_absolute()
             && let Some(pb) = self.shell.playback.as_ref()
         {
-            links.video_position = Some(pb.current_frame());
-            links.video_zoom_percent = (self.shell.video.zoom_mode == ui_video::ZoomMode::Fixed)
-                .then(|| f64::from(self.shell.video.zoom_tenths) / 1000.0);
             let script_dir = new_dir.or_else(|| {
                 self.current_path
                     .as_deref()
@@ -1642,11 +1687,23 @@ impl EditorApp {
                 ),
                 _ => false,
             };
-            if !keep_existing && let Some(vs) = video.to_str() {
-                links.video_file = Some(script_dir.map_or_else(
-                    || vs.to_owned(),
-                    |dir| project::make_relative_to_script(dir, vs),
-                ));
+            let opened_for_this_doc =
+                self.transport.video_opened_for_document == Some(self.shell.doc.instance_id());
+            let has_authored_link = links
+                .video_file
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            if keep_existing || opened_for_this_doc || !has_authored_link {
+                links.video_position = Some(pb.current_frame());
+                links.video_zoom_percent = (self.shell.video.zoom_mode
+                    == ui_video::ZoomMode::Fixed)
+                    .then(|| f64::from(self.shell.video.zoom_tenths) / 1000.0);
+                if !keep_existing && let Some(vs) = video.to_str() {
+                    links.video_file = Some(script_dir.map_or_else(
+                        || vs.to_owned(),
+                        |dir| project::make_relative_to_script(dir, vs),
+                    ));
+                }
             }
         }
         project::patch_project_garbage(self.shell.doc.script(), &links)
@@ -1732,8 +1789,10 @@ impl EditorApp {
         }
         let interval_ns = self.shell.autosave_interval_ns;
         let backoff_rem = self.autosave_backoff_until_ns.saturating_sub(now_ns);
-        let main_rem = (self.shell.doc.is_autosave_dirty()
-            && self.autosave_enqueued_commit != Some(self.shell.doc.commit_id()))
+        let main_rem = (!self.has_active_main_autosave_job()
+            && ((self.shell.doc.is_autosave_dirty()
+                && self.autosave_enqueued_commit != Some(self.shell.doc.commit_id()))
+                || self.recovery_draft_changed(false)))
         .then(|| {
             let due_rem = if on_every_change {
                 if self.shell.last_autosave_ns == 0 {
@@ -1751,8 +1810,10 @@ impl EditorApp {
             .second_sub
             .as_ref()
             .filter(|s| {
-                second_sub_bridge::second_sub_has_unsaved_changes(s)
-                    && s.autosave_enqueued_commit != Some(s.doc.commit_id())
+                !self.has_active_second_autosave_job()
+                    && ((second_sub_bridge::second_sub_has_unsaved_changes(s)
+                        && s.autosave_enqueued_commit != Some(s.doc.commit_id()))
+                        || self.recovery_draft_changed(true))
             })
             .map(|_| {
                 let due_rem = if on_every_change {
@@ -1790,8 +1851,11 @@ impl EditorApp {
         self.autosave_cfg.max_age_days = auto.max_age_days;
         self.autosave_cfg.max_keep = auto.keep_count.max(1);
         let desired_dir = self.autosave_cfg.autosave_dir.clone();
-        if self.autosave_worker.is_none() || self.autosave_worker_dir.as_ref() != Some(&desired_dir)
-        {
+        let directory_changed = self.autosave_worker_dir.as_ref() != Some(&desired_dir);
+        if directory_changed {
+            self.protected_autosave_draft = [None; 2];
+        }
+        if self.autosave_worker.is_none() || directory_changed {
             if let Some(old_worker) = self.autosave_worker.take() {
                 old_worker.cancel();
                 let _ = std::thread::Builder::new()
@@ -1824,6 +1888,7 @@ impl EditorApp {
     }
 
     pub(crate) fn cancel_pending_autosaves(&mut self) {
+        self.protected_autosave_draft = [None; 2];
         self.autosave_slice.cancel();
         self.autosave_stale_cancellations = self
             .autosave_stale_cancellations
@@ -1871,6 +1936,7 @@ impl EditorApp {
     }
 
     pub(crate) fn cancel_pending_main_autosaves(&mut self) {
+        self.protected_autosave_draft[0] = None;
         self.autosave_slice.cancel();
         let stem = self.current_autosave_stem();
         if let Some(ref worker) = self.autosave_worker {
@@ -1892,6 +1958,7 @@ impl EditorApp {
     }
 
     pub(crate) fn cancel_pending_second_autosaves(&mut self) {
+        self.protected_autosave_draft[1] = None;
         let stem = self.second_sub_session_lock.as_ref().map_or_else(
             || {
                 let sec_path = self.second_sub.as_ref().and_then(|s| s.path.as_deref());
@@ -1922,6 +1989,7 @@ impl EditorApp {
     // The prompt and view belong to the outgoing main document, not to the video provider.
     // A fresh ASS open stages its own view later, after the document has been installed.
     fn clear_pending_project_video(&mut self) {
+        self.transport.clear_startup_project_seek();
         self.pending_remembered_video = None;
         self.transport.pending_sidecars = linked_inputs::Sidecars::default();
         self.transport.pending_project_video_pos = None;
@@ -1930,6 +1998,7 @@ impl EditorApp {
     }
 
     pub(crate) fn on_new_subtitle_doc_loaded(&mut self) {
+        self.mkv_picker_records_recent = false;
         self.clear_pending_project_video();
         self.cancel_pending_autosaves();
         self.shell.last_autosave_ns = 0;
@@ -2083,7 +2152,13 @@ impl EditorApp {
         enq: autosave::EnqueuedAutosaveJob,
         is_second: bool,
         commit: u64,
+        draft: Option<DraftStamp>,
     ) {
+        let doc_id = if is_second {
+            self.second_sub.as_ref().map(|sec| sec.doc.instance_id())
+        } else {
+            Some(self.shell.doc.instance_id())
+        };
         if let Some(old_id) = enq.superseded_job_id
             && let Some(old_job) = self.autosave_jobs.remove(&old_id)
         {
@@ -2107,6 +2182,8 @@ impl EditorApp {
                 is_second,
                 commit_id: commit,
                 cancelled: false,
+                doc_id,
+                draft,
             },
         );
         self.autosave_in_flight = self.autosave_in_flight.saturating_add(1);
@@ -2162,12 +2239,18 @@ impl EditorApp {
             Ok(path) => {
                 if job.is_second {
                     if let Some(ref mut sec) = self.second_sub
-                        && sec.doc.commit_id() == job.commit_id
+                        && Some(sec.doc.instance_id()) == job.doc_id
                     {
-                        sec.doc.mark_autosaved();
+                        self.protected_autosave_draft[1] = job.draft;
+                        if sec.doc.commit_id() == job.commit_id {
+                            sec.doc.mark_autosaved();
+                        }
                     }
-                } else if self.shell.doc.commit_id() == job.commit_id {
-                    self.shell.doc.mark_autosaved();
+                } else if Some(self.shell.doc.instance_id()) == job.doc_id {
+                    self.protected_autosave_draft[0] = job.draft;
+                    if self.shell.doc.commit_id() == job.commit_id {
+                        self.shell.doc.mark_autosaved();
+                    }
                 }
                 Ok(Some(path))
             }
@@ -2250,20 +2333,37 @@ impl EditorApp {
         format!("{stem}.p{}-0", std::process::id())
     }
 
-    fn enqueue_autosave_snapshot(
+    pub(crate) fn enqueue_autosave_snapshot(
         &mut self,
         stem: String,
         snap: ScriptFile,
         commit: u64,
         last_autosave_ns: u64,
+        is_second: bool,
+        draft: Option<RecoveryDraft>,
     ) -> Result<(), AppError> {
+        let stamp = draft.as_ref().map(|d| d.stamp);
         let enq = self
             .ensure_autosave_worker()?
-            .enqueue_snapshot_tracked(stem, move || ass_core::serialize_ass_bytes(&snap))
+            .enqueue_snapshot_tracked(stem, move || {
+                let snap = if let Some(draft) = draft {
+                    draft.apply(snap)
+                } else {
+                    snap
+                };
+                ass_core::serialize_ass_bytes(&snap)
+            })
             .map_err(|e| AppError::Autosave(e.to_string()))?;
-        self.autosave_enqueued_commit = Some(commit);
-        self.record_enqueued_autosave_job(enq, false, commit);
-        self.shell.last_autosave_ns = last_autosave_ns;
+        self.record_enqueued_autosave_job(enq, is_second, commit, stamp);
+        if is_second {
+            self.second_sub_last_autosave_ns = last_autosave_ns;
+            if let Some(ref mut sec) = self.second_sub {
+                sec.autosave_enqueued_commit = Some(commit);
+            }
+        } else {
+            self.shell.last_autosave_ns = last_autosave_ns;
+            self.autosave_enqueued_commit = Some(commit);
+        }
         Ok(())
     }
 
@@ -2273,13 +2373,23 @@ impl EditorApp {
         bytes: Vec<u8>,
         commit: u64,
         last_autosave_ns: u64,
+        draft: Option<Box<RecoveryDraft>>,
     ) -> Result<(), AppError> {
-        let enq = self
-            .ensure_autosave_worker()?
-            .enqueue_bytes_tracked(stem, bytes)
-            .map_err(|e| AppError::Autosave(e.to_string()))?;
+        let stamp = draft.as_ref().map(|d| d.stamp);
+        let worker = self.ensure_autosave_worker()?;
+        let enq = if let Some(draft) = draft {
+            // Keep the existing large-script UI slicing. Only the worker decodes our
+            // serialized snapshot and layers the copied UI drafts over it when needed.
+            worker.enqueue_snapshot_tracked(stem, move || {
+                let (parsed, _) = ass_core::parse_ass_bytes(&bytes);
+                ass_core::serialize_ass_bytes(&draft.apply(parsed.value))
+            })
+        } else {
+            worker.enqueue_bytes_tracked(stem, bytes)
+        }
+        .map_err(|e| AppError::Autosave(e.to_string()))?;
         self.autosave_enqueued_commit = Some(commit);
-        self.record_enqueued_autosave_job(enq, false, commit);
+        self.record_enqueued_autosave_job(enq, false, commit, stamp);
         self.shell.last_autosave_ns = last_autosave_ns;
         Ok(())
     }
@@ -2292,6 +2402,7 @@ impl EditorApp {
         if self.session_lock.is_none() {
             self.acquire_session_lock_inner(false);
         }
+        let draft = self.capture_recovery_draft(false);
         let script = self.shell.doc.script();
         let mut events_idx = None;
         let mut events_sec_count = 0usize;
@@ -2320,10 +2431,11 @@ impl EditorApp {
                     now_ns,
                 },
             );
+            self.autosave_slice.draft = draft.map(Box::new);
             return Ok(true);
         }
         let snap = self.shell.doc.snapshot_script_with_pending_amend();
-        self.enqueue_autosave_snapshot(stem, snap, commit, now_ns)?;
+        self.enqueue_autosave_snapshot(stem, snap, commit, now_ns, false, draft)?;
         Ok(false)
     }
 
@@ -2434,7 +2546,8 @@ impl EditorApp {
         slice.next_entry_idx = 0;
         slice.event_ordinal = 0;
         slice.line_idx = 0;
-        self.enqueue_autosave_bytes(stem, bytes, slice_commit, now_ns.max(started_ns))
+        let draft = slice.draft.take();
+        self.enqueue_autosave_bytes(stem, bytes, slice_commit, now_ns.max(started_ns), draft)
     }
 
     /// Polls the autosave interval, drains completed off-thread snapshots, and enqueues a new
@@ -2478,14 +2591,13 @@ impl EditorApp {
             if first_err.is_none()
                 && !self.autosave_slice.active
                 && !self.has_active_main_autosave_job()
-                && self.shell.should_autosave(now_ns)
+                && self.shell.autosave_clock_due(now_ns)
+                && ((self.shell.doc.is_autosave_dirty()
+                    && self.autosave_enqueued_commit != Some(self.shell.doc.commit_id()))
+                    || self.recovery_draft_changed(false))
+                && let Err(err) = self.advance_autosave_slice(now_ns)
             {
-                let commit = self.shell.doc.commit_id();
-                if self.autosave_enqueued_commit != Some(commit)
-                    && let Err(err) = self.advance_autosave_slice(now_ns)
-                {
-                    first_err = Some(err);
-                }
+                first_err = Some(err);
             }
             if first_err.is_none()
                 && let Err(err) = second_sub_bridge::poll_second_sub_autosave(self, now_ns)
@@ -2944,7 +3056,8 @@ impl EditorApp {
     }
 
     /// Handles a window close request:
-    /// - With Auto Save on and a file path: saves dirty subtitle(s) directly without asking.
+    /// - With Auto Save on and a file path: saves dirty subtitle(s) directly, except that a
+    ///   secondary `WebVTT` overwrite always requires explicit confirmation.
     /// - With Auto Save on and an untitled dirty file: opens Save As (cancel aborts close).
     /// - With Auto Save off: opens the Save / Discard / Cancel prompt covering both main and
     ///   second subtitles so unsaved edits are never silently discarded.
@@ -3007,19 +3120,32 @@ impl EditorApp {
                 }
                 return false;
             }
-            if second_dirty && let Err(e) = self.save_second_subtitle() {
-                if matches!(e, AppError::UnmappableEncoding { .. }) {
-                    self.pending_lossy_continuation = Some(LossySaveContinuation::CloseWindow);
-                } else if self.notice.is_none() {
-                    let err_s = e.to_string();
-                    let msg = self.fmt_msg(
-                        "err-save-second-autosave-close-failed",
-                        &[("error", &err_s)],
-                        &format!("Auto-save second subtitle failed: {err_s}"),
-                    );
-                    self.notify_error(msg);
+            if second_dirty {
+                match self.save_second_subtitle_or_save_as() {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        if self.shell.file_menu.modal.is_some() {
+                            self.pending_non_ass_continuation =
+                                Some(LossySaveContinuation::CloseWindow);
+                        }
+                        return false;
+                    }
+                    Err(e) => {
+                        if matches!(e, AppError::UnmappableEncoding { .. }) {
+                            self.pending_lossy_continuation =
+                                Some(LossySaveContinuation::CloseWindow);
+                        } else if self.notice.is_none() {
+                            let err_s = e.to_string();
+                            let msg = self.fmt_msg(
+                                "err-save-second-autosave-close-failed",
+                                &[("error", &err_s)],
+                                &format!("Auto-save second subtitle failed: {err_s}"),
+                            );
+                            self.notify_error(msg);
+                        }
+                        return false;
+                    }
                 }
-                return false;
             }
             self.second_sub_close_prompt_open = false;
             self.flush_ui_state_save();
@@ -3094,6 +3220,7 @@ impl EditorApp {
             && menu.modal.is_none()
             && menu.confirmed_microdvd.is_none()
             && menu.confirmed_non_ass_save.is_none()
+            && menu.confirmed_second_vtt.is_none()
         {
             self.pending_non_ass_continuation = None;
             menu.pending_unsaved_action = None;
@@ -3134,77 +3261,24 @@ impl EditorApp {
     fn crash_recovery_snapshots_with_drafts(
         &self,
     ) -> (Option<ass_core::ScriptFile>, Option<ass_core::ScriptFile>) {
-        let kara_dirty = self
-            .shell
-            .karaoke
-            .as_ref()
-            .is_some_and(ui_audio::KaraokeTimingController::is_dirty);
-        let time_dirty = self.shell.editbox.has_pending_time_edit();
-        let target_is_second = second_sub_bridge::edit_target_is_second(self);
-        let main_time_dirty = time_dirty && !target_is_second;
-        // Same timecodes the live commit uses: loaded external timecodes first, then the video's.
-        let tc = if time_dirty {
-            self.shell.loaded_timecodes.as_ref().or_else(|| {
-                self.shell
-                    .playback
-                    .as_ref()
-                    .map(playback::PlaybackController::timecodes)
-            })
-        } else {
-            None
+        let snapshot = |doc: &DocumentController, draft: Option<RecoveryDraft>| {
+            let snap = doc.snapshot_script_with_pending_amend();
+            if let Some(draft) = draft {
+                draft.apply(snap)
+            } else {
+                snap
+            }
         };
+        let main = &self.shell.doc;
+        let main_draft = self.capture_recovery_draft(false);
+        let main_snap =
+            (main.is_dirty() || main.amended_text_line().is_some() || main_draft.is_some())
+                .then(|| snapshot(main, main_draft));
 
-        let main_dirty = self.shell.doc.is_dirty()
-            || self.shell.doc.amended_text_line().is_some()
-            || kara_dirty
-            || main_time_dirty;
-        let main_snap = main_dirty.then(|| {
-            let snap = self.shell.doc.snapshot_script_with_pending_amend();
-            if !main_time_dirty && !kara_dirty {
-                return snap;
-            }
-            let mut tmp_doc = document::DocumentController::new(snap);
-            // A time edit applies to every selected line, as it does in the live document.
-            tmp_doc.set_selection(self.shell.doc.active_line(), self.shell.doc.selection());
-            if main_time_dirty {
-                let mut tmp_eb = self.shell.editbox.clone();
-                let _ = tmp_eb.commit_pending_time_field(&mut tmp_doc, tc);
-            }
-            if kara_dirty
-                && let Some(ref kara) = self.shell.karaoke
-                && let Some(orig_text) = tmp_doc
-                    .effective_event_text(kara.line_index())
-                    .map(str::to_owned)
-            {
-                let mut tmp_kara = kara.clone();
-                if let Some(cmd) = tmp_kara.commit(&orig_text) {
-                    let ct = if matches!(cmd, EditCommand::ModifyEventText { .. }) {
-                        CommitType::TEXT
-                    } else {
-                        CommitType::TEXT.union(CommitType::TIMES)
-                    };
-                    let _ = tmp_doc.commit("crash recovery karaoke", cmd, ct);
-                }
-            }
-            tmp_doc.into_script()
-        });
-
-        let second_time_dirty = time_dirty && target_is_second;
         let second_snap = self.second_sub.as_ref().and_then(|sec| {
-            let dirty = sec.has_unsaved_changes()
-                || sec.doc.amended_text_line().is_some()
-                || second_time_dirty;
-            dirty.then(|| {
-                let snap = sec.doc.snapshot_script_with_pending_amend();
-                if !second_time_dirty {
-                    return snap;
-                }
-                let mut tmp_doc = document::DocumentController::new(snap);
-                tmp_doc.set_selection(sec.doc.active_line(), sec.doc.selection());
-                let mut tmp_eb = self.shell.editbox.clone();
-                let _ = tmp_eb.commit_pending_time_field(&mut tmp_doc, tc);
-                tmp_doc.into_script()
-            })
+            let draft = self.capture_recovery_draft(true);
+            (sec.has_unsaved_changes() || sec.doc.amended_text_line().is_some() || draft.is_some())
+                .then(|| snapshot(&sec.doc, draft))
         });
 
         (main_snap, second_snap)
@@ -3310,6 +3384,9 @@ impl EditorApp {
             let _ = picker.load_preview_cancellable(BufReader::new(file2), first_num, 5, None);
         }
         let count = picker.rows().len();
+        // A new picker can replace a previous import even if the document has not changed.
+        mkv_host::cancel_mkv_jobs(self);
+        self.mkv_picker_records_recent = false;
         self.shell.mkv_dialog = MkvImportDialogState::from_picker(picker);
         self.mkv_source_path = Some(mkv_path.to_path_buf());
         self.shell.dialogs.open = Some(ActiveDialog::MkvImport);
@@ -3331,6 +3408,7 @@ impl EditorApp {
                     self.shell.mkv_dialog.multi_mode,
                 )
             };
+        mkv_host::validate_mkv_separate_selection(self, &selected, mode)?;
         let file = File::open(&mkv_path)?;
         let (out, warnings) = match import_tracks_with_warnings_cancellable(
             BufReader::new(file),
@@ -3346,10 +3424,14 @@ impl EditorApp {
                     &[],
                     &self.shell.catalog,
                 );
-                return Err(AppError::Mkv(err.to_string()));
+                return Err(AppError::Mkv(ui_mkv_import::import_error_message(
+                    &err,
+                    &self.shell.catalog,
+                )));
             }
         };
-        mkv_host::apply_imported_mkv_output(self, &mkv_path, out, &warnings)
+        let record_recent = self.mkv_picker_records_recent;
+        mkv_host::apply_imported_mkv_output(self, &mkv_path, out, &warnings, record_recent)
     }
 
     /// Loads a `.wav` file via `hound` and attaches it to the audio panel.
@@ -3857,6 +3939,14 @@ impl EditorApp {
         cmd_id: &str,
         from_pending_queue: bool,
     ) -> Result<(), AppError> {
+        let grid = &self.shell.grid.model;
+        if matches!(cmd_id, "edit/line/delete" | "edit/line/cut")
+            && (self.shell.doc.selection().is_empty()
+                || (grid.has_filter_mask() && grid.visible_row_count() == 0))
+        {
+            // A row command cannot fall back to a hidden selection, or queue an empty Cut.
+            return Ok(());
+        }
         if self.shell.video.is_approximate()
             && (cmd_id.starts_with("time/snap/")
                 || cmd_id.starts_with("video/frame/")
@@ -4859,6 +4949,12 @@ impl EditorApp {
                     self.apply_align_to_video(seed_x, seed_y, opts, None)?;
                 }
             }
+            "video/ycbcr_check" if self.shell.video_details.ass_matrix_target().is_empty() => {
+                self.notify_cat(
+                    "status-video-color-unknown",
+                    "Video matrix or range unknown. Script colors unchanged.",
+                );
+            }
             "video/ycbcr_check" => {
                 match dialogs_extra_bridge::check_ycbcr_mismatch_for_current_video(self) {
                     script_props::YCbCrMismatchDecision::NoAction => {
@@ -4877,7 +4973,10 @@ impl EditorApp {
                             script_matrix,
                             video_matrix,
                             script_res: format!("{}x{}", props.play_res_x, props.play_res_y),
-                            video_res: format!("{}x{}", self.video.width(), self.video.height()),
+                            video_res: {
+                                let (w, h) = self.video_script_dimensions();
+                                format!("{w}x{h}")
+                            },
                         };
                         self.shell.dialogs.open = Some(ActiveDialog::MismatchPrompt);
                     }
@@ -5624,27 +5723,41 @@ impl EditorApp {
         Ok(vec_sel.len())
     }
 
-    /// Runs `ass_tools::resample_resolution` and updates the document.
+    /// Resample for the active video layout, including the resolution-mismatch route.
     pub fn apply_resample(&mut self, opts: &ResampleOptions) -> Result<(), AppError> {
-        let cmd = resample_resolution(self.shell.doc.script(), opts)
-            .map_err(|e| AppError::Edit(e.to_string()))?;
-        self.commit_and_sync("resample resolution", cmd, CommitType::EVERYTHING)
+        self.apply_resample_with_source_matrix(opts, None)
     }
 
-    /// Runs `ass_tools::resample_resolution_with_source_matrix` honoring `source_ycbcr_matrix`
-    /// override and updates the document.
+    /// Same renderer-aware resample with the source matrix from the dialog.
     pub fn apply_resample_with_source_matrix(
         &mut self,
         opts: &ResampleOptions,
         source_ycbcr_matrix: Option<&str>,
     ) -> Result<(), AppError> {
-        let cmd = resample_resolution_with_source_matrix(
-            self.shell.doc.script(),
-            opts,
-            source_ycbcr_matrix,
-        )
-        .map_err(|e| AppError::Edit(e.to_string()))?;
-        self.commit_and_sync("resample resolution", cmd, CommitType::EVERYTHING)
+        let plan =
+            resample_resolution_for_video(self.shell.doc.script(), opts, source_ycbcr_matrix)
+                .map_err(|e| {
+                    if matches!(e, ass_tools::ToolsError::InvalidManualCanvas)
+                        && let Some(message) =
+                            self.shell.catalog.get("error-resample-manual-canvas")
+                    {
+                        return AppError::Edit(message.to_owned());
+                    }
+                    AppError::Edit(e.to_string())
+                })?;
+        self.commit_and_sync("resample resolution", plan.command, CommitType::EVERYTHING)?;
+        if plan.unscaled_templates {
+            let key = "notice-resample-templates";
+            let warning = self.shell.catalog.get(key).unwrap_or(key).to_owned();
+            self.push_log_line(format!("WARN  {warning}"));
+            if let Some(msg) = self.notice.as_mut() {
+                msg.push('\n');
+                msg.push_str(&warning);
+            } else {
+                self.notice = Some(warning);
+            }
+        }
+        Ok(())
     }
 
     fn commit_and_sync(
@@ -6310,6 +6423,7 @@ impl EditorApp {
             self.notify_error(err.to_string());
         }
         dialogs_exec::sync_dialog_on_open(self);
+        file_menu::refresh_microdvd_prompt(self);
         let now_mins = self.resolve_local_now_minutes();
         self.shell.local_now_minutes = now_mins;
         self.shell.prefs_dialog.now_minutes = now_mins;
@@ -7465,6 +7579,11 @@ impl EditorApp {
         self.video = video;
         self.sync_frame_cache_budget();
         self.video_path = video_path;
+        self.transport.clear_startup_project_seek();
+        self.transport.video_opened_for_document = self
+            .video_path
+            .as_ref()
+            .map(|_| self.shell.doc.instance_id());
         let tc = self.video.timecodes().clone();
         let frame_count = self.video.frame_count();
         let kfs = if self.shell.keyframes_path.is_some() {
@@ -7478,6 +7597,8 @@ impl EditorApp {
             .attach_video(tc.clone(), frame_count, kfs.clone(), w, h);
         self.transport.manual_rotation_override = false;
         self.apply_auto_display_rotation(self.video.display_rotation_deg());
+        let (num, den) = self.video.sample_aspect_ratio();
+        self.shell.set_video_sar(num, den);
         self.transport.invalidate();
         if self.shell.keyframes_path.is_none() {
             self.keyframe_ms = kfs
@@ -11600,10 +11721,10 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
             assert!(t0.elapsed().as_secs() < 10, "worker must start");
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        app.enqueue_autosave_bytes("doc".to_owned(), b"v1".to_vec(), 1, 0)
+        app.enqueue_autosave_bytes("doc".to_owned(), b"v1".to_vec(), 1, 0, None)
             .expect("v1");
         app.cancel_pending_autosaves();
-        app.enqueue_autosave_bytes("doc".to_owned(), b"v2".to_vec(), 2, 0)
+        app.enqueue_autosave_bytes("doc".to_owned(), b"v2".to_vec(), 2, 0, None)
             .expect("v2");
         assert_eq!(app.autosave_in_flight, 1);
         gate.store(true, Ordering::Release);
@@ -11628,7 +11749,7 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
             .expect("worker")
             .enqueue_snapshot_tracked("doc", || panic!("test: snapshot panics"))
             .expect("enqueue");
-        app.record_enqueued_autosave_job(enq, false, 1);
+        app.record_enqueued_autosave_job(enq, false, 1, None);
         let t0 = std::time::Instant::now();
         let mut reported = false;
         while !reported && t0.elapsed().as_secs() < 5 {
@@ -11638,7 +11759,7 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
         assert!(reported, "a dead worker must be reported");
         assert_eq!(app.autosave_in_flight, 0);
         assert!(app.autosave_worker.is_none());
-        app.enqueue_autosave_bytes("doc".to_owned(), b"after".to_vec(), 3, 0)
+        app.enqueue_autosave_bytes("doc".to_owned(), b"after".to_vec(), 3, 0, None)
             .expect("fresh worker");
         assert!(app.flush_autosave().expect("flush").is_some());
 
@@ -11647,7 +11768,7 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
             .expect("worker")
             .enqueue_bytes_tracked("second", b"sec".to_vec())
             .expect("second");
-        app.record_enqueued_autosave_job(enq, true, 9);
+        app.record_enqueued_autosave_job(enq, true, 9, None);
         app.save_as(&dir.path().join("main.ass"))
             .expect("save main");
         assert!(
@@ -11700,6 +11821,222 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
         drop(harness);
         assert!(!app.second_sub_close_prompt_open);
         assert!(app.pending_second_sub_action.is_none());
+    }
+
+    const W23_VTT: &str = "WEBVTT\n\nsign-A\n00:00:01.000 --> 00:00:02.500 line:20% position:72% size:25% align:start\nBefore\n\nsign-B\n00:00:03.000 --> 00:00:04.500 align:end\nUntouched\n\n";
+
+    fn dirty_second_vtt(dir: &Path) -> (EditorApp, PathBuf) {
+        let path = dir.join("secondary.VTT");
+        fs::write(&path, W23_VTT).unwrap();
+        let mut app = w19_app(dir);
+        app.autosave_cfg.backup_dir = dir.join("backup");
+        app.open_second_subtitle(&path).unwrap();
+        app.set_second_subtitle_mode(second_sub::SecondSubMode::Editable);
+        app.set_second_subtitle_edit_target(second_sub::EditTarget::Second);
+        let sec = app.second_sub.as_mut().unwrap();
+        sec.doc.amend_text(0, "typing", "After").unwrap();
+        sec.autosave_enqueued_commit = Some(sec.doc.commit_id());
+        app.shell.file_menu.suppress_non_ass_save_notice = true;
+        (app, path)
+    }
+
+    fn assert_unsaved_vtt(app: &EditorApp, path: &Path) {
+        assert_eq!(fs::read_to_string(path).unwrap(), W23_VTT);
+        assert!(!app.close_confirmed);
+        let sec = app.second_sub.as_ref().unwrap();
+        assert_eq!(sec.path.as_deref(), Some(path));
+        assert!(sec.doc.is_dirty());
+        assert_eq!(sec.doc.effective_event_text(0), Some("After"));
+        assert_eq!(sec.autosave_enqueued_commit, Some(sec.doc.commit_id()));
+        let snapshot = app.crash_recovery_snapshots().1.unwrap();
+        assert_eq!(snapshot.events().next().unwrap().text(), "After");
+    }
+
+    #[test]
+    fn second_vtt_direct_save_never_skips_confirmation() {
+        for command in ["subtitle/second/save", "subtitle/save"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut app, path) = dirty_second_vtt(dir.path());
+            app.execute_command(command).unwrap();
+            assert_unsaved_vtt(&app, &path);
+            assert!(app.shell.file_menu.modal.is_some());
+        }
+    }
+
+    #[test]
+    fn second_vtt_save_on_close_must_defer_writing_and_closing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, path) = dirty_second_vtt(dir.path());
+        app.shell.settings.general.save_on_close = true;
+        assert!(
+            !app.request_close(),
+            "close was accepted before explicit confirmation"
+        );
+        assert_unsaved_vtt(&app, &path);
+        assert!(app.shell.file_menu.modal.is_some());
+    }
+
+    #[test]
+    fn second_vtt_explicit_save_as_still_warns_when_generic_notice_is_suppressed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, path) = dirty_second_vtt(dir.path());
+        let out = dir.path().join("chosen.vtt");
+        app.file_dialogs = Some(Box::new(W19SaveDialogs(VecDeque::from([out.clone()]))));
+        assert!(!file_menu::save_as_interactive(&mut app, true).unwrap());
+        assert!(!out.exists());
+        assert_unsaved_vtt(&app, &path);
+        assert!(app.shell.file_menu.modal.is_some());
+        second_vtt_click(&mut app, "Save VTT anyway");
+        assert_eq!(fs::read_to_string(&path).unwrap(), W23_VTT);
+        let saved = fs::read_to_string(&out).unwrap();
+        assert!(saved.contains("After") && saved.contains("Untouched"));
+        let sec = app.second_sub.as_ref().unwrap();
+        assert_eq!(sec.path.as_deref(), Some(out.as_path()));
+        assert!(!sec.doc.is_dirty());
+    }
+
+    #[test]
+    fn second_vtt_close_second_then_save_must_not_discard_the_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, path) = dirty_second_vtt(dir.path());
+        assert!(!app.request_close_second_subtitle());
+        w19_answer_second_prompt(&mut app, "Save");
+        assert_unsaved_vtt(&app, &path);
+        assert!(app.shell.file_menu.modal.is_some());
+        second_vtt_click(&mut app, "Cancel");
+        assert_unsaved_vtt(&app, &path);
+        assert!(!app.request_close_second_subtitle());
+        w19_answer_second_prompt(&mut app, "Save");
+        second_vtt_click(&mut app, "Save VTT anyway");
+        assert!(app.second_sub.is_none());
+        assert!(!app.close_confirmed);
+        assert!(fs::read_to_string(&path).unwrap().contains("After"));
+    }
+
+    #[test]
+    fn second_vtt_replaced_document_cannot_consume_stale_confirmation() {
+        use ui_shell::file_menu_state::{FileModal, SecondVttChoice};
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, path) = dirty_second_vtt(dir.path());
+        app.shell.settings.general.save_on_close = true;
+        assert!(!app.request_close());
+        let Some(FileModal::SecondVttSave { doc_id, dest }) = app.shell.file_menu.modal.take()
+        else {
+            panic!("expected a WebVTT review");
+        };
+        app.shell.file_menu.confirmed_second_vtt = Some((doc_id, dest, SecondVttChoice::WriteVtt));
+        let other = dir.path().join("replacement.ass");
+        fs::write(&other, W19_ASS).unwrap();
+        app.open_second_subtitle(&other).unwrap();
+        app.set_second_subtitle_mode(second_sub::SecondSubMode::Editable);
+        file_menu::run_file_menu_host_command(
+            &mut app,
+            "file/non_ass_save_confirmed",
+            &egui::Context::default(),
+        )
+        .unwrap();
+        assert!(!app.close_confirmed);
+        assert!(app.pending_non_ass_continuation.is_none());
+        assert_eq!(
+            app.second_sub.as_ref().unwrap().path.as_deref(),
+            Some(other.as_path())
+        );
+        assert_eq!(fs::read_to_string(path).unwrap(), W23_VTT);
+        assert_eq!(fs::read_to_string(other).unwrap(), W19_ASS);
+    }
+
+    fn second_vtt_click(app: &mut EditorApp, label: &str) {
+        use egui_kittest::kittest::Queryable as _;
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1120.0, 760.0))
+            .with_accessibility_check(false)
+            .build_ui(|ui| app.show(ui, &FallbackClock));
+        harness.run();
+        harness.get_by_label(label).click();
+        harness.run_steps(3);
+    }
+
+    #[test]
+    fn second_vtt_escape_cancels_window_close_and_later_confirmation_does_not_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, path) = dirty_second_vtt(dir.path());
+        app.shell.settings.general.save_on_close = true;
+        assert!(!app.request_close());
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1120.0, 760.0))
+            .with_accessibility_check(false)
+            .build_ui(|ui| app.show(ui, &FallbackClock));
+        harness.run();
+        harness.key_press(egui::Key::Enter);
+        harness.run_steps(2);
+        harness.key_press(egui::Key::Escape);
+        harness.run_steps(3);
+        drop(harness);
+        assert!(app.shell.file_menu.modal.is_none());
+        assert!(app.pending_non_ass_continuation.is_none());
+        assert_unsaved_vtt(&app, &path);
+        app.execute_command("subtitle/second/save").unwrap();
+        second_vtt_click(&mut app, "Save VTT anyway");
+        assert!(!app.close_confirmed);
+        let saved = fs::read_to_string(path).unwrap();
+        assert!(saved.contains("After") && saved.contains("Untouched"));
+        assert!(!saved.contains("sign-A") && !saved.contains("position:"));
+        let sec = app.second_sub.as_ref().unwrap();
+        assert!(!sec.doc.is_dirty());
+        assert!(sec.autosave_enqueued_commit.is_none());
+    }
+
+    #[test]
+    fn second_vtt_save_ass_picker_cancellation_or_non_ass_extension_aborts_exit() {
+        for bad_extension in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut app, path) = dirty_second_vtt(dir.path());
+            let files = if bad_extension {
+                VecDeque::from([path.clone()])
+            } else {
+                VecDeque::new()
+            };
+            app.file_dialogs = Some(Box::new(W19SaveDialogs(files)));
+            app.shell.settings.general.save_on_close = true;
+            assert!(!app.request_close());
+            second_vtt_click(&mut app, "Save As ASS…");
+            assert_unsaved_vtt(&app, &path);
+            assert!(app.pending_non_ass_continuation.is_none());
+        }
+    }
+
+    #[test]
+    fn second_vtt_save_ass_keeps_source_and_resumes_window_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, path) = dirty_second_vtt(dir.path());
+        let other = dir.path().join("edited.ass");
+        app.file_dialogs = Some(Box::new(W19SaveDialogs(VecDeque::from([other.clone()]))));
+        app.shell.settings.general.save_on_close = true;
+        app.shell.set_locale(i18n_catalog::Locale::Vi);
+        assert!(!app.request_close());
+        second_vtt_click(&mut app, "Lưu thành ASS…");
+        assert_eq!(fs::read_to_string(&path).unwrap(), W23_VTT);
+        let ass = fs::read_to_string(&other).unwrap();
+        assert!(ass.contains("[Events]") && ass.contains("After"));
+        let sec = app.second_sub.as_ref().unwrap();
+        assert_eq!(sec.path.as_deref(), Some(other.as_path()));
+        assert!(!sec.doc.is_dirty());
+        assert!(app.second_sub_session_lock.is_some());
+        assert!(app.close_confirmed);
+    }
+
+    #[test]
+    fn second_vtt_close_prompt_save_respects_cancel_without_autosave_on_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, path) = dirty_second_vtt(dir.path());
+        app.shell.settings.general.save_on_close = false;
+        assert!(!app.request_close());
+        assert!(app.close_prompt_open);
+        second_vtt_click(&mut app, "Save");
+        assert_unsaved_vtt(&app, &path);
+        second_vtt_click(&mut app, "Cancel");
+        assert_unsaved_vtt(&app, &path);
+        assert!(app.pending_non_ass_continuation.is_none());
     }
 
     #[test]

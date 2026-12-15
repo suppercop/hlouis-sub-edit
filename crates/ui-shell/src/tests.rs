@@ -4910,7 +4910,16 @@ fn w14_ui_shell_log_report_export_and_menu_cache_zero_misses() {
     h.run();
     h.get_by_label("Export Problem Report...").click();
     h.run();
-    assert!(shell_rc.borrow().pending_problem_report_export.is_some());
+    assert_eq!(
+        shell_rc
+            .borrow()
+            .pending_problem_report_export
+            .as_deref()
+            .expect("report")
+            .lines()
+            .nth(1),
+        Some("Version: Beta 18")
+    );
     assert!(
         shell_rc
             .borrow()

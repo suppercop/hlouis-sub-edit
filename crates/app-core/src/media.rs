@@ -112,6 +112,11 @@ pub trait VideoProvider {
     fn height(&self) -> u32;
     fn frame_count(&self) -> u32;
     fn timecodes(&self) -> &Timecodes;
+    /// Exact configured CFR. Native providers must override this to distinguish
+    /// indexed evidence from approximate playback defaults.
+    fn verified_cfr(&self) -> Option<(u64, u64)> {
+        self.timecodes().cfr_rational()
+    }
     fn keyframes(&self) -> &[u32];
     fn is_keyframe(&self, frame: u32) -> bool {
         self.keyframes().binary_search(&frame).is_ok()
@@ -261,6 +266,18 @@ pub trait VideoProvider {
     }
     /// Optional content-addressed cache key for scene detection (overrides file hashing for synthetic videos).
     fn scene_cache_key(&self) -> Option<String> {
+        None
+    }
+
+    /// Native stream SAR for synchronous provider attachment. Async opens carry
+    /// the same data in `VideoMeta`.
+    fn sample_aspect_ratio(&self) -> (u32, u32) {
+        (1, 1)
+    }
+
+    /// Source `FFmpeg` (`AVColorSpace`, `AVColorRange`) before RGB conversion.
+    /// Missing tags are never permission to change the ASS color matrix.
+    fn source_color_tags(&self) -> Option<(i32, i32)> {
         None
     }
 
@@ -862,6 +879,10 @@ impl DummyVideoProvider {
 }
 
 impl VideoProvider for DummyVideoProvider {
+    fn source_color_tags(&self) -> Option<(i32, i32)> {
+        // The synthetic provider explicitly advertises BT.709 limited.
+        Some((1, 1))
+    }
     fn width(&self) -> u32 {
         self.width
     }
@@ -1094,6 +1115,10 @@ impl ConfiguredDummyVideoProvider {
 }
 
 impl VideoProvider for ConfiguredDummyVideoProvider {
+    fn source_color_tags(&self) -> Option<(i32, i32)> {
+        // The synthetic provider explicitly advertises BT.709 limited.
+        Some((1, 1))
+    }
     fn width(&self) -> u32 {
         self.config.width
     }

@@ -71,6 +71,7 @@ typedef struct bs_video_props {
     uint32_t max_fall;
     double mastering_max_nits;
     int rotation_deg;   /* clockwise normalized to 0, 90, 180, 270 */
+    int color_range;   /* AVCOL_RANGE_* before output conversion */
     int64_t pts_origin; /* positive container start origin in time base ticks (0 when <= 0) */
 } bs_video_props;
 
@@ -84,6 +85,7 @@ typedef struct bs_frame_props {
     uint32_t max_fall;
     double mastering_max_nits;
     int rotation_deg;
+    int color_range;   /* AVCOL_RANGE_* before output conversion */
 } bs_frame_props;
 
 typedef struct bs_audio_props {
@@ -238,6 +240,7 @@ typedef struct bs_quick_props {
     uint32_t max_fall;
     double mastering_max_nits;
     int rotation_deg;
+    int color_range;   /* AVCOL_RANGE_* before output conversion */
     int64_t pts_origin; /* positive container start origin in time base ticks (0 when <= 0) */
 } bs_quick_props;
 

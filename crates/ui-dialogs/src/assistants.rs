@@ -69,6 +69,8 @@ pub struct ResampleExtraState {
     pub video_width: u32,
     pub video_height: u32,
     pub video_ycbcr_matrix: String,
+    /// Set only on an ambiguous video mismatch. Never persist or preselect an answer.
+    pub needs_aspect_choice: bool,
     pub manual_ar: bool,
     pub symmetrical: bool,
 }
@@ -87,6 +89,7 @@ impl Default for ResampleExtraState {
             video_width: 0,
             video_height: 0,
             video_ycbcr_matrix: String::new(),
+            needs_aspect_choice: false,
             manual_ar: false,
             symmetrical: true,
         }
@@ -116,6 +119,7 @@ impl ResampleExtraState {
         self.source_y = sh;
         self.source_override_active = false;
         ycbcr.clone_into(&mut self.source_ycbcr_matrix);
+        self.needs_aspect_choice = false;
         self.manual_ar = false;
 
         resample.dest_x = sw;
@@ -966,6 +970,13 @@ pub(crate) fn show_resample_dialog(
                     if let Some(m) = next_dst {
                         d.ycbcr_matrix = Some(m.to_owned());
                     }
+                    if re.video_loaded && re.video_ycbcr_matrix.is_empty() {
+                        ui.label(
+                            catalog
+                                .get("dlg-video-matrix-unknown")
+                                .unwrap_or("Video: Unknown"),
+                        );
+                    }
                 });
             },
         );
@@ -980,40 +991,30 @@ pub(crate) fn show_resample_dialog(
                 .get("dlg-resample-ar-title")
                 .unwrap_or("Aspect Ratio Handling"),
             |ui| {
-                let stretch_sel = !re.manual_ar && d.ar_mode == ArModeKind::Stretch;
-                if ui
-                    .radio(
-                        stretch_sel,
+                for (mode, label) in [
+                    (
+                        ArModeKind::Stretch,
                         catalog.get("dlg-resample-ar-stretch").unwrap_or("Stretch"),
-                    )
-                    .clicked()
-                {
-                    re.manual_ar = false;
-                    d.ar_mode = ArModeKind::Stretch;
-                }
-                let add_sel = !re.manual_ar && d.ar_mode == ArModeKind::AddBorders;
-                if ui
-                    .radio(
-                        add_sel,
-                        catalog.get("dlg-resample-ar-add").unwrap_or("Add borders"),
-                    )
-                    .clicked()
-                {
-                    re.manual_ar = false;
-                    d.ar_mode = ArModeKind::AddBorders;
-                }
-                let rem_sel = !re.manual_ar && d.ar_mode == ArModeKind::RemoveBorders;
-                if ui
-                    .radio(
-                        rem_sel,
+                    ),
+                    (
+                        ArModeKind::AddBorders,
+                        catalog
+                            .get("dlg-resample-ar-add")
+                            .unwrap_or("Fit (add borders)"),
+                    ),
+                    (
+                        ArModeKind::RemoveBorders,
                         catalog
                             .get("dlg-resample-ar-crop")
-                            .unwrap_or("Remove borders"),
-                    )
-                    .clicked()
-                {
-                    re.manual_ar = false;
-                    d.ar_mode = ArModeKind::RemoveBorders;
+                            .unwrap_or("Crop (remove borders)"),
+                    ),
+                ] {
+                    let selected = !re.needs_aspect_choice && !re.manual_ar && d.ar_mode == mode;
+                    if ui.radio(selected, label).clicked() {
+                        re.needs_aspect_choice = false;
+                        re.manual_ar = false;
+                        d.ar_mode = mode;
+                    }
                 }
                 if ui
                     .radio(
@@ -1022,6 +1023,7 @@ pub(crate) fn show_resample_dialog(
                     )
                     .clicked()
                 {
+                    re.needs_aspect_choice = false;
                     re.manual_ar = true;
                 }
             },
@@ -1105,11 +1107,17 @@ pub(crate) fn show_resample_dialog(
         );
     });
 
-    let valid = d.validate().is_ok();
-    let err_msg = d.validate().err().map(|e| e.to_string());
+    let validation = d.validate();
+    let valid = !re.needs_aspect_choice && validation.is_ok();
     reserved_status_slot(ui, 18.0, |ui| {
-        if let Some(msg) = err_msg {
-            ui.colored_label(rgba(palette.error), msg);
+        if let Err(err) = validation {
+            ui.colored_label(rgba(palette.error), err.to_string());
+        } else if re.needs_aspect_choice {
+            ui.label(
+                catalog
+                    .get("dlg-resample-choose-aspect")
+                    .unwrap_or("Aspect ratio changed. Choose how the video was resized."),
+            );
         }
     });
 

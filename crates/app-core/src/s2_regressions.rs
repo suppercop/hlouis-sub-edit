@@ -3,7 +3,7 @@
 //! This module is a child of `transport` so it can reach the private frame-sync functions.
 
 use super::*;
-use crate::media::{MediaFactory, VideoMeta, VideoProvider};
+use crate::media::{MediaEvent, MediaFactory, VideoMeta, VideoProvider};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -15,6 +15,28 @@ impl Clock for ManualClock {
     }
 }
 
+/// Models events already queued by one particular provider instance before the UI polls.
+#[derive(Clone, Default)]
+struct ProviderTrace {
+    queued: Arc<Mutex<Vec<MediaEvent>>>,
+    requested: Arc<Mutex<Vec<u32>>>,
+    presented: Arc<Mutex<Option<u32>>>,
+}
+
+impl ProviderTrace {
+    fn queue(&self, event: MediaEvent) {
+        self.queued.lock().expect("queue lock").push(event);
+    }
+
+    fn requested(&self) -> Vec<u32> {
+        self.requested.lock().expect("requests lock").clone()
+    }
+
+    fn present(&self, frame: u32) {
+        *self.presented.lock().expect("presented lock") = Some(frame);
+    }
+}
+
 /// Video that records every subtitle text pushed to the renderer and can serve raw pixels.
 struct SpyVideo {
     tc: keyframes::Timecodes,
@@ -23,6 +45,7 @@ struct SpyVideo {
     frames: u32,
     raw: Vec<u8>,
     pushed: Arc<Mutex<Vec<String>>>,
+    trace: Option<ProviderTrace>,
 }
 
 impl SpyVideo {
@@ -34,6 +57,7 @@ impl SpyVideo {
             frames,
             raw: Vec::new(),
             pushed,
+            trace: None,
         }
     }
 }
@@ -63,9 +87,27 @@ impl VideoProvider for SpyVideo {
     fn set_subtitles_with_epoch(&mut self, ass_text: String, _epoch: u64) {
         self.pushed.lock().expect("lock").push(ass_text);
     }
+    fn presented_frame(&self) -> Option<u32> {
+        self.trace
+            .as_ref()
+            .and_then(|trace| *trace.presented.lock().expect("presented lock"))
+    }
+    fn request_frame(&mut self, frame: u32) {
+        if let Some(trace) = self.trace.as_ref() {
+            trace.requested.lock().expect("requests lock").push(frame);
+        }
+    }
+    fn poll(&mut self, out: &mut Vec<MediaEvent>) {
+        if let Some(trace) = self.trace.as_ref() {
+            out.append(&mut trace.queued.lock().expect("queue lock"));
+        }
+    }
 }
 
-struct SpyFactory;
+#[derive(Default)]
+struct SpyFactory {
+    trace: Option<ProviderTrace>,
+}
 impl MediaFactory for SpyFactory {
     fn open_video(
         &mut self,
@@ -73,12 +115,9 @@ impl MediaFactory for SpyFactory {
         _ctx: &egui::Context,
         _ass_text: String,
     ) -> Result<Box<dyn VideoProvider>, String> {
-        Ok(Box::new(SpyVideo::new(
-            640,
-            360,
-            1_000,
-            Arc::new(Mutex::new(Vec::new())),
-        )))
+        let mut video = SpyVideo::new(640, 360, 1_000, Arc::new(Mutex::new(Vec::new())));
+        video.trace.clone_from(&self.trace);
+        Ok(Box::new(video))
     }
     fn open_audio(
         &mut self,
@@ -153,7 +192,7 @@ fn setup_in(dir: tempfile::TempDir, mode: settings::LinkedFilesMode) -> Setup {
     }
     let mut app = EditorApp::new_without_demo_media(ass_core::ScriptFile::new_default());
     app.autosave_cfg = autosave::AutosaveConfig::from_base_dir(dir.path());
-    app.factory = Some(Box::new(SpyFactory));
+    app.factory = Some(Box::new(SpyFactory::default()));
     app.shell.settings.general.save_ui_state_in_script = true;
     app.shell.settings.general.autoload_linked_files = mode;
     app.shell.video.auto_scroll_video = true;
@@ -242,6 +281,236 @@ fn h11_ask_mode_open_video_is_not_moved_and_yes_applies_to_the_linked_video() {
     t.app.apply_meta(&meta(), None, false);
     assert_eq!(t.frame(), 7);
     assert_eq!(t.zoom_tenths(), 500);
+}
+
+const RESTORED_FRAME: u32 = 17;
+
+fn open_traced_video(t: &mut Setup, path: &Path) -> ProviderTrace {
+    let trace = ProviderTrace::default();
+    t.app.factory = Some(Box::new(SpyFactory {
+        trace: Some(trace.clone()),
+    }));
+    t.app.open_video(path, &t.ctx).expect("open traced video");
+    trace
+}
+
+/// 640x360 script, 640x360 provider, no color mismatch. Retain Ask for size checks:
+/// turning off the unrelated modal must not be what makes the test work.
+fn linked_playhead_trace() -> (Setup, ProviderTrace) {
+    let mut t = setup(settings::LinkedFilesMode::Ask);
+    t.app.shell.settings.video.check_script_res = 1;
+    t.app.shell.settings.video.auto_open_audio = false;
+    t.app.shell.settings.video.scene_detection = false;
+    t.open_and_attach("ep01.mkv");
+    let sub = write_linked_sub(
+        t.dir.path(),
+        "linked.ass",
+        Some("ep02.mkv"),
+        RESTORED_FRAME,
+        0,
+    );
+    t.app.open_file(&sub).expect("open linked ASS");
+    let accepted = t
+        .app
+        .pending_remembered_video
+        .take()
+        .expect("linked prompt");
+    let trace = open_traced_video(&mut t, &accepted);
+    (t, trace)
+}
+
+fn poll_without_line_autoscroll(t: &mut Setup) {
+    t.app.media_pre_show(&ManualClock);
+    assert!(
+        t.app.shell.dialogs.open.is_none(),
+        "fixture must not open a resolution or color mismatch prompt"
+    );
+    // attach_video constructs a fresh VideoPanelState; disable active-line
+    // autoscroll after attach to isolate provider event ordering from selection.
+    t.app.shell.video.auto_scroll_video = false;
+    t.app.media_post_show(&t.ctx, &ManualClock);
+}
+
+fn refinement(fps: u64, frames: u32) -> VideoMeta {
+    VideoMeta {
+        timecodes: keyframes::Timecodes::from_cfr(fps, 1).expect("fixture fps"),
+        frame_count: frames,
+        keyframes: vec![0, 17, 41],
+        ..meta()
+    }
+}
+
+#[test]
+fn w23_linked_playhead_ready_only_restores_frame_and_requests_it_without_mismatch() {
+    let (mut t, trace) = linked_playhead_trace();
+    trace.queue(MediaEvent::VideoReady(meta()));
+    poll_without_line_autoscroll(&mut t);
+    assert_eq!(t.frame(), RESTORED_FRAME);
+    assert_eq!(t.zoom_tenths(), 500);
+    assert_eq!(trace.requested().last(), Some(&RESTORED_FRAME));
+}
+
+#[test]
+fn w23_linked_playhead_survives_stale_native_refinement_in_same_poll() {
+    for include_exact_upgrade in [false, true] {
+        let (mut t, trace) = linked_playhead_trace();
+        trace.queue(MediaEvent::VideoReady(meta()));
+        // Native PacketReady for the decoder's startup frame can already be queued,
+        // before media_post_show has sent the authored frame to the provider.
+        let packet = refinement(25, 900);
+        let exact = refinement(30, 800);
+        trace.queue(MediaEvent::VideoRefined {
+            meta: packet.clone(),
+            position: Some((0, 0)),
+            verified: false,
+        });
+        if include_exact_upgrade {
+            trace.queue(MediaEvent::VideoRefined {
+                meta: exact.clone(),
+                position: Some((0, 0)),
+                verified: true,
+            });
+        }
+        let expected = if include_exact_upgrade { exact } else { packet };
+
+        // Both callbacks were queued before any restored seek could reach this provider.
+        assert_eq!(trace.requested(), [] as [u32; 0]);
+        t.app.media_pre_show(&ManualClock);
+        assert!(t.app.shell.dialogs.open.is_none());
+        assert_eq!(t.zoom_tenths(), 500);
+        let pb = t.app.shell.playback.as_ref().expect("attached playback");
+        assert_eq!(pb.frame_for_time_ms(60_000), expected.frame_count - 1);
+        assert_eq!(pb.timecodes(), &expected.timecodes);
+        assert_eq!(pb.keyframes(), expected.keyframes.as_slice());
+        assert_eq!(
+            pb.current_frame(),
+            RESTORED_FRAME,
+            "startup decoder position must not overwrite the restored project frame"
+        );
+        assert_eq!(
+            pb.current_time_ms(),
+            expected
+                .timecodes
+                .frame_to_time_ms(RESTORED_FRAME, keyframes::TimeType::Exact)
+        );
+
+        t.app.shell.video.auto_scroll_video = false;
+        t.app.media_post_show(&t.ctx, &ManualClock);
+        assert_eq!(trace.requested().last(), Some(&RESTORED_FRAME));
+    }
+}
+
+#[test]
+fn w23_linked_playhead_waits_for_presentation_and_then_accepts_fresh_refinement() {
+    let (mut t, trace) = linked_playhead_trace();
+    trace.queue(MediaEvent::VideoReady(meta()));
+    poll_without_line_autoscroll(&mut t);
+    assert_eq!(trace.requested().last(), Some(&RESTORED_FRAME));
+
+    // Sending the seek does not mean the backend has presented it: a delayed packet
+    // position must not roll it back in the next poll either.
+    trace.queue(MediaEvent::VideoRefined {
+        meta: refinement(25, 900),
+        position: Some((0, 0)),
+        verified: false,
+    });
+    poll_without_line_autoscroll(&mut t);
+    assert_eq!(t.frame(), RESTORED_FRAME);
+    assert_eq!(trace.requested().last(), Some(&RESTORED_FRAME));
+
+    // After the provider confirms the requested image, normal mapping takes over.
+    trace.present(RESTORED_FRAME);
+    let pts = t
+        .app
+        .shell
+        .playback
+        .as_ref()
+        .expect("playback")
+        .current_time_ms();
+    let exact = refinement(30, 800);
+    let mapped = exact
+        .timecodes
+        .time_ms_to_frame(pts, keyframes::TimeType::Exact);
+    assert_ne!(mapped, RESTORED_FRAME);
+    trace.queue(MediaEvent::VideoRefined {
+        meta: exact,
+        position: Some((pts, mapped)),
+        verified: true,
+    });
+    poll_without_line_autoscroll(&mut t);
+    assert_eq!(t.frame(), mapped, "acknowledged restores must retire");
+}
+
+#[test]
+fn w23_linked_playhead_later_user_seek_can_accept_its_fresh_provider_mapping() {
+    let (mut t, trace) = linked_playhead_trace();
+    trace.queue(MediaEvent::VideoReady(meta()));
+    poll_without_line_autoscroll(&mut t);
+    assert_eq!(t.frame(), RESTORED_FRAME);
+    t.app
+        .run_host_command("video/frame/next", &t.ctx, &ManualClock)
+        .expect("explicit frame step");
+    t.app.media_post_show(&t.ctx, &ManualClock);
+    assert_eq!(t.frame(), RESTORED_FRAME + 1);
+    assert_eq!(trace.requested().last(), Some(&(RESTORED_FRAME + 1)));
+
+    let user_pts = t
+        .app
+        .shell
+        .playback
+        .as_ref()
+        .expect("playback")
+        .current_time_ms();
+    let fresh = refinement(30, 900);
+    let mapped = fresh
+        .timecodes
+        .time_ms_to_frame(user_pts, keyframes::TimeType::Exact);
+    assert_ne!(mapped, RESTORED_FRAME);
+    trace.queue(MediaEvent::VideoRefined {
+        meta: fresh,
+        position: Some((user_pts, mapped)),
+        verified: true,
+    });
+    poll_without_line_autoscroll(&mut t);
+    assert_eq!(t.frame(), mapped, "the valid new seek mapping must win");
+    assert_eq!(
+        t.app
+            .shell
+            .playback
+            .as_ref()
+            .expect("playback")
+            .current_time_ms(),
+        user_pts
+    );
+}
+
+#[test]
+fn w23_linked_playhead_new_source_does_not_take_old_startup_restore() {
+    let (mut t, first) = linked_playhead_trace();
+    first.queue(MediaEvent::VideoReady(meta()));
+    t.app.media_pre_show(&ManualClock);
+    assert_eq!(t.frame(), RESTORED_FRAME);
+    let old_requests = first.requested();
+
+    // Switch before the old source has acknowledged its project seek. Replacing
+    // its video provider must also retire any startup-restore guard it owns.
+    let replacement = t.dir.path().join("ep03.mkv");
+    let second = open_traced_video(&mut t, &replacement);
+    first.queue(MediaEvent::VideoRefined {
+        meta: refinement(25, 900),
+        position: Some((0, 0)),
+        verified: false,
+    });
+    second.queue(MediaEvent::VideoReady(meta()));
+    poll_without_line_autoscroll(&mut t);
+    assert_eq!(t.app.video_path.as_deref(), Some(replacement.as_path()));
+    assert_eq!(t.frame(), 0);
+    assert_eq!(second.requested().last(), Some(&0));
+    assert_eq!(
+        first.requested(),
+        old_requests,
+        "retired provider must not receive seeks"
+    );
 }
 
 #[test]

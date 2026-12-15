@@ -277,6 +277,15 @@ impl VideoProvider for FfmsVideo {
         FfmsVideo::info(self)
     }
 
+    fn stream_metadata(&self) -> crate::VideoStreamMetadata {
+        let tags = self.info().source;
+        crate::VideoStreamMetadata {
+            rotation_deg: tags.rotation_deg,
+            colorspace: tags.colorspace,
+            ..crate::VideoStreamMetadata::default()
+        }
+    }
+
     fn decode_frame_into(
         &mut self,
         frame_index: usize,

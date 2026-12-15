@@ -167,7 +167,11 @@ fn show_mismatch_info_grid(ui: &mut Ui, info: &YCbCrMismatchInfo, catalog: &Cata
                 )
                 .strong(),
             );
-            ui.label(info.video_matrix.as_str());
+            ui.label(if info.video_matrix == YCbCrMatrix::None {
+                catalog.get("dlg-video-color-unknown").unwrap_or("Unknown")
+            } else {
+                info.video_matrix.as_str()
+            });
             ui.end_row();
 
             ui.label(
@@ -190,8 +194,6 @@ fn show_mismatch_prompt_inner(
     catalog: &Catalog,
     include_resolution_actions: bool,
 ) -> MismatchPromptAction {
-    let mut action = MismatchPromptAction::None;
-
     crate::hud::cyber_card_visuals(ui, "", |ui| {
         let res_differs = include_resolution_actions && info.has_resolution_mismatch();
         if res_differs {
@@ -221,9 +223,17 @@ fn show_mismatch_prompt_inner(
                 .strong(),
             );
         }
-        ui.label(catalog.get("dlg-ycbcr-mismatch-desc").unwrap_or(
-            "Rendered subtitle colours may differ from expectations unless the header matches.",
-        ));
+        if info.video_matrix == YCbCrMatrix::None {
+            ui.label(
+                catalog
+                    .get("status-video-color-unknown")
+                    .unwrap_or("Video matrix or range unknown. Script colors unchanged."),
+            );
+        } else {
+            ui.label(catalog.get("dlg-ycbcr-mismatch-desc").unwrap_or(
+                "Rendered subtitle colours may differ from expectations unless the header matches.",
+            ));
+        }
         ui.add_space(4.0);
         crate::hud::cyber_well_visuals(ui, |ui| {
             show_mismatch_info_grid(ui, info, catalog);
@@ -231,6 +241,15 @@ fn show_mismatch_prompt_inner(
     });
 
     let res_differs = include_resolution_actions && info.has_resolution_mismatch();
+    show_mismatch_footer(ui, info, catalog, res_differs)
+}
+
+fn show_mismatch_footer(
+    ui: &mut Ui,
+    info: &YCbCrMismatchInfo,
+    catalog: &Catalog,
+    res_differs: bool,
+) -> MismatchPromptAction {
     let mut set_btn = String::new();
     if !catalog.format_into(
         "dlg-ycbcr-set-header",
@@ -245,6 +264,8 @@ fn show_mismatch_prompt_inner(
         .or_else(|| catalog.get("btn-cancel"))
         .unwrap_or("Keep As Is");
 
+    let unknown = info.video_matrix == YCbCrMatrix::None;
+    let mut action = MismatchPromptAction::None;
     if res_differs {
         let resample_lbl = catalog
             .get("prompt-res-mismatch-resample")
@@ -252,16 +273,28 @@ fn show_mismatch_prompt_inner(
         let header_lbl = catalog
             .get("prompt-res-mismatch-set-header")
             .unwrap_or("Update Header Only");
-        let [res_c, hdr_c, set_c, none_c, keep_c] = ui_theme::dialog_footer_buttons(
-            ui,
-            [
-                (resample_lbl, true, true),
-                (header_lbl, true, false),
-                (set_btn.as_str(), true, false),
-                (none_lbl, true, false),
-                (keep_lbl, true, false),
-            ],
-        );
+        let [res_c, hdr_c, set_c, none_c, keep_c] = if unknown {
+            let [res, header, keep] = ui_theme::dialog_footer_buttons(
+                ui,
+                [
+                    (resample_lbl, true, true),
+                    (header_lbl, true, false),
+                    (keep_lbl, true, false),
+                ],
+            );
+            [res, header, false, false, keep]
+        } else {
+            ui_theme::dialog_footer_buttons(
+                ui,
+                [
+                    (resample_lbl, true, true),
+                    (header_lbl, true, false),
+                    (set_btn.as_str(), true, false),
+                    (none_lbl, true, false),
+                    (keep_lbl, true, false),
+                ],
+            )
+        };
         if res_c {
             action = MismatchPromptAction::ResampleToVideo;
         } else if hdr_c {
@@ -271,6 +304,10 @@ fn show_mismatch_prompt_inner(
         } else if none_c {
             action = MismatchPromptAction::SetHeaderNone;
         } else if keep_c {
+            action = MismatchPromptAction::KeepScript;
+        }
+    } else if unknown {
+        if ui_theme::dialog_footer_buttons(ui, [(keep_lbl, true, true)])[0] {
             action = MismatchPromptAction::KeepScript;
         }
     } else {
@@ -300,6 +337,35 @@ mod tests {
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable as _;
     use i18n_catalog::Locale;
+
+    #[test]
+    fn w23_sar_unknown_color_offers_only_geometry_or_keep() {
+        let info = YCbCrMismatchInfo {
+            video_matrix: YCbCrMatrix::None,
+            script_matrix: YCbCrMatrix::Pc709,
+            script_res: "1920x1080".to_owned(),
+            video_res: "320x180".to_owned(),
+        };
+        let cat = Catalog::for_locale(Locale::En);
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(640.0, 260.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                let _ = show_mismatch_prompt(ui, &info, &cat);
+            });
+        h.run();
+        for label in [
+            "Unknown",
+            "Resample Script",
+            "Update Header Only",
+            "Keep As Is",
+        ] {
+            assert!(h.query_by_label(label).is_some(), "{label}");
+        }
+        for label in ["Set Header to None", "Set to None"] {
+            assert!(h.query_by_label(label).is_none(), "{label}");
+        }
+    }
 
     #[test]
     fn mismatch_prompt_exposes_resample_and_header_resolution_buttons_on_res_mismatch() {
