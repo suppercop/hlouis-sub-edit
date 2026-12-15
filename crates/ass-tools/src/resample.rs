@@ -508,16 +508,8 @@ fn build_resample(
                 if ev.margin_l() == 0 && ev.margin_r() == 0 && ev.margin_v() == 0 {
                     (0, 0, 0)
                 } else {
-                    let ml = if ev.margin_l() == 0 {
-                        0
-                    } else {
-                        scale_margin(ev.margin_l(), state.rx, state.shift_x)
-                    };
-                    let mr = if ev.margin_r() == 0 {
-                        0
-                    } else {
-                        scale_margin(ev.margin_r(), state.rx, state.shift_right)
-                    };
+                    let ml = scale_event_margin(ev.margin_l(), state.rx, state.shift_x);
+                    let mr = scale_event_margin(ev.margin_r(), state.rx, state.shift_right);
                     let mv = if ev.margin_v() == 0 {
                         0
                     } else {
@@ -528,7 +520,7 @@ fn build_resample(
                             &style_alignments_list,
                         );
                         let v_shift = vertical_shift_for_alignment(align, &state);
-                        scale_margin(ev.margin_v(), state.ry, v_shift)
+                        scale_event_margin(ev.margin_v(), state.ry, v_shift)
                     };
                     (ml, mr, mv)
                 };
@@ -810,6 +802,19 @@ fn resample_style(st: &AssStyle, s: &ResampleState) -> AssStyle {
         }
     }
     out
+}
+
+// Only event margins reserve zero for "inherit". Keep a positive subpixel
+// result explicit without changing the handling of off-canvas or signed margins.
+fn scale_event_margin(val: i32, factor: f64, shift: f64) -> i32 {
+    if val == 0 {
+        return 0;
+    }
+    let target = f64::from(val) * factor + shift;
+    let minimum = i32::from(val > 0 && target > 0.0);
+    #[allow(clippy::cast_possible_truncation)]
+    let rounded = target.round() as i32;
+    rounded.max(minimum)
 }
 
 fn scale_margin(val: i32, factor: f64, shift: f64) -> i32 {
@@ -2273,5 +2278,49 @@ Dialogue: 1,0:00:01.00,0:00:03.00,Default,,0,0,0,,{{\pos(960,480)\bord2\shad3\bl
         opts.margin_top = -180;
         opts.margin_bottom = -179;
         assert!(resample_resolution_for_video(&script, &opts, None).is_ok());
+    }
+
+    #[test]
+    fn positive_event_margins_do_not_turn_into_inheritance_on_downscale() {
+        let raw = r"[Script Info]
+ScriptType: v4.00+
+PlayResX: 960
+PlayResY: 540
+LayoutResX: 960
+LayoutResY: 540
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,30,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,1,2,60,60,60,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,1,1,1,,{\an7}Left
+Dialogue: 0,0:00:02.00,0:00:03.00,Default,,0,1,1,,{\an3}Right
+Dialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,Inherit
+Dialogue: 0,0:00:04.00,0:00:05.00,Default,,4,5,6,,Mixed
+";
+        let mut script = parse_ass(raw).value;
+        let before = script.clone();
+        let plan =
+            resample_resolution_for_video(&script, &ResampleOptions::new(320, 180), None).unwrap();
+        plan.command.apply(&mut script).unwrap();
+        let style = script.styles().next().unwrap();
+        assert_eq!(
+            (style.margin_l(), style.margin_r(), style.margin_v()),
+            (20, 20, 20)
+        );
+        let margins: Vec<_> = script
+            .events()
+            .map(|e| (e.margin_l(), e.margin_r(), e.margin_v()))
+            .collect();
+        assert_eq!(margins, [(1, 1, 1), (0, 1, 1), (0, 0, 0), (1, 2, 2)]);
+        assert_eq!(scale_margin(1, 0.25, 0.0), 0); // styles do not inherit
+        assert_eq!(scale_event_margin(0, 0.25, 10.0), 0);
+        assert_eq!(scale_event_margin(1, 0.25, -0.25), 0);
+        assert_eq!(scale_event_margin(1, 0.25, -1.0), 0);
+        assert_eq!(scale_event_margin(-1, 0.25, 0.5), 0);
+        plan.command.revert(&mut script).unwrap();
+        assert_eq!(script, before);
     }
 }
