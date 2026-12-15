@@ -214,6 +214,28 @@ impl MediaError {
     }
 }
 
+/// Source tags captured before any software or hardware RGB conversion.
+/// Travel with each index snapshot, even if the next worker event is delayed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourceVideoMetadata {
+    /// Clockwise quarter-turn display rotation.
+    pub rotation_deg: i32,
+    /// Source `FFmpeg` `AVColorSpace` enum, 2 means unspecified.
+    pub colorspace: i32,
+    /// Source `FFmpeg` `AVColorRange` enum: 0 unknown, 1 limited, 2 full.
+    pub color_range: i32,
+}
+
+impl Default for SourceVideoMetadata {
+    fn default() -> Self {
+        Self {
+            rotation_deg: 0,
+            colorspace: 2,
+            color_range: 0,
+        }
+    }
+}
+
 /// Static metadata and frame index extracted after opening a video file.
 #[derive(Debug, Clone)]
 pub struct VideoInfo {
@@ -229,6 +251,7 @@ pub struct VideoInfo {
     /// Sample (pixel) aspect ratio of the stream; `0` means unknown (treated as `1:1`).
     pub sar_num: u32,
     pub sar_den: u32,
+    pub source: SourceVideoMetadata,
 }
 
 impl VideoInfo {
@@ -599,8 +622,8 @@ mod ffi {
                 VideoGuard(NonNull::new(src_ptr).ok_or_else(|| MediaError::Ffms(err.message()))?);
             drop(index);
 
-            let (width, height) = configure_rgba_output(source.0)?;
-            let info = extract_video_info(source.0, width, height)?;
+            let (width, height, tags) = configure_rgba_output(source.0)?;
+            let info = extract_video_info(source.0, width, height, tags)?;
 
             Ok(Self { source, info })
         }
@@ -714,7 +737,9 @@ mod ffi {
             .ok_or_else(|| MediaError::Ffms(err.message()))
     }
 
-    fn configure_rgba_output(source: NonNull<FFMS_VideoSource>) -> Result<(u32, u32), MediaError> {
+    fn configure_rgba_output(
+        source: NonNull<FFMS_VideoSource>,
+    ) -> Result<(u32, u32, super::SourceVideoMetadata), MediaError> {
         let mut err = ErrorBuf::new();
         let mut err_info = err.as_info();
 
@@ -727,6 +752,10 @@ mod ffi {
             return Err(MediaError::InvalidMetadata);
         }
 
+        let rotation_deg = match props.Rotation.rem_euclid(360) {
+            deg @ (90 | 180 | 270) => deg,
+            _ => 0,
+        };
         // SAFETY: `source` is valid and `NumFrames > 0`.
         let probe_ptr = unsafe { FFMS_GetFrame(source.as_ptr(), 0, &raw mut err_info) };
         if probe_ptr.is_null() {
@@ -736,6 +765,11 @@ mod ffi {
         let probe = unsafe { &*probe_ptr };
         let width = u32::try_from(probe.EncodedWidth).map_err(|_| MediaError::InvalidMetadata)?;
         let height = u32::try_from(probe.EncodedHeight).map_err(|_| MediaError::InvalidMetadata)?;
+        let tags = super::SourceVideoMetadata {
+            rotation_deg,
+            colorspace: probe.ColorSpace,
+            color_range: probe.ColorRange,
+        };
         let _ = crate::checked_rgba_frame_bytes(width, height)?;
 
         // SAFETY: `c"rgba"` is a static NUL-terminated C string.
@@ -762,13 +796,14 @@ mod ffi {
             return Err(MediaError::Ffms(err.message()));
         }
 
-        Ok((width, height))
+        Ok((width, height, tags))
     }
 
     fn extract_video_info(
         source: NonNull<FFMS_VideoSource>,
         width: u32,
         height: u32,
+        tags: super::SourceVideoMetadata,
     ) -> Result<VideoInfo, MediaError> {
         // SAFETY: `source` is valid.
         let props_ptr = unsafe { FFMS_GetVideoProperties(source.as_ptr()) };
@@ -834,6 +869,7 @@ mod ffi {
             frame_pts_ms,
             sar_num: u32::try_from(props.SARNum).unwrap_or(0),
             sar_den: u32::try_from(props.SARDen).unwrap_or(0),
+            source: tags,
         })
     }
 }
@@ -994,6 +1030,7 @@ mod tests {
             frame_pts_ms: vec![0; 200],
             sar_num: 0,
             sar_den: 0,
+            source: crate::SourceVideoMetadata::default(),
         };
 
         assert!(info.is_keyframe(48));

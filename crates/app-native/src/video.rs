@@ -52,7 +52,7 @@ pub struct NativeVideo {
     latest: Option<ReadyFrame>,
     gpu: Option<GpuPreview>,
     hdr_surface: Option<HdrSurface>,
-    display_rotation_deg: i32,
+    source: media::SourceVideoMetadata,
     manual_rotation_override: Option<i32>,
     hdr_mode: settings::HdrDisplayMode,
     deinterlace_mode: settings::DeinterlaceMode,
@@ -279,7 +279,7 @@ impl NativeVideo {
             latest: None,
             gpu,
             hdr_surface,
-            display_rotation_deg: 0,
+            source: media::SourceVideoMetadata::default(),
             manual_rotation_override: None,
             hdr_mode: settings::HdrDisplayMode::Auto,
             deinterlace_mode: settings::DeinterlaceMode::Auto,
@@ -338,7 +338,7 @@ impl NativeVideo {
     pub const fn effective_rotation_deg(&self) -> i32 {
         match self.manual_rotation_override {
             Some(deg) => deg.rem_euclid(360),
-            None => self.display_rotation_deg.rem_euclid(360),
+            None => self.source.rotation_deg.rem_euclid(360),
         }
     }
 
@@ -615,6 +615,7 @@ impl NativeVideo {
         self.timecodes = meta.timecodes.clone();
         self.keyframes.clone_from(&meta.keyframes);
         self.sar = meta.sar;
+        self.source = info.source;
         Some(meta)
     }
 
@@ -678,7 +679,7 @@ impl NativeVideo {
                 });
             }
             PlayerEvent::VideoDisplayRotation(deg) => {
-                self.display_rotation_deg = deg;
+                self.source.rotation_deg = deg;
                 out.push(MediaEvent::VideoDisplayRotation(deg));
             }
             PlayerEvent::PacketReady { info, position } => {
@@ -692,7 +693,11 @@ impl NativeVideo {
                 position,
                 timeline_unchanged,
             } => {
-                if timeline_unchanged {
+                if timeline_unchanged
+                    && self.source == info.source
+                    && self.sar == info.sar()
+                    && (self.width, self.height) == (info.width, info.height)
+                {
                     out.push(MediaEvent::VideoVerified);
                 } else {
                     self.refine(&info, position, true, out);
@@ -2476,6 +2481,12 @@ impl VideoProvider for NativeVideo {
             epoch,
         )
     }
+    fn sample_aspect_ratio(&self) -> (u32, u32) {
+        self.sar
+    }
+    fn source_color_tags(&self) -> Option<(i32, i32)> {
+        Some((self.source.colorspace, self.source.color_range))
+    }
     fn display_rotation_deg(&self) -> i32 {
         self.effective_rotation_deg()
     }
@@ -2549,8 +2560,23 @@ impl VideoProvider for NativeVideo {
             decoder_name: "BestSource",
             codec_name: String::new(),
             pixel_format: "RGBA8 (Software)".to_owned(),
-            actual_color_matrix: String::new(),
-            actual_color_range: "Limited".to_owned(),
+            actual_color_matrix: match self.source.colorspace {
+                0 => "RGB",
+                1 => "BT.709",
+                4 => "FCC",
+                5 | 6 => "BT.601",
+                7 => "SMPTE 240M",
+                9 | 10 => "BT.2020",
+                15 => "Dolby Vision IPT-C2",
+                _ => "",
+            }
+            .to_owned(),
+            actual_color_range: if self.source.color_range == 2 {
+                "Full"
+            } else {
+                "Limited"
+            }
+            .to_owned(),
             color_primaries_transfer: String::new(),
         };
         if let Some(frame) = self.latest.as_ref()
@@ -2882,6 +2908,80 @@ mod tests {
             assert!(!video.presented_frame_exact(0));
             assert!(video.capture_snapshot_rgba(0, false).is_none());
         }
+    }
+
+    // FFmpeg fixture recipe: docs/w23-media-geometry.md. Use only the first
+    // VideoReady (no separate rotation event) to cover split delivery across polls.
+    #[test]
+    #[ignore = "set W23_SAR_FIXTURES to the generated four-clip folder"]
+    fn w23_sar_source_tags_on_first_ready_across_decoders() {
+        let dir = std::path::PathBuf::from(std::env::var_os("W23_SAR_FIXTURES").unwrap());
+        let cases = [
+            ("sar64x45.mp4", 0, "1024x576", "TV.709"),
+            ("sar64x45-rot90.mp4", 270, "576x1024", "TV.709"),
+            ("sar64x45-rot270.mp4", 90, "576x1024", "TV.709"),
+            ("square-hd-601-pc.mp4", 0, "1280x720", "PC.601"),
+        ];
+        let opts = media::BestSourceOptions {
+            track: -1,
+            threads: 1,
+            cache: media::IndexCache::Disabled,
+        };
+        let mut failures = Vec::new();
+        let tmp = tempfile::tempdir().unwrap();
+        for (name, deg, size, matrix) in cases {
+            let path = dir.join(name);
+            let decoders: [Box<dyn media::VideoProvider>; 3] = [
+                Box::new(media::QuickVideo::open(&path, -1, 1).unwrap()),
+                Box::new(media::BestSourceProvider::open(&path, &opts).unwrap()),
+                Box::new(
+                    media::FfmsVideo::open_with_progress(&path, &AtomicBool::new(false), |_, _| {})
+                        .unwrap(),
+                ),
+            ];
+            for decoder in decoders {
+                let mut provider = NativeVideo::open(
+                    &tmp.path().join("placeholder.mkv"),
+                    &egui::Context::default(),
+                    String::new(),
+                    Arc::default(),
+                )
+                .unwrap();
+                let info = decoder.info().clone();
+                let metadata_deg = decoder.stream_metadata().rotation_deg;
+                let mut out = Vec::new();
+                provider.handle_player_event(
+                    PlayerEvent::VideoReady {
+                        info,
+                        file_name: name.to_owned(),
+                    },
+                    &mut Vec::new().into_iter().peekable(),
+                    &mut out,
+                );
+                assert!(
+                    out.iter()
+                        .any(|event| matches!(event, MediaEvent::VideoReady(_)))
+                );
+                let rotation = provider.display_rotation_deg();
+                let raw = "[Script Info]\nPlayResX: 1920\nPlayResY: 1080\nYCbCr Matrix: TV.601\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,probe\n";
+                let mut app =
+                    app_core::EditorApp::new_without_demo_media(ass_core::parse_ass(raw).value);
+                app.shell.settings.video.check_script_res = 1;
+                app.attach_video_provider(Box::new(provider), Some(path.clone()));
+                let prompt = &app.shell.ycbcr_mismatch;
+                if prompt.video_res != size
+                    || prompt.video_matrix.as_str() != matrix
+                    || rotation != deg
+                    || metadata_deg != deg
+                {
+                    failures.push(format!(
+                        "{name} {:?}: stream={metadata_deg} first={rotation} {} {} expected {deg} {size} {matrix}",
+                        decoder.kind(),prompt.video_res,prompt.video_matrix.as_str()
+                    ));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[test]
@@ -3625,7 +3725,7 @@ mod tests {
         assert_eq!((rw, rh), (W, H));
         assert_eq!(snap_raw, nv12_raw);
 
-        provider.display_rotation_deg = 90;
+        provider.source.rotation_deg = 90;
         let (rot_w, rot_h, rot_snap) = provider.capture_snapshot_rgba(5, false).unwrap();
         assert_eq!((rot_w, rot_h), (H, W));
         assert_eq!(rot_snap.len(), 8_294_400);
@@ -3898,7 +3998,7 @@ mod tests {
             latest: None,
             gpu: None,
             hdr_surface: None,
-            display_rotation_deg: 0,
+            source: media::SourceVideoMetadata::default(),
             manual_rotation_override: None,
             hdr_mode: settings::HdrDisplayMode::Auto,
             deinterlace_mode: settings::DeinterlaceMode::Off,
@@ -4048,7 +4148,7 @@ mod tests {
         provider.width = w;
         provider.height = h;
         provider.frame_count = 1;
-        provider.display_rotation_deg = 180;
+        provider.source.rotation_deg = 180;
         provider.latest = Some(ReadyFrame {
             generation: 1,
             request: 1,

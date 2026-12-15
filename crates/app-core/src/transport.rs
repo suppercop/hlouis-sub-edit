@@ -786,11 +786,10 @@ impl EditorApp {
     /// Applies stream Display Matrix rotation (`0`/`90`/`180`/`270` degrees clockwise) unless
     /// the user has manually overridden rotation for the active video.
     pub fn apply_auto_display_rotation(&mut self, deg: i32) {
-        if self.transport.manual_rotation_override {
-            return;
+        if !self.transport.manual_rotation_override {
+            self.shell.video.display.rotation = deg_to_rotation(deg);
         }
-        self.shell.video.display.rotation = deg_to_rotation(deg);
-        self.shell.video_details.display_size = Some(self.video_script_dimensions());
+        self.refresh_video_script_target();
     }
 
     /// Sets manual display rotation and blocks automatic Display Matrix updates until the next
@@ -798,10 +797,38 @@ impl EditorApp {
     pub fn set_manual_video_rotation(&mut self, rotation: Rotation) {
         self.transport.manual_rotation_override = true;
         self.shell.video.display.rotation = rotation;
-        self.shell.video_details.display_size = Some(self.video_script_dimensions());
+        self.refresh_video_script_target();
         let deg = self.effective_display_rotation_deg();
         self.video.set_manual_rotation_override(Some(deg));
         self.transport.invalidate();
+    }
+
+    // Exact-index metadata can arrive while a prompt is visible. Keep the
+    // read-only target in sync without touching any user-entered draft.
+    fn refresh_video_script_target(&mut self) {
+        use ui_dialogs::ActiveDialog;
+        let (w, h) = self.video_script_dimensions();
+        self.shell.video_details.display_size = Some((w, h));
+        let matrix = self.shell.video_details.ycbcr_matrix;
+        match self.shell.dialogs.open {
+            Some(ActiveDialog::MismatchPrompt) => {
+                self.shell.ycbcr_mismatch.video_res = format!("{w}x{h}");
+                self.shell.ycbcr_mismatch.video_matrix = matrix;
+            }
+            Some(ActiveDialog::Properties) => {
+                let props = &mut self.shell.dialogs.properties_extra;
+                props.video_width = w;
+                props.video_height = h;
+                matrix.as_str().clone_into(&mut props.video_ycbcr_matrix);
+            }
+            Some(ActiveDialog::Resample) => {
+                let re = &mut self.shell.dialogs.resample_extra;
+                re.video_width = w;
+                re.video_height = h;
+                matrix.as_str().clone_into(&mut re.video_ycbcr_matrix);
+            }
+            _ => {}
+        }
     }
 
     /// Returns the effective display rotation angle in clockwise degrees (`0`, `90`, `180`, `270`).
@@ -6026,6 +6053,30 @@ mod debounce_tests {
             Some(15)
         );
         assert!(app.shell.status_message.contains("Angle 2 720p"));
+    }
+
+    #[test]
+    fn w23_sar_late_rotation_refreshes_prompt_preserving_manual_override() {
+        let mut app = EditorApp::new_without_demo_media(build_demo_script(2));
+        app.attach_video_provider(
+            Box::new(crate::media::DummyVideoProvider::new(720, 576, 24, 1)),
+            None,
+        );
+        app.shell.set_video_sar(64, 45);
+        app.shell.dialogs.open = Some(ui_dialogs::ActiveDialog::MismatchPrompt);
+        app.handle_media_event(MediaEvent::VideoDisplayRotation(90));
+        assert_eq!(app.shell.ycbcr_mismatch.video_res, "576x1024");
+        app.set_manual_video_rotation(Rotation::Deg180);
+        app.handle_media_event(MediaEvent::VideoDisplayRotation(270));
+        assert_eq!(app.shell.ycbcr_mismatch.video_res, "1024x576");
+        app.shell.dialogs.open = Some(ui_dialogs::ActiveDialog::Resample);
+        app.shell.dialogs.resample_extra.source_x = 314;
+        app.set_manual_video_rotation(Rotation::Deg90);
+        let re = &app.shell.dialogs.resample_extra;
+        assert_eq!(
+            (re.video_width, re.video_height, re.source_x),
+            (576, 1024, 314)
+        );
     }
 
     #[test]

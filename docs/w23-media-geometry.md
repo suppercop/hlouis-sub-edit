@@ -21,3 +21,30 @@
   conversion. Prefer tagged values representable by ASS. When the matrix is
   absent, retain the existing coded-size fallback. Do not infer the matrix
   from the SAR-normalized dimensions.
+
+## Decoder regression (opt-in, headless)
+
+Create these synthetic fixtures in a new empty folder with FFmpeg (libx264),
+then set W23_SAR_FIXTURES to its absolute path when running the native test.
+FFmpeg's +90 metadata denotes counterclockwise; the renderer stores clockwise
+degrees, so these two remuxes expect 270 and 90 respectively.
+
+~~~sh
+ffmpeg -f lavfi -i color=gray:s=720x576:r=25:d=0.4 -vf setsar=64/45 -pix_fmt yuv420p -color_range tv -colorspace bt709 -c:v libx264 sar64x45.mp4
+ffmpeg -display_rotation 90 -i sar64x45.mp4 -c copy sar64x45-rot90.mp4
+ffmpeg -display_rotation 270 -i sar64x45.mp4 -c copy sar64x45-rot270.mp4
+ffmpeg -f lavfi -i color=gray:s=1280x720:r=25:d=0.4 -pix_fmt yuvj420p -color_range pc -colorspace smpte170m -c:v libx264 square-hd-601-pc.mp4
+~~~
+
+From the workspace with the native runtime on PATH:
+
+~~~sh
+cargo test --locked -p app-native --lib w23_sar_source_tags -- --ignored
+~~~
+
+The test opens each clip through Quick, BestSource and FFMS2 and supplies
+only the first VideoReady metadata to the host. No later rotation event or
+GPU preview is needed. The expected ASS matrices are TV.709 (anamorphic
+SD) and PC.601 (square HD); tagged RGB/BT.2020 should not propose a bogus
+conversion to one of the supported ASS families. Unknown range retains the
+limited-range default.

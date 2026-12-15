@@ -7495,6 +7495,8 @@ impl EditorApp {
             .attach_video(tc.clone(), frame_count, kfs.clone(), w, h);
         self.transport.manual_rotation_override = false;
         self.apply_auto_display_rotation(self.video.display_rotation_deg());
+        let (num, den) = self.video.sample_aspect_ratio();
+        self.shell.set_video_sar(num, den);
         self.transport.invalidate();
         if self.shell.keyframes_path.is_none() {
             self.keyframe_ms = kfs

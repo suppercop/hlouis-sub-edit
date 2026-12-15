@@ -264,6 +264,18 @@ pub trait VideoProvider {
         None
     }
 
+    /// Native stream SAR for synchronous provider attachment. Async opens carry
+    /// the same data in `VideoMeta`.
+    fn sample_aspect_ratio(&self) -> (u32, u32) {
+        (1, 1)
+    }
+
+    /// Source `FFmpeg` (`AVColorSpace`, `AVColorRange`) before RGB conversion.
+    /// A provider without source tags falls back to coded-size inference.
+    fn source_color_tags(&self) -> Option<(i32, i32)> {
+        None
+    }
+
     /// Container Display Matrix rotation in clockwise degrees (`0`, `90`, `180`, `270`).
     fn display_rotation_deg(&self) -> i32 {
         0

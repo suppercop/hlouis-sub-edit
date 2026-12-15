@@ -74,6 +74,28 @@ fn non_empty_owned(primary: String, fallback: &str) -> String {
     }
 }
 
+/// ASS only has four matrix families. RGB, BT.2020 and other explicitly
+/// unsupported spaces must not be relabelled from frame size.
+fn source_matrix(tags: Option<(i32, i32)>, width: u32, height: u32) -> YCbCrMatrix {
+    let (space, range) = tags.unwrap_or((2, 0));
+    let full = range == 2;
+    let limited = match space {
+        1 => YCbCrMatrix::Tv709,
+        2 => VideoDetailsInfo::infer_matrix_from_dimensions(width, height),
+        4 => YCbCrMatrix::TvFcc,
+        5 | 6 => YCbCrMatrix::Tv601,
+        7 => YCbCrMatrix::Tv240m,
+        _ => YCbCrMatrix::None,
+    };
+    match (limited, full) {
+        (YCbCrMatrix::Tv709, true) => YCbCrMatrix::Pc709,
+        (YCbCrMatrix::Tv601, true) => YCbCrMatrix::Pc601,
+        (YCbCrMatrix::TvFcc, true) => YCbCrMatrix::PcFcc,
+        (YCbCrMatrix::Tv240m, true) => YCbCrMatrix::Pc240m,
+        _ => limited,
+    }
+}
+
 /// Populates `app.shell.video_details` from the currently attached `VideoProvider`.
 pub fn sync_video_details_from_provider(app: &mut EditorApp) {
     let cat = &app.shell.catalog;
@@ -109,7 +131,7 @@ pub fn sync_video_details_from_provider(app: &mut EditorApp) {
         },
         |p| p.display().to_string(),
     );
-    let matrix = VideoDetailsInfo::infer_matrix_from_dimensions(w, h);
+    let matrix = source_matrix(app.video.source_color_tags(), w, h);
     let props = script_props::ScriptProperties::from_script(app.shell.doc.script());
     let tech = app.video.technical_details().unwrap_or_default();
     let codec_name = resolve_track_codec(app, tech.codec_name);
@@ -854,6 +876,25 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
     use tempfile::tempdir;
+
+    #[test]
+    fn w23_sar_source_matrix_tags_override_size_and_preserve_unknowns() {
+        for (tags, width, height, expected) in [
+            (Some((1, 1)), 720, 576, YCbCrMatrix::Tv709),
+            (Some((1, 2)), 720, 576, YCbCrMatrix::Pc709),
+            (Some((5, 2)), 1280, 720, YCbCrMatrix::Pc601),
+            (Some((6, 1)), 1920, 1080, YCbCrMatrix::Tv601),
+            (Some((4, 1)), 720, 480, YCbCrMatrix::TvFcc),
+            (Some((7, 2)), 1920, 1080, YCbCrMatrix::Pc240m),
+            (Some((9, 1)), 3840, 2160, YCbCrMatrix::None),
+            (Some((0, 2)), 1920, 1080, YCbCrMatrix::None),
+            (Some((2, 2)), 1920, 1080, YCbCrMatrix::Pc709),
+            (Some((2, 0)), 720, 576, YCbCrMatrix::Tv601),
+            (None, 1280, 720, YCbCrMatrix::Tv709),
+        ] {
+            assert_eq!(source_matrix(tags, width, height), expected);
+        }
+    }
 
     struct StyledMockFontProvider;
     impl crate::media::FontProvider for StyledMockFontProvider {
