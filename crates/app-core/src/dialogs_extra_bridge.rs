@@ -420,7 +420,30 @@ fn open_with_charset_inspection(
         return Ok(true);
     }
     let inspection = inspect_charset(&bytes);
-    if matches!(ext.as_str(), "ass" | "ssa") && !bytes.iter().all(u8::is_ascii_whitespace) {
+    // UTF-32 without a BOM is NUL-padded, not binary. Require a clean full decode
+    // and subtitle structure; the bounded detector alone is not an Open permit.
+    let wide_text = matches!(inspection.detected.name, "UTF-32LE" | "UTF-32BE")
+        && !inspection.detected.has_bom
+        && !inspection.detected.had_errors
+        && !inspection
+            .decoded_text
+            .chars()
+            .any(|ch| ch.is_control() && !matches!(ch, '\t' | '\r' | '\n'))
+        && match ext.as_str() {
+            "ass" | "ssa" => inspection.decoded_text.lines().any(|line| {
+                matches!(
+                    line.trim(),
+                    "[Script Info]" | "[Events]" | "[V4 Styles]" | "[V4+ Styles]"
+                )
+            }),
+            // load_with_stamp_meta rejects SRT without a parsed timestamp.
+            "srt" => inspection.decoded_text.contains("-->"),
+            _ => false,
+        };
+    if !wide_text
+        && matches!(ext.as_str(), "ass" | "ssa")
+        && !bytes.iter().all(u8::is_ascii_whitespace)
+    {
         let (latin1_text, _) = decode_with_encoding(&bytes, "windows-1252");
         if is_invalid_binary_subtitle(&bytes)
             || (!looks_like_ass_or_ssa(&latin1_text)
@@ -435,7 +458,7 @@ fn open_with_charset_inspection(
             ));
         }
     }
-    if !inspection.is_certain {
+    if !inspection.is_certain && !wide_text {
         show_charset_preview(app, path, bytes, stamp, inspection.detected.name);
         let msg = app.fmt_msg(
             "status-uncertain-encoding",
@@ -929,6 +952,75 @@ mod tests {
         }
     }
 
+    #[test]
+    fn w23_encoding_bomless_wide_open_uses_validated_subtitle_text() {
+        let dir = tempdir().expect("tempdir");
+        for (ext, source) in [
+            (
+                "ass",
+                "[Script Info]\nScriptType: v4.00+\n[Events]\nDialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,QA source text 01\n",
+            ),
+            (
+                "srt",
+                "1\n00:00:01,000 --> 00:00:03,000\nQA source text 01\n",
+            ),
+        ] {
+            for label in ["UTF-32LE", "UTF-32BE", "UTF-16LE", "UTF-16BE"] {
+                let path = dir.path().join(format!("{label}.{ext}"));
+                let bytes =
+                    subtitle_formats::encode_text_strict(source, label, false).expect("encode");
+                fs::write(&path, bytes).expect("write");
+                let mut app = EditorApp::new_without_demo_media(ScriptFile::new_default());
+                app.autosave_cfg.autosave_dir = dir.path().join("autosave");
+                app.autosave_cfg.backup_dir = dir.path().join("backup");
+                assert!(
+                    matches!(open_subtitle_with_charset_check(&mut app, &path), Ok(true)),
+                    "{label}/{ext}: expected direct open"
+                );
+                assert_eq!(app.shell.doc.encoding(), label);
+                assert_eq!(
+                    app.shell.doc.script().events().next().expect("cue").text(),
+                    "QA source text 01"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn w23_encoding_bomless_wide_open_still_rejects_fake_binary_ass() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("payload.ass");
+        let mut app = EditorApp::new_without_demo_media(ScriptFile::new_default());
+        app.autosave_cfg.autosave_dir = dir.path().join("autosave");
+        app.autosave_cfg.backup_dir = dir.path().join("backup");
+        let before = app.shell.doc.instance_id();
+        let mut padded = subtitle_formats::encode_text_strict(
+            &format!("[Script Info]\nTitle: {}\n", "A".repeat(1100)),
+            "UTF-32LE",
+            false,
+        )
+        .expect("encode");
+        padded.extend_from_slice(&[0, 0, 0, 0]);
+        for bytes in [
+            padded,
+            b"[Script Info]\n\0\0\x07\0".to_vec(),
+            b"\0\0\xfa\0\0\0\xf0\0".to_vec(),
+        ] {
+            fs::write(&path, bytes).expect("write fake binary");
+            assert!(open_subtitle_with_charset_check(&mut app, &path).is_err());
+            assert_eq!(app.shell.doc.instance_id(), before);
+        }
+        fs::write(&path, b"[Script Info]\nTitle: Caf\xe9\n").expect("write CP1252");
+        let _opened = open_subtitle_with_charset_check(&mut app, &path).expect("CP1252");
+        assert!(!app.shell.doc.encoding().starts_with("UTF-32"));
+        assert!(
+            !app.shell
+                .choose_encoding
+                .detected_name
+                .starts_with("UTF-32")
+        );
+    }
+
     struct StyledMockFontProvider;
     impl crate::media::FontProvider for StyledMockFontProvider {
         fn has_font(&self, family: &str) -> bool {
@@ -961,6 +1053,47 @@ mod tests {
         )
         .expect("open charset dialog");
         assert_eq!(app.shell.dialogs.open, Some(ActiveDialog::ChooseEncoding));
+    }
+
+    #[test]
+    fn w23_encoding_manual_utf32_host_confirm_opens_the_previewed_ass() {
+        let dir = tempdir().expect("tempdir");
+        let source = "[Script Info]\nScriptType: v4.00+\n[Events]\n\
+                      Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Vi\u{1ec7}t \u{1f642}\n";
+        for label in ["UTF-32LE", "UTF-32BE"] {
+            for bom in [false, true] {
+                let path = dir.path().join(format!("explicit-{label}-{bom}.ass"));
+                let bytes =
+                    subtitle_formats::encode_text_strict(source, label, bom).expect("encode");
+                fs::write(&path, bytes).expect("write");
+                let mut app = EditorApp::new_without_demo_media(ScriptFile::new_default());
+                app.autosave_cfg.autosave_dir = dir.path().join("autosave");
+                app.autosave_cfg.backup_dir = dir.path().join("backup");
+                open_manual_charset(&mut app, &path);
+                label.clone_into(&mut app.shell.choose_encoding.selected_encoding);
+                app.shell.choose_encoding.refresh_preview();
+                assert!(!app.shell.choose_encoding.preview_had_errors);
+                assert_eq!(app.shell.choose_encoding.preview_lines[0], "[Script Info]");
+                let (
+                    ui_dialogs_extra::ChooseEncodingAction::Confirm {
+                        path, decoded_text, ..
+                    },
+                    false,
+                ) = app.shell.choose_encoding.confirm_checked()
+                else {
+                    panic!("manual {label}, BOM={bom}: cannot confirm");
+                };
+                app.shell.pending_encoding_open = Some((path.clone(), decoded_text));
+                app.shell.dialogs.open = None;
+                process_pending_extra_actions(&mut app);
+                assert_eq!(app.current_path.as_deref(), Some(path.as_path()));
+                assert_eq!(app.shell.doc.encoding(), label);
+                let cue = app.shell.doc.script().events().next().expect("decoded cue");
+                assert_eq!(cue.text(), "Vi\u{1ec7}t \u{1f642}");
+                assert_eq!(cue.start(), ass_core::AssTime::from_cs(100));
+                assert_eq!(cue.end(), ass_core::AssTime::from_cs(300));
+            }
+        }
     }
 
     fn confirm_utf8(app: &mut EditorApp) {

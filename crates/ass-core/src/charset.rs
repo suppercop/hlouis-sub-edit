@@ -18,11 +18,7 @@ pub struct DetectedEncoding {
     pub had_errors: bool,
 }
 
-fn decode_utf32_bom(
-    rest: &[u8],
-    little_endian: bool,
-    name: &'static str,
-) -> (String, DetectedEncoding) {
+fn decode_utf32(rest: &[u8], little_endian: bool, has_bom: bool) -> (String, DetectedEncoding) {
     let mut out = String::with_capacity(rest.len() / 4 + 1);
     let mut had_errors = false;
     let (chunks, rem) = rest.as_chunks::<4>();
@@ -46,8 +42,12 @@ fn decode_utf32_bom(
     (
         out,
         DetectedEncoding {
-            name,
-            has_bom: true,
+            name: if little_endian {
+                "UTF-32LE"
+            } else {
+                "UTF-32BE"
+            },
+            has_bom,
             had_errors,
         },
     )
@@ -57,7 +57,7 @@ fn decode_utf32_bom(
 ///
 /// Detection order:
 /// 1. Explicit BOM (`UTF-8`, `UTF-32LE`, `UTF-32BE`, `UTF-16LE`, `UTF-16BE`).
-/// 2. Valid UTF-8 without BOM.
+/// 2. BOM-less UTF-32/16 text with NUL padding, then valid UTF-8.
 /// 3. Heuristic detection via `chardetng` (covering CP1252, Shift-JIS, GB18030, Windows-1258, etc.),
 ///    with a Vietnamese Windows-1258 disambiguation check for short 1-3 word lines.
 #[must_use]
@@ -65,6 +65,27 @@ fn decode_utf32_bom(
 pub fn decode_bytes(bytes: &[u8]) -> (String, DetectedEncoding) {
     let (cow, enc) = decode_bytes_cow(bytes);
     (cow.into_owned(), enc)
+}
+
+// UTF-32 ASCII also looks like UTF-16 with every other code unit NUL. Test the
+// four-byte alignment first. Only accept an unambiguous sequence of text scalars,
+// not runs of zeroes, unpaired surrogates or a truncated final unit.
+fn bomless_utf32_is_le(bytes: &[u8], sample: &[u8]) -> Option<bool> {
+    if bytes.len() < 8 || !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let is_text = |cp| {
+        char::from_u32(cp).is_some_and(|ch| !ch.is_control() || matches!(ch, '\r' | '\n' | '\t'))
+    };
+    let (mut le, mut be) = (true, true);
+    for &unit in sample.as_chunks::<4>().0 {
+        le = le && is_text(u32::from_le_bytes(unit));
+        be = be && is_text(u32::from_be_bytes(unit));
+        if !le && !be {
+            return None;
+        }
+    }
+    (le != be).then_some(le)
 }
 
 fn detect_bomless_utf16_endianness(bytes: &[u8], sample: &[u8]) -> Option<bool> {
@@ -103,6 +124,31 @@ fn detect_bomless_utf16_endianness(bytes: &[u8], sample: &[u8]) -> Option<bool> 
     None
 }
 
+/// Decodes BOM-less UTF-32 or UTF-16 with characteristic NUL padding.
+/// Returns `None` for ASCII/UTF-8 and other encodings without wide-text evidence.
+#[must_use]
+pub fn decode_bomless_wide(bytes: &[u8]) -> Option<(Cow<'_, str>, DetectedEncoding)> {
+    let sample = &bytes[..bytes.len().min(4096)];
+    if bytes.len() < 4 || !sample.contains(&0) {
+        return None;
+    }
+    if let Some(is_le) = bomless_utf32_is_le(bytes, sample) {
+        let (s, enc) = decode_utf32(bytes, is_le, false);
+        return Some((Cow::Owned(s), enc));
+    }
+    let is_be = detect_bomless_utf16_endianness(bytes, sample)?;
+    let enc = if is_be { UTF_16BE } else { UTF_16LE };
+    let (cow, had_errors) = enc.decode_without_bom_handling(bytes);
+    Some((
+        cow,
+        DetectedEncoding {
+            name: enc.name(),
+            has_bom: false,
+            had_errors,
+        },
+    ))
+}
+
 /// Zero-copy variant of [`decode_bytes`] that borrows valid UTF-8 inputs (with or without UTF-8
 /// BOM) directly without allocating a full-file copy.
 #[must_use]
@@ -133,11 +179,11 @@ pub fn decode_bytes_cow(bytes: &[u8]) -> (Cow<'_, str>, DetectedEncoding) {
     // Check UTF-32LE / UTF-32BE BOMs before UTF-16 BOMs so `[0xFF, 0xFE, 0x00, 0x00]` and
     // `[0x00, 0x00, 0xFE, 0xFF]` are not misdecoded as UTF-16.
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE, 0x00, 0x00]) {
-        let (s, enc) = decode_utf32_bom(rest, true, "UTF-32LE");
+        let (s, enc) = decode_utf32(rest, true, true);
         return (Cow::Owned(s), enc);
     }
     if let Some(rest) = bytes.strip_prefix(&[0x00, 0x00, 0xFE, 0xFF]) {
-        let (s, enc) = decode_utf32_bom(rest, false, "UTF-32BE");
+        let (s, enc) = decode_utf32(rest, false, true);
         return (Cow::Owned(s), enc);
     }
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
@@ -163,24 +209,8 @@ pub fn decode_bytes_cow(bytes: &[u8]) -> (Cow<'_, str>, DetectedEncoding) {
         );
     }
 
-    // Detect BOM-less UTF-16LE / UTF-16BE before `str::from_utf8` because ASCII UTF-16 with NUL
-    // padding bytes is technically valid UTF-8, while CJK-heavy BOM-less UTF-16 may have fewer
-    // than 30% NUL bytes or fail `str::from_utf8`.
-    let sample = &bytes[..bytes.len().min(4096)];
-    if bytes.len() >= 4
-        && sample.contains(&0)
-        && let Some(is_be) = detect_bomless_utf16_endianness(bytes, sample)
-    {
-        let enc = if is_be { UTF_16BE } else { UTF_16LE };
-        let (cow, had_errors) = enc.decode_without_bom_handling(bytes);
-        return (
-            cow,
-            DetectedEncoding {
-                name: enc.name(),
-                has_bom: false,
-                had_errors,
-            },
-        );
+    if let Some(decoded) = decode_bomless_wide(bytes) {
+        return decoded;
     }
 
     // 2. Valid UTF-8 without BOM.
