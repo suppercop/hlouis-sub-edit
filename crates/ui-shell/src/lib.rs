@@ -1164,6 +1164,20 @@ impl AppShell {
     pub fn install_doc(&mut self, mut doc: DocumentController) {
         self.undo_budget.apply_to(&mut doc);
         self.doc = doc;
+        // Only the custom destination and preferred mode survive a document switch.
+        // In particular, never let a previous source override scale this script.
+        self.dialogs.restore_resample_snapshot();
+        if self.dialogs.open == Some(ActiveDialog::Resample) {
+            self.dialogs.open = None;
+        }
+        let d = &mut self.dialogs.models.resample;
+        *d = dialogs_model::ResampleDialog {
+            dest_x: d.dest_x,
+            dest_y: d.dest_y,
+            ar_mode: d.ar_mode,
+            ..dialogs_model::ResampleDialog::default()
+        };
+        self.dialogs.resample_extra = ui_dialogs::ResampleExtraState::default();
     }
 
     /// Synchronizes all live UI, typography, theme, audio, and layout runtime state from `self.settings`.
@@ -6540,8 +6554,12 @@ impl AppShell {
                 .and_then(|v| v.trim().parse::<u32>().ok())
                 .filter(|&v| v > 0)
         };
-        let play_x = parse_dim("PlayResX").unwrap_or(640);
-        let play_y = parse_dim("PlayResY").unwrap_or(480);
+        let play_x = parse_dim("PlayResX")
+            .or_else(|| parse_dim("LayoutResX"))
+            .unwrap_or(640);
+        let play_y = parse_dim("PlayResY")
+            .or_else(|| parse_dim("LayoutResY"))
+            .unwrap_or(480);
         let ycbcr = info
             .and_then(|s| s.get("YCbCr Matrix"))
             .map(str::trim)
@@ -6555,6 +6573,7 @@ impl AppShell {
         re.script_height = play_y;
         re.script_ycbcr_matrix.clone_from(&ycbcr);
         if !re.source_override_active {
+            self.dialogs.models.resample.source_override = None;
             re.source_x = play_x;
             re.source_y = play_y;
             re.source_ycbcr_matrix.clone_from(&ycbcr);

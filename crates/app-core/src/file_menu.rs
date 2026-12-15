@@ -1054,7 +1054,11 @@ fn apply_video_mismatch_decision(
                     YCbCrMismatchDecision::NoAction => None,
                 },
             };
-            let _ = app.apply_resample(&opts);
+            if script_props::is_script_blank_for_res_check(app.shell.doc.script())
+                || !crate::dialogs_exec::prompt_for_resample_mode(app, &opts)
+            {
+                let _ = app.apply_resample(&opts);
+            }
         }
         ResMismatchDecision::PromptUser {
             script_w,

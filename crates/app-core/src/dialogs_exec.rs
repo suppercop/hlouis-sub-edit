@@ -186,6 +186,41 @@ fn sync_transform_fps_on_open(app: &mut EditorApp) {
     }
 }
 
+/// A size change alone cannot distinguish padding from cropping. Compare the same
+/// display units as the resampler, not the (possibly anamorphic) `PlayRes` grid.
+pub(crate) fn prompt_for_resample_mode(app: &mut EditorApp, target: &ResampleOptions) -> bool {
+    let script = app.shell.doc.script();
+    let props = ScriptProperties::from_script(script);
+    let axis = |layout: Option<u32>, play: u32, fallback: u32| {
+        layout
+            .filter(|&v| v > 0)
+            .unwrap_or(if play == 0 { fallback } else { play })
+    };
+    let width = axis(props.layout_res_x, props.play_res_x, 640);
+    let height = axis(props.layout_res_y, props.play_res_y, 480);
+    if u64::from(width) * u64::from(target.dest_y) == u64::from(height) * u64::from(target.dest_x) {
+        return false;
+    }
+
+    // Keep the user's Tools draft intact on Cancel, Escape and title-bar close.
+    let host = &mut app.shell.dialogs;
+    host.snapshot_resample_on_open();
+    host.models.resample = dialogs_model::ResampleDialog {
+        dest_x: target.dest_x,
+        dest_y: target.dest_y,
+        ycbcr_matrix: target.ycbcr_matrix.clone(),
+        ..dialogs_model::ResampleDialog::default()
+    };
+    host.resample_extra = ui_dialogs::ResampleExtraState {
+        needs_aspect_choice: true,
+        ..ui_dialogs::ResampleExtraState::default()
+    };
+    host.open = Some(ActiveDialog::Resample);
+    host.reset_modal_reveal();
+    app.shell.sync_resample_extra_from_doc();
+    true
+}
+
 /// Executes dialog confirmation commands forwarded from `ui-shell` via `pending_commands`.
 /// Returns `Ok(true)` if `cmd_id` was handled, `Ok(false)` otherwise.
 #[allow(clippy::too_many_lines)]
@@ -317,6 +352,9 @@ pub(crate) fn try_run_dialog_command_with_ctx(
             Ok(true)
         }
         "dialog/resample/apply" => {
+            if app.shell.dialogs.resample_extra.needs_aspect_choice {
+                return Ok(true);
+            }
             let mut opts = app
                 .shell
                 .dialogs
@@ -455,6 +493,9 @@ pub(crate) fn try_run_dialog_command_with_ctx(
                 ycbcr_matrix: (vmat != script_props::YCbCrMatrix::None)
                     .then(|| vmat.as_str().to_owned()),
             };
+            if prompt_for_resample_mode(app, &opts) {
+                return Ok(true);
+            }
             app.apply_resample(&opts)?;
             let width_s = opts.dest_x.to_string();
             let height_s = opts.dest_y.to_string();

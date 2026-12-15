@@ -138,8 +138,9 @@ dlg-resample-dest = Destination resolution:
 dlg-resample-from-video = From Video
 dlg-resample-ar-mode = Aspect ratio handling:
 dlg-resample-ar-stretch = Stretch
-dlg-resample-ar-add = Add borders
-dlg-resample-ar-crop = Remove borders (crop)
+dlg-resample-ar-add = Fit (add borders)
+dlg-resample-ar-crop = Crop (remove borders)
+dlg-resample-choose-aspect = Aspect ratio changed. Choose how the video was resized.
 dlg-resample-margins = Margin offsets (L / R / T / B):
 dlg-resample-ycbcr = Change YCbCr matrix:
 dlg-styles-title = Styles Manager
@@ -1133,7 +1134,7 @@ dlg-help-translation-keys = Keys: Enter commits and advances to the next dialogu
 dlg-help-resample-title = Help · Resample Resolution
 dlg-help-resample-heading = Resample Resolution Help
 dlg-help-resample-overview = Scales script PlayResX/PlayResY and LayoutResX/LayoutResY alongside styles, margins, override coordinates (\pos, \move, \clip), font sizes, borders, and vector drawings. \blur and \be filter radii stay invariant.
-dlg-help-resample-options = Choose Stretch, Add borders, Remove borders, or Manual (unlocks individual or Symmetrical margin offsets). Use From script / From video and YCbCr Matrix to match color space conversion cleanly.
+dlg-help-resample-options = Match how the picture changed. Use Fit if the whole picture is visible with added borders, Crop if the edges were cut off, Stretch if the image was stretched, or Manual for custom margin offsets. Check the source and destination YCbCr matrices before applying.
 
 # W9-UI: Styles Manager, Dummy Video, HDR & Deinterlace, Video Track
 dlg-styles-catalog-group = Catalog of available storages

@@ -3163,6 +3163,8 @@ fn show_active_dialog_inner(
     timecodes: Option<&Timecodes>,
 ) -> Option<DialogAction> {
     let enabled = ui.is_enabled();
+    // Enter choosing a mode must not also apply it in the same frame.
+    let needs_aspect_choice = host.resample_extra.needs_aspect_choice;
     let (esc_or_enter, esc_pressed, enter_pressed) = if enabled {
         ui.input(|i| {
             let esc = i.key_pressed(egui::Key::Escape);
@@ -5506,6 +5508,7 @@ fn show_active_dialog_inner(
                         .validate()
                         .ok()
                         .map(|()| DialogAction::ApplySelectLines),
+                    ActiveDialog::Resample if needs_aspect_choice => None,
                     ActiveDialog::Resample => host
                         .models
                         .resample

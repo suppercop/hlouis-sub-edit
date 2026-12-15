@@ -138,8 +138,9 @@ dlg-resample-dest = Độ phân giải đích:
 dlg-resample-from-video = Lấy từ video
 dlg-resample-ar-mode = Xử lý tỷ lệ khung hình:
 dlg-resample-ar-stretch = Kéo giãn
-dlg-resample-ar-add = Thêm viền đen
-dlg-resample-ar-crop = Cắt bớt viền
+dlg-resample-ar-add = Vừa khung (thêm viền)
+dlg-resample-ar-crop = Cắt khung (bỏ viền)
+dlg-resample-choose-aspect = Tỷ lệ khung hình đã đổi. Chọn cách khớp phụ đề với video.
 dlg-resample-margins = Bù lề (Trái / Phải / Trên / Dưới):
 dlg-resample-ycbcr = Đổi hệ màu YCbCr:
 dlg-styles-title = Quản lý Style
@@ -1133,7 +1134,7 @@ dlg-help-translation-keys = Phím tắt: Enter xác nhận và chuyển sang dò
 dlg-help-resample-title = Trợ giúp · Đổi độ phân giải
 dlg-help-resample-heading = Hướng dẫn Đổi độ phân giải
 dlg-help-resample-overview = Co giãn PlayResX/PlayResY và LayoutResX/LayoutResY của kịch bản cùng với style, lề, tọa độ thẻ (\pos, \move, \clip), cỡ chữ, viền và hình vẽ vector. Bán kính \blur và \be luôn giữ nguyên.
-dlg-help-resample-options = Chọn Kéo giãn, Thêm viền, Cắt viền, hoặc Thủ công (mở khóa bù lề riêng lẻ hoặc Đối xứng). Dùng Từ kịch bản / Từ video và Hệ màu YCbCr để khớp chuyển đổi không gian màu.
+dlg-help-resample-options = Chọn Vừa khung nếu video giữ trọn hình và thêm viền, Cắt khung nếu đã cắt mất phần rìa, Kéo giãn nếu hình bị kéo giãn hoặc Thủ công để tự điều chỉnh lề. Kiểm tra ma trận YCbCr nguồn và đích trước khi áp dụng.
 
 # W9-UI: Quản lý Style, Video giả lập, HDR & Khử mành, Luồng video
 dlg-styles-catalog-group = Danh mục bộ lưu trữ hiện có
