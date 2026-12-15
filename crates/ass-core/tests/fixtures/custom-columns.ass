@@ -1,0 +1,14 @@
+[Script Info]
+Title: QA File Menu Source
+ScriptType: v4.00+
+PlayResX: 1920
+PlayResY: 1080
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding, QAStyleMetadata
+Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1,style-marker-QA
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, QAEventMetadata, Text
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,keep-this-event-A,QA custom event A
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,keep-this-event-B,QA custom event B

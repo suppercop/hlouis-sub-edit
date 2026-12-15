@@ -601,7 +601,7 @@ fn write_events_section(out: &mut String, sec: &EventsSection, nl: &mut NewlineW
                 } else if is_standard_order {
                     write_standard_event(out, ev);
                 } else {
-                    write_custom_event(out, ev, &custom_cols);
+                    write_custom_event(out, ev, &custom_cols, &sec.format, None);
                 }
             }
             EventEntry::Comment(line) | EventEntry::Raw(line) => out.push_str(line),
@@ -636,7 +636,7 @@ fn write_events_section(out: &mut String, sec: &EventsSection, nl: &mut NewlineW
                         if let Some(raw) = &ev.raw_line {
                             out.push_str(raw);
                         } else {
-                            write_custom_event(out, ev, &custom_cols);
+                            write_custom_event(out, ev, &custom_cols, &sec.format, None);
                         }
                     }
                     EventEntry::Comment(line) | EventEntry::Raw(line) => {
@@ -660,7 +660,7 @@ fn write_events_section(out: &mut String, sec: &EventsSection, nl: &mut NewlineW
                     } else if is_standard_order {
                         write_standard_event(out, ev);
                     } else {
-                        write_custom_event(out, ev, &custom_cols);
+                        write_custom_event(out, ev, &custom_cols, &sec.format, None);
                     }
                 }
                 EventEntry::Comment(line) | EventEntry::Raw(line) => out.push_str(line),
@@ -1012,7 +1012,14 @@ fn write_standard_event_tail<'a>(
     }
 }
 
-fn write_custom_event(out: &mut String, ev: &AssEvent, cols: &[EventCol]) {
+fn write_custom_event(
+    out: &mut String,
+    ev: &AssEvent,
+    cols: &[EventCol],
+    format: &[String],
+    text_override: Option<&str>,
+) {
+    let mut extras = ev.extra_fields.iter().flat_map(|fields| fields.iter());
     out.push_str(ev.kind.as_str());
     out.push_str(": ");
     let csv_clean = (ev.clean_flags & CLEAN_CSV_FIELDS) != 0;
@@ -1049,13 +1056,22 @@ fn write_custom_event(out: &mut String, ev: &AssEvent, cols: &[EventCol]) {
                 }
             }
             EventCol::Text => {
-                if (ev.clean_flags & CLEAN_TEXT_NO_CRLF) != 0 {
+                if let Some(txt) = text_override {
+                    write_sanitized_event_text(out, txt);
+                } else if (ev.clean_flags & CLEAN_TEXT_NO_CRLF) != 0 {
                     out.push_str(&ev.text);
                 } else {
                     write_sanitized_event_text(out, &ev.text);
                 }
             }
-            EventCol::Unknown => {}
+            EventCol::Unknown => {
+                if let Some(field) = extras.next()
+                    && field.column == i
+                    && field.header.eq_ignore_ascii_case(&format[i])
+                {
+                    write_sanitized_csv_field(out, field.value.as_str());
+                }
+            }
         }
     }
 }
@@ -1063,8 +1079,6 @@ fn write_custom_event(out: &mut String, ev: &AssEvent, cols: &[EventCol]) {
 /// Serializes a single [`AssEvent`] directly into `out` (without a leading or trailing newline),
 /// optionally substituting `text_override` for `ev.text` (for example, an un-flushed edit-box
 /// amend buffer) without cloning the event or allocating an intermediate [`ScriptFile`].
-// One flat match over every event column, kept together to mirror the full event serializer.
-#[allow(clippy::too_many_lines)]
 pub fn write_event_line_into(
     out: &mut String,
     ev: &AssEvent,
@@ -1134,51 +1148,5 @@ pub fn write_event_line_into(
     }
 
     let cols = map_event_format(format);
-    out.push_str(ev.kind.as_str());
-    out.push_str(": ");
-    let csv_clean = (ev.clean_flags & CLEAN_CSV_FIELDS) != 0;
-    for (i, &col) in cols.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        match col {
-            EventCol::Layer => write_i32_ascii(out, ev.layer),
-            EventCol::Start => ev.start.write_ass(out),
-            EventCol::End => ev.end.write_ass(out),
-            EventCol::Style => {
-                if csv_clean {
-                    out.push_str(ev.style.as_str());
-                } else {
-                    write_sanitized_csv_field(out, ev.style.as_str());
-                }
-            }
-            EventCol::Name => {
-                if csv_clean {
-                    out.push_str(ev.name.as_str());
-                } else {
-                    write_sanitized_csv_field(out, ev.name.as_str());
-                }
-            }
-            EventCol::MarginL => write_i32_ascii(out, ev.margin_l),
-            EventCol::MarginR => write_i32_ascii(out, ev.margin_r),
-            EventCol::MarginV => write_i32_ascii(out, ev.margin_v),
-            EventCol::Effect => {
-                if csv_clean {
-                    out.push_str(ev.effect.as_str());
-                } else {
-                    write_sanitized_csv_field(out, ev.effect.as_str());
-                }
-            }
-            EventCol::Text => {
-                if let Some(txt) = text_override {
-                    write_sanitized_event_text(out, txt);
-                } else if (ev.clean_flags & CLEAN_TEXT_NO_CRLF) != 0 {
-                    out.push_str(&ev.text);
-                } else {
-                    write_sanitized_event_text(out, &ev.text);
-                }
-            }
-            EventCol::Unknown => {}
-        }
-    }
+    write_custom_event(out, ev, &cols, format, text_override);
 }

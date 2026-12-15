@@ -2,12 +2,13 @@
 
 use crate::charset::{DetectedEncoding, decode_bytes_cow};
 use crate::model::{
-    AssEvent, AssStyle, CLEAN_CSV_FIELDS, CLEAN_TEXT_NO_CRLF, EventEntry, EventKind, EventsSection,
-    HAS_EXTRADATA_PREFIX, KeyValueEntry, KeyValueSection, LineEnding, RawSection, ScriptFile,
-    Section, SmallStr, StyleEntry, StylesSection, extradata_prefix_flag,
+    AssEvent, AssStyle, CLEAN_CSV_FIELDS, CLEAN_TEXT_NO_CRLF, EventEntry, EventExtraField,
+    EventKind, EventsSection, HAS_EXTRADATA_PREFIX, KeyValueEntry, KeyValueSection, LineEnding,
+    RawSection, ScriptFile, Section, SmallStr, StyleEntry, StylesSection, extradata_prefix_flag,
 };
 use crate::time::AssTime;
 use crate::{ParseOutcome, ParseWarning};
+use std::sync::Arc;
 
 /// Decodes raw bytes with charset detection and parses them as an ASS script.
 #[must_use]
@@ -505,7 +506,6 @@ fn map_style_col(col_name: &str) -> StyleCol {
     }
 }
 
-#[derive(Clone, Copy)]
 enum EventCol {
     Layer,
     Start,
@@ -517,11 +517,11 @@ enum EventCol {
     MarginV,
     Effect,
     Text,
-    Unknown,
+    Unknown(Option<Arc<str>>),
 }
 
 #[inline]
-fn map_event_col(col_name: &str) -> EventCol {
+fn map_event_col(col_name: &str, keep_extras: bool) -> EventCol {
     if col_name.eq_ignore_ascii_case("layer") {
         EventCol::Layer
     } else if col_name.eq_ignore_ascii_case("start") {
@@ -543,7 +543,7 @@ fn map_event_col(col_name: &str) -> EventCol {
     } else if col_name.eq_ignore_ascii_case("text") {
         EventCol::Text
     } else {
-        EventCol::Unknown
+        EventCol::Unknown(keep_extras.then(|| Arc::from(col_name)))
     }
 }
 
@@ -715,7 +715,13 @@ fn parse_event_line(
         *default_fmt = is_default_event_format(&cols);
         ev_cols.clear();
         if !*default_fmt {
-            ev_cols.extend(cols.iter().map(|c| map_event_col(c)));
+            // Only a unique final Text makes every preceding cell unambiguous.
+            // Share extension names across rows rather than copying the schema per line.
+            let keep_extras = cols.split_last().is_some_and(|(last, preceding)| {
+                last.eq_ignore_ascii_case("text")
+                    && !preceding.iter().any(|c| c.eq_ignore_ascii_case("text"))
+            });
+            ev_cols.extend(cols.iter().map(|c| map_event_col(c, keep_extras)));
         }
         sec.format = cols;
         sec.raw_format_line = Some(raw_line.to_owned());
@@ -809,13 +815,24 @@ fn parse_event_slow(
         effect: SmallStr::EMPTY,
         text: String::new(),
         raw_line: None,
+        extra_fields: None,
     };
 
     let parsed_fields = if default_fmt {
         parse_default_event_fields(&mut event, payload, line_no, warnings, &mut is_canonical)
     } else {
         let mut count = 0usize;
-        for (&col, raw_val) in ev_cols.iter().zip(payload.splitn(col_count, ',')) {
+        let mut extras = None;
+        for (col, raw_val) in ev_cols.iter().zip(payload.splitn(col_count, ',')) {
+            if let EventCol::Unknown(Some(header)) = col {
+                extras
+                    .get_or_insert_with(|| Vec::with_capacity(1))
+                    .push(EventExtraField {
+                        column: count,
+                        header: Arc::clone(header),
+                        value: SmallStr::from_str_slice(raw_val),
+                    });
+            }
             count += 1;
             apply_event_field_col(
                 &mut event,
@@ -826,6 +843,7 @@ fn parse_event_slow(
                 &mut is_canonical,
             );
         }
+        event.extra_fields = extras.map(Arc::new);
         count
     };
 
@@ -895,6 +913,7 @@ fn parse_canonical_event_fast(
         effect: SmallStr::EMPTY,
         text: f_text.to_owned(),
         raw_line: None,
+        extra_fields: None,
     })
 }
 
@@ -1072,7 +1091,7 @@ fn parse_default_event_fields_partial(
 
 fn apply_event_field_col(
     event: &mut AssEvent,
-    col: EventCol,
+    col: &EventCol,
     raw_val: &str,
     line_no: usize,
     warnings: &mut Vec<ParseWarning>,
@@ -1154,7 +1173,7 @@ fn apply_event_field_col(
             event.clean_flags =
                 (event.clean_flags & !HAS_EXTRADATA_PREFIX) | extradata_prefix_flag(raw_val);
         }
-        EventCol::Unknown => {
+        EventCol::Unknown(_) => {
             *is_canonical = false;
         }
     }

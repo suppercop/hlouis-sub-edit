@@ -215,6 +215,7 @@ impl AssEvent {
                 None => self.text.clone(),
             },
             raw_line: None,
+            extra_fields: self.extra_fields.clone(),
         }
     }
 }

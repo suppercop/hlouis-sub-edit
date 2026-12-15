@@ -179,6 +179,7 @@ pub fn parse_srt(input: &str) -> ParseOutcome<ScriptFile> {
             effect: SmallStr::EMPTY,
             text: ass_text,
             raw_line: None,
+            extra_fields: None,
         }));
     }
 

@@ -3,6 +3,7 @@
 //! and original numeric formatting via private `raw_line` caches invalidated by setters.
 
 use crate::time::AssTime;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_EVENT_ID: AtomicU64 = AtomicU64::new(1);
@@ -1564,6 +1565,15 @@ impl EventKind {
     }
 }
 
+/// Unknown pre-Text CSV cell. Both ordinal and header matter: repeated
+/// column names are allowed and another format can use the same ordinal.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct EventExtraField {
+    pub(crate) column: usize,
+    pub(crate) header: Arc<str>,
+    pub(crate) value: SmallStr,
+}
+
 /// Single ASS event line (`Dialogue:` or `Comment:`).
 ///
 /// All fields are mutated exclusively through setters (or `EditCommand`), which automatically
@@ -1584,6 +1594,9 @@ pub struct AssEvent {
     pub(crate) effect: SmallStr,
     pub(crate) text: String,
     pub(crate) raw_line: Option<Box<str>>,
+    // Unlike the raw-line cache these are document data. Only custom rows
+    // allocate them; clones and undo snapshots share the immutable values.
+    pub(crate) extra_fields: Option<Arc<Vec<EventExtraField>>>,
 }
 
 impl Clone for AssEvent {
@@ -1604,6 +1617,7 @@ impl Clone for AssEvent {
             effect: self.effect.clone(),
             text: self.text.clone(),
             raw_line: self.raw_line.clone(),
+            extra_fields: self.extra_fields.clone(),
         }
     }
 }
@@ -1622,6 +1636,7 @@ impl PartialEq for AssEvent {
             && self.effect == other.effect
             && self.text == other.text
             && self.raw_line == other.raw_line
+            && self.extra_fields == other.extra_fields
     }
 }
 
@@ -1642,6 +1657,7 @@ impl Default for AssEvent {
             effect: SmallStr::EMPTY,
             text: String::new(),
             raw_line: None,
+            extra_fields: None,
         }
     }
 }
@@ -1740,6 +1756,7 @@ impl AssEvent {
             effect: SmallStr::FX,
             text,
             raw_line: None,
+            extra_fields: None,
         }
     }
 
