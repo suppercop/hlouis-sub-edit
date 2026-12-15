@@ -7375,7 +7375,7 @@ fn recent_renamed_file_retains_row_and_explains_saved_path() {
             &shell.file_menu.recent_audios
         };
         assert_eq!(entries.first(), Some(&old));
-        assert!(shell.pending_commands.is_empty());
+        assert_eq!(shell.pending_commands, [] as [String; 0]);
         assert_eq!(shell.doc.commit_id(), commit);
         assert_eq!(
             std::fs::read(moved).expect("moved fixture"),
