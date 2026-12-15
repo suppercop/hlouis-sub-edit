@@ -3008,6 +3008,12 @@ impl AppShell {
                 let (w, h) = self.upright_video_details_dimensions();
                 if self.hosted_by_app_core {
                     self.pending_commands.push(cmd_id.to_owned());
+                } else if self.video_details.ass_matrix_target().is_empty() {
+                    self.set_status_localized(
+                        "status-video-color-unknown",
+                        &[],
+                        "Video matrix or range unknown. Script colors unchanged.",
+                    );
                 } else if let Some(info) =
                     detect_ycbcr_mismatch(self.doc.script(), self.video_details.ycbcr_matrix, w, h)
                 {
@@ -6048,7 +6054,9 @@ impl AppShell {
                             script_props::ScriptProperties::from_script(self.doc.script());
                         props.play_res_x = w.max(1);
                         props.play_res_y = h.max(1);
-                        props.ycbcr_matrix = Some(self.ycbcr_mismatch.video_matrix);
+                        if self.ycbcr_mismatch.video_matrix != script_props::YCbCrMatrix::None {
+                            props.ycbcr_matrix = Some(self.ycbcr_mismatch.video_matrix);
+                        }
                         match props.build_edit(self.doc.script()) {
                             Ok(edit) => {
                                 if let Some(cmd) = edit.to_command() {
@@ -6573,8 +6581,7 @@ impl AppShell {
         re.video_width = uw;
         re.video_height = uh;
         self.video_details
-            .ycbcr_matrix
-            .as_str()
+            .ass_matrix_target()
             .clone_into(&mut re.video_ycbcr_matrix);
         if self.dialogs.models.resample.dest_x == 0 || self.dialogs.models.resample.dest_y == 0 {
             self.dialogs.models.resample.dest_x = play_x;

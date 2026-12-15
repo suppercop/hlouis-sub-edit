@@ -396,14 +396,15 @@ pub fn show_properties_dialog(
                                     .response
                                     .labelled_by(ycbcr_lbl.id);
                                 clip_offscreen_scroll_a11y(ui, &combo_resp);
-                                let btn = ui
-                                    .add_enabled(vid_ready, egui::Button::new(from_video_lbl));
+                                let tagged = !extra.video_ycbcr_matrix.trim().is_empty();
+                                let label = if vid_ready && !tagged {
+                                    catalog.get("dlg-video-color-unknown").unwrap_or("Unknown")
+                                } else {
+                                    from_video_lbl
+                                };
+                                let btn = ui.add_enabled(vid_ready && tagged, egui::Button::new(label));
                                 if btn.clicked() {
-                                    if extra.video_ycbcr_matrix.trim().is_empty() {
-                                        "None".clone_into(&mut d.ycbcr_matrix);
-                                    } else {
-                                        d.ycbcr_matrix.clone_from(&extra.video_ycbcr_matrix);
-                                    }
+                                    d.ycbcr_matrix.clone_from(&extra.video_ycbcr_matrix);
                                 }
                                 clip_offscreen_scroll_a11y(ui, &btn);
                             });

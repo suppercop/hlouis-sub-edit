@@ -271,7 +271,7 @@ pub trait VideoProvider {
     }
 
     /// Source `FFmpeg` (`AVColorSpace`, `AVColorRange`) before RGB conversion.
-    /// A provider without source tags falls back to coded-size inference.
+    /// Missing tags are never permission to change the ASS color matrix.
     fn source_color_tags(&self) -> Option<(i32, i32)> {
         None
     }
@@ -874,6 +874,10 @@ impl DummyVideoProvider {
 }
 
 impl VideoProvider for DummyVideoProvider {
+    fn source_color_tags(&self) -> Option<(i32, i32)> {
+        // The synthetic provider explicitly advertises BT.709 limited.
+        Some((1, 1))
+    }
     fn width(&self) -> u32 {
         self.width
     }
@@ -1106,6 +1110,10 @@ impl ConfiguredDummyVideoProvider {
 }
 
 impl VideoProvider for ConfiguredDummyVideoProvider {
+    fn source_color_tags(&self) -> Option<(i32, i32)> {
+        // The synthetic provider explicitly advertises BT.709 limited.
+        Some((1, 1))
+    }
     fn width(&self) -> u32 {
         self.config.width
     }

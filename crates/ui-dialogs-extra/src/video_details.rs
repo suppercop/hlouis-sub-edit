@@ -58,6 +58,16 @@ impl Default for VideoDetailsInfo {
 }
 
 impl VideoDetailsInfo {
+    /// An empty target means "no conversion"; the literal ASS value "None"
+    /// is an explicit author choice and must not stand for missing video tags.
+    #[must_use]
+    pub const fn ass_matrix_target(&self) -> &'static str {
+        match self.ycbcr_matrix {
+            YCbCrMatrix::None => "",
+            known => known.as_str(),
+        }
+    }
+
     /// Infers the standard ITU-R YCbCr matrix from video dimensions (`>= 720p` -> `TV.709`, else `TV.601`).
     #[must_use]
     pub const fn infer_matrix_from_dimensions(width: u32, height: u32) -> YCbCrMatrix {
@@ -186,7 +196,10 @@ fn paint_video_details_core_group(
     let length_buf = format_length_label(info, catalog);
     let actual_matrix = non_empty_or(&info.actual_color_matrix, info.ycbcr_matrix.as_str());
     let forced_matrix = non_empty_or(&info.forced_color_matrix, actual_matrix);
-    let actual_range = non_empty_or(&info.actual_color_range, "Limited");
+    let actual_range = non_empty_or(
+        &info.actual_color_range,
+        catalog.get("dlg-video-color-unknown").unwrap_or("Unknown"),
+    );
     let forced_range = non_empty_or(&info.forced_color_range, actual_range);
     let decoder = non_empty_or(&info.decoder_name, "N/A");
 

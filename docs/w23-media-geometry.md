@@ -18,9 +18,11 @@
   for the presenter's stretch. Do **not** multiply ASS coordinates again.
   Video Details shows coded -> upright display if the two differ.
 * The stream matrix and range must describe the source, before RGB
-  conversion. Prefer tagged values representable by ASS. When the matrix is
-  absent, retain the existing coded-size fallback. Do not infer the matrix
-  from the SAR-normalized dimensions.
+  conversion. Both tags must be present and representable by ASS. Unknown
+  matrix or range and unsupported spaces are not conversion targets. Do
+  not infer either from dimensions. Keep the original header and colors
+  unless the user explicitly picks a matrix. Details may show an individual
+  known component; the combined video matrix is Unknown if either is missing.
 
 ## Decoder regression (opt-in, headless)
 
@@ -34,17 +36,23 @@ ffmpeg -f lavfi -i color=gray:s=720x576:r=25:d=0.4 -vf setsar=64/45 -pix_fmt yuv
 ffmpeg -display_rotation 90 -i sar64x45.mp4 -c copy sar64x45-rot90.mp4
 ffmpeg -display_rotation 270 -i sar64x45.mp4 -c copy sar64x45-rot270.mp4
 ffmpeg -f lavfi -i color=gray:s=1280x720:r=25:d=0.4 -pix_fmt yuvj420p -color_range pc -colorspace smpte170m -c:v libx264 square-hd-601-pc.mp4
+ffmpeg -f lavfi -i color=gray:s=320x180:r=25:d=0.4 -vf setparams=range=unspecified -pix_fmt yuv420p -c:v rawvideo -color_range unknown untagged-rawvideo.mkv
+ffmpeg -f lavfi -i color=gray:s=320x180:r=25:d=0.4 -vf setparams=range=unspecified -pix_fmt yuv420p -c:v rawvideo -color_range unknown -colorspace bt709 matrix-only-rawvideo.mkv
+ffmpeg -f lavfi -i color=gray:s=320x180:r=25:d=0.4 -pix_fmt yuv420p -c:v ffv1 -color_range tv range-only.mkv
+ffmpeg -f lavfi -i color=gray:s=320x180:r=25:d=0.4 -pix_fmt yuv420p -c:v ffv1 -color_range tv -colorspace bt2020nc unsupported.mkv
 ~~~
 
 From the workspace with the native runtime on PATH:
 
 ~~~sh
-cargo test --locked -p app-native --lib w23_sar_source_tags -- --ignored
+cargo test --locked -p app-native --lib w23_sar -- --include-ignored
 ~~~
 
 The test opens each clip through Quick, BestSource and FFMS2 and supplies
 only the first VideoReady metadata to the host. No later rotation event or
 GPU preview is needed. The expected ASS matrices are TV.709 (anamorphic
 SD) and PC.601 (square HD); tagged RGB/BT.2020 should not propose a bogus
-conversion to one of the supported ASS families. Unknown range retains the
-limited-range default.
+conversion to one of the supported ASS families.
+For the four incomplete/unsupported controls the test exercises automatic
+resample, explicit resample and update-header-only. All must retain PC.709
+and the event color while changing only the intended geometry.

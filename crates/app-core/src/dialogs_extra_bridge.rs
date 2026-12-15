@@ -74,25 +74,38 @@ fn non_empty_owned(primary: String, fallback: &str) -> String {
     }
 }
 
-/// ASS only has four matrix families. RGB, BT.2020 and other explicitly
-/// unsupported spaces must not be relabelled from frame size.
-fn source_matrix(tags: Option<(i32, i32)>, width: u32, height: u32) -> YCbCrMatrix {
-    let (space, range) = tags.unwrap_or((2, 0));
-    let full = range == 2;
-    let limited = match space {
-        1 => YCbCrMatrix::Tv709,
-        2 => VideoDetailsInfo::infer_matrix_from_dimensions(width, height),
-        4 => YCbCrMatrix::TvFcc,
-        5 | 6 => YCbCrMatrix::Tv601,
-        7 => YCbCrMatrix::Tv240m,
+/// Only a supported matrix AND a tagged range identify an ASS conversion.
+/// In particular, an absent range is not permission to assume limited.
+fn source_matrix(tags: Option<(i32, i32)>) -> YCbCrMatrix {
+    match tags {
+        Some((1, 1)) => YCbCrMatrix::Tv709,
+        Some((1, 2)) => YCbCrMatrix::Pc709,
+        Some((4, 1)) => YCbCrMatrix::TvFcc,
+        Some((4, 2)) => YCbCrMatrix::PcFcc,
+        Some((5 | 6, 1)) => YCbCrMatrix::Tv601,
+        Some((5 | 6, 2)) => YCbCrMatrix::Pc601,
+        Some((7, 1)) => YCbCrMatrix::Tv240m,
+        Some((7, 2)) => YCbCrMatrix::Pc240m,
         _ => YCbCrMatrix::None,
-    };
-    match (limited, full) {
-        (YCbCrMatrix::Tv709, true) => YCbCrMatrix::Pc709,
-        (YCbCrMatrix::Tv601, true) => YCbCrMatrix::Pc601,
-        (YCbCrMatrix::TvFcc, true) => YCbCrMatrix::PcFcc,
-        (YCbCrMatrix::Tv240m, true) => YCbCrMatrix::Pc240m,
-        _ => limited,
+    }
+}
+
+fn source_matrix_label(
+    tags: Option<(i32, i32)>,
+    label: String,
+    unknown: &str,
+    matrix: YCbCrMatrix,
+) -> String {
+    match tags {
+        None | Some((2, _)) => unknown.to_owned(),
+        _ => non_empty_owned(
+            label,
+            if matrix == YCbCrMatrix::None {
+                unknown
+            } else {
+                matrix.as_str()
+            },
+        ),
     }
 }
 
@@ -131,17 +144,26 @@ pub fn sync_video_details_from_provider(app: &mut EditorApp) {
         },
         |p| p.display().to_string(),
     );
-    let matrix = source_matrix(app.video.source_color_tags(), w, h);
+    let tags = app.video.source_color_tags();
+    let matrix = source_matrix(tags);
     let props = script_props::ScriptProperties::from_script(app.shell.doc.script());
     let tech = app.video.technical_details().unwrap_or_default();
     let codec_name = resolve_track_codec(app, tech.codec_name);
-    let actual_color_matrix = non_empty_owned(tech.actual_color_matrix, matrix.as_str());
+    let unknown = cat.get("dlg-video-color-unknown").unwrap_or("Unknown");
+    let actual_color_matrix = source_matrix_label(tags, tech.actual_color_matrix, unknown, matrix);
     let forced_color_matrix = props
         .ycbcr_matrix
         .filter(|m| *m != YCbCrMatrix::None)
         .map_or_else(|| actual_color_matrix.clone(), |m| m.as_str().to_owned());
     let limited_label = cat.get("dlg-vdetails-range-limited").unwrap_or("Limited");
-    let actual_color_range = non_empty_owned(tech.actual_color_range, limited_label);
+    let actual_color_range = match tags {
+        Some((_, 1)) => limited_label.to_owned(),
+        Some((_, 2)) => cat
+            .get("dlg-vdetails-range-full")
+            .unwrap_or("Full")
+            .to_owned(),
+        _ => unknown.to_owned(),
+    };
     let forced_color_range = actual_color_range.clone();
     let default_decoder = if app.video.needs_host_subtitle_compositing() {
         cat.get("dlg-vdetails-decoder-dummy")
@@ -156,7 +178,11 @@ pub fn sync_video_details_from_provider(app: &mut EditorApp) {
     };
     let na_label = cat.get("dlg-vdetails-na").unwrap_or("N/A");
     let pixel_format = non_empty_owned(tech.pixel_format, na_label);
-    let default_primaries = format!("ITU-R ({})", matrix.as_str());
+    let default_primaries = if matrix == YCbCrMatrix::None {
+        unknown.to_owned()
+    } else {
+        format!("ITU-R ({})", matrix.as_str())
+    };
     let color_primaries_transfer =
         non_empty_owned(tech.color_primaries_transfer, &default_primaries);
     let (hdr_key, hdr_fallback) = match app.shell.settings.video.hdr_mode {
@@ -879,20 +905,22 @@ mod tests {
 
     #[test]
     fn w23_sar_source_matrix_tags_override_size_and_preserve_unknowns() {
-        for (tags, width, height, expected) in [
-            (Some((1, 1)), 720, 576, YCbCrMatrix::Tv709),
-            (Some((1, 2)), 720, 576, YCbCrMatrix::Pc709),
-            (Some((5, 2)), 1280, 720, YCbCrMatrix::Pc601),
-            (Some((6, 1)), 1920, 1080, YCbCrMatrix::Tv601),
-            (Some((4, 1)), 720, 480, YCbCrMatrix::TvFcc),
-            (Some((7, 2)), 1920, 1080, YCbCrMatrix::Pc240m),
-            (Some((9, 1)), 3840, 2160, YCbCrMatrix::None),
-            (Some((0, 2)), 1920, 1080, YCbCrMatrix::None),
-            (Some((2, 2)), 1920, 1080, YCbCrMatrix::Pc709),
-            (Some((2, 0)), 720, 576, YCbCrMatrix::Tv601),
-            (None, 1280, 720, YCbCrMatrix::Tv709),
+        for (tags, expected) in [
+            (Some((1, 1)), YCbCrMatrix::Tv709),
+            (Some((1, 2)), YCbCrMatrix::Pc709),
+            (Some((5, 2)), YCbCrMatrix::Pc601),
+            (Some((6, 1)), YCbCrMatrix::Tv601),
+            (Some((4, 1)), YCbCrMatrix::TvFcc),
+            (Some((7, 2)), YCbCrMatrix::Pc240m),
+            (Some((9, 1)), YCbCrMatrix::None),
+            (Some((0, 2)), YCbCrMatrix::None),
+            (Some((2, 2)), YCbCrMatrix::None),
+            (Some((2, 0)), YCbCrMatrix::None),
+            (Some((1, 0)), YCbCrMatrix::None),
+            (Some((5, 3)), YCbCrMatrix::None),
+            (None, YCbCrMatrix::None),
         ] {
-            assert_eq!(source_matrix(tags, width, height), expected);
+            assert_eq!(source_matrix(tags), expected);
         }
     }
 

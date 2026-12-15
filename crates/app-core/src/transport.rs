@@ -810,6 +810,7 @@ impl EditorApp {
         let (w, h) = self.video_script_dimensions();
         self.shell.video_details.display_size = Some((w, h));
         let matrix = self.shell.video_details.ycbcr_matrix;
+        let target = self.shell.video_details.ass_matrix_target();
         match self.shell.dialogs.open {
             Some(ActiveDialog::MismatchPrompt) => {
                 self.shell.ycbcr_mismatch.video_res = format!("{w}x{h}");
@@ -819,13 +820,13 @@ impl EditorApp {
                 let props = &mut self.shell.dialogs.properties_extra;
                 props.video_width = w;
                 props.video_height = h;
-                matrix.as_str().clone_into(&mut props.video_ycbcr_matrix);
+                target.clone_into(&mut props.video_ycbcr_matrix);
             }
             Some(ActiveDialog::Resample) => {
                 let re = &mut self.shell.dialogs.resample_extra;
                 re.video_width = w;
                 re.video_height = h;
-                matrix.as_str().clone_into(&mut re.video_ycbcr_matrix);
+                target.clone_into(&mut re.video_ycbcr_matrix);
             }
             _ => {}
         }

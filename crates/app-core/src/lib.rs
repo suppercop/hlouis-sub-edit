@@ -4859,6 +4859,12 @@ impl EditorApp {
                     self.apply_align_to_video(seed_x, seed_y, opts, None)?;
                 }
             }
+            "video/ycbcr_check" if self.shell.video_details.ass_matrix_target().is_empty() => {
+                self.notify_cat(
+                    "status-video-color-unknown",
+                    "Video matrix or range unknown. Script colors unchanged.",
+                );
+            }
             "video/ycbcr_check" => {
                 match dialogs_extra_bridge::check_ycbcr_mismatch_for_current_video(self) {
                     script_props::YCbCrMismatchDecision::NoAction => {

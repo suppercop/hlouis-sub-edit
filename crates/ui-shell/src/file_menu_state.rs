@@ -542,8 +542,7 @@ impl AppShell {
             self.dialogs.properties_extra.video_width = vw;
             self.dialogs.properties_extra.video_height = vh;
             self.video_details
-                .ycbcr_matrix
-                .as_str()
+                .ass_matrix_target()
                 .clone_into(&mut self.dialogs.properties_extra.video_ycbcr_matrix);
             // Keep allocation reuse across dialog opens.
         } else {

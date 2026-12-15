@@ -2571,10 +2571,10 @@ impl VideoProvider for NativeVideo {
                 _ => "",
             }
             .to_owned(),
-            actual_color_range: if self.source.color_range == 2 {
-                "Full"
-            } else {
-                "Limited"
+            actual_color_range: match self.source.color_range {
+                1 => "Limited",
+                2 => "Full",
+                _ => "",
             }
             .to_owned(),
             color_primaries_transfer: String::new(),
@@ -2910,6 +2910,22 @@ mod tests {
         }
     }
 
+    fn color_fixture_decoders(path: &Path) -> [Box<dyn media::VideoProvider>; 3] {
+        let opts = media::BestSourceOptions {
+            track: -1,
+            threads: 1,
+            cache: media::IndexCache::Disabled,
+        };
+        [
+            Box::new(media::QuickVideo::open(path, -1, 1).unwrap()),
+            Box::new(media::BestSourceProvider::open(path, &opts).unwrap()),
+            Box::new(
+                media::FfmsVideo::open_with_progress(path, &AtomicBool::new(false), |_, _| {})
+                    .unwrap(),
+            ),
+        ]
+    }
+
     // FFmpeg fixture recipe: docs/w23-media-geometry.md. Use only the first
     // VideoReady (no separate rotation event) to cover split delivery across polls.
     #[test]
@@ -2922,24 +2938,11 @@ mod tests {
             ("sar64x45-rot270.mp4", 90, "576x1024", "TV.709"),
             ("square-hd-601-pc.mp4", 0, "1280x720", "PC.601"),
         ];
-        let opts = media::BestSourceOptions {
-            track: -1,
-            threads: 1,
-            cache: media::IndexCache::Disabled,
-        };
         let mut failures = Vec::new();
         let tmp = tempfile::tempdir().unwrap();
         for (name, deg, size, matrix) in cases {
             let path = dir.join(name);
-            let decoders: [Box<dyn media::VideoProvider>; 3] = [
-                Box::new(media::QuickVideo::open(&path, -1, 1).unwrap()),
-                Box::new(media::BestSourceProvider::open(&path, &opts).unwrap()),
-                Box::new(
-                    media::FfmsVideo::open_with_progress(&path, &AtomicBool::new(false), |_, _| {})
-                        .unwrap(),
-                ),
-            ];
-            for decoder in decoders {
+            for decoder in color_fixture_decoders(&path) {
                 let mut provider = NativeVideo::open(
                     &tmp.path().join("placeholder.mkv"),
                     &egui::Context::default(),
@@ -2978,6 +2981,81 @@ mod tests {
                         "{name} {:?}: stream={metadata_deg} first={rotation} {} {} expected {deg} {size} {matrix}",
                         decoder.kind(),prompt.video_res,prompt.video_matrix.as_str()
                     ));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    #[ignore = "set W23_SAR_FIXTURES to the generated color controls"]
+    fn w23_sar_unknown_color_never_rewrites_script_on_video_routes() {
+        let dir = std::path::PathBuf::from(std::env::var_os("W23_SAR_FIXTURES").unwrap());
+        let tmp = tempfile::tempdir().unwrap();
+        let mut failures = Vec::new();
+        for name in [
+            "untagged-rawvideo.mkv",
+            "matrix-only-rawvideo.mkv",
+            "range-only.mkv",
+            "unsupported.mkv",
+        ] {
+            let path = dir.join(name);
+            for decoder in color_fixture_decoders(&path) {
+                let info = decoder.info();
+                for command in [
+                    "dialog/mismatch/resample",
+                    "dialog/mismatch/header_only",
+                    "auto",
+                ] {
+                    let mut provider = NativeVideo::open(
+                        &tmp.path().join("placeholder.mkv"),
+                        &egui::Context::default(),
+                        String::new(),
+                        Arc::default(),
+                    )
+                    .unwrap();
+                    provider.adopt(info).unwrap();
+                    let raw = "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\nYCbCr Matrix: PC.709\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\\pos(240,120)\\1c&H123456&}probe\n";
+                    let mut app =
+                        app_core::EditorApp::new_without_demo_media(ass_core::parse_ass(raw).value);
+                    app.shell.settings.video.check_script_res =
+                        if command == "auto" { 3 } else { 1 };
+                    app.attach_video_provider(Box::new(provider), Some(path.clone()));
+                    app.shell.sync_resample_extra_from_doc();
+                    let details = &app.shell.video_details;
+                    let unknown = app.shell.catalog.get("dlg-video-color-unknown").unwrap();
+                    if info.source.color_range == 0 {
+                        assert_eq!(details.actual_color_range, unknown);
+                    }
+                    if info.source.colorspace == 2 {
+                        assert_eq!(details.actual_color_matrix, unknown);
+                    }
+                    let resample_matrix =
+                        app.shell.dialogs.resample_extra.video_ycbcr_matrix.clone();
+                    if command != "auto" {
+                        app.execute_command(command).unwrap();
+                    }
+                    let script = app.shell.doc.script();
+                    let props = script.script_info().unwrap();
+                    let text = script.events().next().unwrap().text();
+                    let expected = if command == "dialog/mismatch/header_only" {
+                        r"\pos(240,120)"
+                    } else {
+                        r"\pos(40,20)"
+                    };
+                    assert_eq!(props.get("PlayResX"), Some("320"));
+                    assert_eq!(props.get("PlayResY"), Some("180"));
+                    assert!(text.contains(expected), "{text}");
+                    let matrix = props.get("YCbCr Matrix");
+                    if matrix != Some("PC.709")
+                        || !text.contains("&H123456&")
+                        || !resample_matrix.is_empty()
+                    {
+                        failures.push(format!(
+                            "{name} {:?} {:?} {command} matrix={matrix:?} offered={resample_matrix:?} event={text}",
+                            decoder.kind(),info.source
+                        ));
+                    }
                 }
             }
         }

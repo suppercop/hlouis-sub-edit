@@ -127,8 +127,7 @@ fn sync_properties_video_info(app: &mut EditorApp) {
         app.shell.dialogs.properties_extra.video_height = vh;
         app.shell
             .video_details
-            .ycbcr_matrix
-            .as_str()
+            .ass_matrix_target()
             .clone_into(&mut app.shell.dialogs.properties_extra.video_ycbcr_matrix);
     } else {
         app.shell.dialogs.properties_extra.video_width = 0;

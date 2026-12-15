@@ -970,6 +970,13 @@ pub(crate) fn show_resample_dialog(
                     if let Some(m) = next_dst {
                         d.ycbcr_matrix = Some(m.to_owned());
                     }
+                    if re.video_loaded && re.video_ycbcr_matrix.is_empty() {
+                        ui.label(
+                            catalog
+                                .get("dlg-video-matrix-unknown")
+                                .unwrap_or("Video: Unknown"),
+                        );
+                    }
                 });
             },
         );
