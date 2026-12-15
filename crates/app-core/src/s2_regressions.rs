@@ -20,6 +20,7 @@ impl Clock for ManualClock {
 struct ProviderTrace {
     queued: Arc<Mutex<Vec<MediaEvent>>>,
     requested: Arc<Mutex<Vec<u32>>>,
+    presented: Arc<Mutex<Option<u32>>>,
 }
 
 impl ProviderTrace {
@@ -29,6 +30,10 @@ impl ProviderTrace {
 
     fn requested(&self) -> Vec<u32> {
         self.requested.lock().expect("requests lock").clone()
+    }
+
+    fn present(&self, frame: u32) {
+        *self.presented.lock().expect("presented lock") = Some(frame);
     }
 }
 
@@ -81,6 +86,11 @@ impl VideoProvider for SpyVideo {
     }
     fn set_subtitles_with_epoch(&mut self, ass_text: String, _epoch: u64) {
         self.pushed.lock().expect("lock").push(ass_text);
+    }
+    fn presented_frame(&self) -> Option<u32> {
+        self.trace
+            .as_ref()
+            .and_then(|trace| *trace.presented.lock().expect("presented lock"))
     }
     fn request_frame(&mut self, frame: u32) {
         if let Some(trace) = self.trace.as_ref() {
@@ -388,6 +398,47 @@ fn w23_linked_playhead_survives_stale_native_refinement_in_same_poll() {
         t.app.media_post_show(&t.ctx, &ManualClock);
         assert_eq!(trace.requested().last(), Some(&RESTORED_FRAME));
     }
+}
+
+#[test]
+fn w23_linked_playhead_waits_for_presentation_and_then_accepts_fresh_refinement() {
+    let (mut t, trace) = linked_playhead_trace();
+    trace.queue(MediaEvent::VideoReady(meta()));
+    poll_without_line_autoscroll(&mut t);
+    assert_eq!(trace.requested().last(), Some(&RESTORED_FRAME));
+
+    // Sending the seek does not mean the backend has presented it: a delayed packet
+    // position must not roll it back in the next poll either.
+    trace.queue(MediaEvent::VideoRefined {
+        meta: refinement(25, 900),
+        position: Some((0, 0)),
+        verified: false,
+    });
+    poll_without_line_autoscroll(&mut t);
+    assert_eq!(t.frame(), RESTORED_FRAME);
+    assert_eq!(trace.requested().last(), Some(&RESTORED_FRAME));
+
+    // After the provider confirms the requested image, normal mapping takes over.
+    trace.present(RESTORED_FRAME);
+    let pts = t
+        .app
+        .shell
+        .playback
+        .as_ref()
+        .expect("playback")
+        .current_time_ms();
+    let exact = refinement(30, 800);
+    let mapped = exact
+        .timecodes
+        .time_ms_to_frame(pts, keyframes::TimeType::Exact);
+    assert_ne!(mapped, RESTORED_FRAME);
+    trace.queue(MediaEvent::VideoRefined {
+        meta: exact,
+        position: Some((pts, mapped)),
+        verified: true,
+    });
+    poll_without_line_autoscroll(&mut t);
+    assert_eq!(t.frame(), mapped, "acknowledged restores must retire");
 }
 
 #[test]

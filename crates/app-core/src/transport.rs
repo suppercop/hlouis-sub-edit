@@ -57,6 +57,13 @@ struct ActiveLinePlayback {
     end_ms: i64,
 }
 
+/// The authored seek may still be in transit when the backend refines a provisional timeline.
+#[derive(Clone, Copy)]
+struct StartupProjectSeek {
+    authored_frame: u32,
+    applied_position: (i64, u32),
+}
+
 /// Per-session transport bookkeeping (what was last pushed to the providers).
 #[allow(clippy::struct_excessive_bools)]
 pub struct TransportState {
@@ -158,6 +165,7 @@ pub struct TransportState {
     /// Set when a saved video position was just applied while the active line is still unsynced:
     /// the next active-line sync must not seek the video back to that line.
     pub(crate) keep_restored_video_pos: bool,
+    startup_project_seek: Option<StartupProjectSeek>,
     /// Tracked launcher threads for `File -> New Window` (`I-11`).
     pub(crate) new_window_launchers: Vec<WindowLauncherHandle>,
 }
@@ -229,6 +237,7 @@ impl Default for TransportState {
             pending_project_video_zoom: None,
             pending_project_video_target: None,
             keep_restored_video_pos: false,
+            startup_project_seek: None,
             new_window_launchers: Vec::new(),
         }
     }
@@ -296,6 +305,10 @@ pub(crate) struct PendingVideoTrackRestore {
 }
 
 impl TransportState {
+    pub(crate) fn clear_startup_project_seek(&mut self) {
+        self.startup_project_seek = None;
+    }
+
     /// Forces the next frame to re-push the script and re-request the displayed frame.
     pub fn invalidate(&mut self) {
         self.video_gen = self.video_gen.wrapping_add(1);
@@ -464,6 +477,7 @@ impl EditorApp {
         self.video
             .set_deinterlace_mode(self.shell.settings.video.deinterlace_mode);
         self.video_path = Some(path.to_path_buf());
+        self.transport.clear_startup_project_seek();
         self.transport.video_opened_for_document = Some(self.shell.doc.instance_id());
         self.pending_remembered_video = None;
         self.transport.pending_sidecars = crate::linked_inputs::Sidecars::default();
@@ -723,6 +737,7 @@ impl EditorApp {
         self.shell.video_tracks = tracks;
         self.shell.active_video_track = Some(stream_index);
         self.transport.pending_track_restore = Some(restore);
+        self.transport.clear_startup_project_seek();
         self.transport.invalidate();
         let label = self
             .shell
@@ -751,6 +766,7 @@ impl EditorApp {
         crate::sign_tracker_host::reset_for_video_change(self);
         self.video = Box::new(provider);
         self.video_path = None;
+        self.transport.clear_startup_project_seek();
         self.transport.video_opened_for_document = None;
         self.shell.file_menu.video_path_loaded = false;
         self.shell.file_menu.video_has_subtitles = false;
@@ -1350,12 +1366,11 @@ impl EditorApp {
     }
 
     fn apply_refined_meta(&mut self, meta: &VideoMeta, position: Option<(i64, u32)>) {
+        self.drop_superseded_startup_project_seek();
         let kfs = self.timeline_keyframes(&meta.keyframes);
         let Some(pb) = self.shell.playback.as_mut() else {
             return;
         };
-        let (pts_ms, frame) =
-            position.unwrap_or_else(|| (pb.current_time_ms(), pb.current_frame()));
         let effective_tc = if self.shell.timecodes_path.is_some() {
             self.shell
                 .loaded_timecodes
@@ -1365,6 +1380,13 @@ impl EditorApp {
             self.shell.loaded_timecodes = Some(meta.timecodes.clone());
             meta.timecodes.clone()
         };
+        let restored = self.transport.startup_project_seek.map(|seek| {
+            let frame = seek.authored_frame.min(meta.frame_count.saturating_sub(1));
+            (effective_tc.frame_to_time_ms(frame, TimeType::Exact), frame)
+        });
+        let (pts_ms, frame) = restored
+            .or(position)
+            .unwrap_or_else(|| (pb.current_time_ms(), pb.current_frame()));
         self.shell.loaded_keyframes.clone_from(&kfs);
         pb.replace_timeline(effective_tc, meta.frame_count, kfs.clone(), pts_ms, frame);
         self.shell.editbox.invalidate_cache();
@@ -1375,7 +1397,11 @@ impl EditorApp {
         let tc = self.active_video_timecodes();
         self.refresh_markers(&kfs, &tc);
         crate::dialogs_extra_bridge::sync_video_details_from_provider(self);
-        if !self.video.presented_frame_exact(cur_frame) {
+        if let Some(ref mut seek) = self.transport.startup_project_seek {
+            seek.applied_position = (cur_ms, cur_frame);
+            // A request against the provisional timeline may have been clamped or remapped.
+            self.transport.requested_frame = None;
+        } else if !self.video.presented_frame_exact(cur_frame) {
             self.transport.requested_frame = None;
         }
         self.transport.last_snippet_frame_cs = None;
@@ -1865,6 +1891,18 @@ impl EditorApp {
     /// Per-frame work before the UI is laid out: drain provider events and feed the audio master
     /// clock into the playback controller.
     pub fn media_pre_show(&mut self, clock: &dyn Clock) {
+        self.drop_superseded_startup_project_seek();
+        // Only retire against a frame presented before this batch. Packet/ExactReady can be
+        // in the same poll as a Frame event and describe an older worker position.
+        if self.transport.startup_project_seek.is_some_and(|seek| {
+            let frame = seek.authored_frame;
+            seek.applied_position.1 == frame
+                && self.transport.requested_frame == Some(frame)
+                && self.video.presented_frame() == Some(frame)
+                && self.video.presented_frame_exact(frame)
+        }) {
+            self.transport.clear_startup_project_seek();
+        }
         let mut events = Vec::new();
         self.video.poll(&mut events);
         if let Some(a) = self.audio.as_mut() {
@@ -2360,7 +2398,16 @@ impl EditorApp {
 
     /// Called right after a saved project video position was applied: when the active line has not
     /// been synced to the transport yet, the next sync must not seek the video away from that position.
-    pub(crate) fn arm_keep_restored_video_pos(&mut self) {
+    pub(crate) fn arm_keep_restored_video_pos(&mut self, authored_frame: u32) {
+        self.transport.startup_project_seek = self
+            .shell
+            .playback
+            .as_ref()
+            .filter(|pb| !pb.is_playing())
+            .map(|pb| StartupProjectSeek {
+                authored_frame,
+                applied_position: (pb.current_time_ms(), pb.current_frame()),
+            });
         let active_idx = self.shell.doc.active_line();
         let active_sid = active_idx.and_then(|idx| {
             self.shell
@@ -2372,6 +2419,17 @@ impl EditorApp {
         });
         self.transport.keep_restored_video_pos = active_idx != self.transport.last_active_line
             || active_sid != self.transport.last_active_line_id;
+    }
+
+    fn drop_superseded_startup_project_seek(&mut self) {
+        if self.transport.startup_project_seek.is_some_and(|seek| {
+            !self.shell.playback.as_ref().is_some_and(|pb| {
+                !pb.is_playing()
+                    && (pb.current_time_ms(), pb.current_frame()) == seek.applied_position
+            })
+        }) {
+            self.transport.clear_startup_project_seek();
+        }
     }
 
     /// Synchronizes both `transport.last_active_line` and `transport.last_active_line_id` so
@@ -2572,6 +2630,7 @@ impl EditorApp {
         self.stage1_timeline = None;
         self.pending_reconcile = None;
         self.video_path = None;
+        self.transport.clear_startup_project_seek();
         self.transport.video_opened_for_document = None;
         self.shell.file_menu.video_path_loaded = false;
         self.shell.file_menu.video_has_subtitles = false;

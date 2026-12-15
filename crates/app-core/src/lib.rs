@@ -1983,6 +1983,7 @@ impl EditorApp {
     // The prompt and view belong to the outgoing main document, not to the video provider.
     // A fresh ASS open stages its own view later, after the document has been installed.
     fn clear_pending_project_video(&mut self) {
+        self.transport.clear_startup_project_seek();
         self.pending_remembered_video = None;
         self.transport.pending_sidecars = linked_inputs::Sidecars::default();
         self.transport.pending_project_video_pos = None;
@@ -7572,6 +7573,7 @@ impl EditorApp {
         self.video = video;
         self.sync_frame_cache_budget();
         self.video_path = video_path;
+        self.transport.clear_startup_project_seek();
         self.transport.video_opened_for_document = self
             .video_path
             .as_ref()

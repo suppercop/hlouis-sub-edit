@@ -677,7 +677,7 @@ pub(crate) fn apply_project_video_view(
         pb.seek_frame(frame.min(total_frames.saturating_sub(1)));
         let ms = pb.current_time_ms();
         app.shell.set_video_marker_for_current_frame(ms);
-        app.arm_keep_restored_video_pos();
+        app.arm_keep_restored_video_pos(frame);
     }
     if let Some(pct) = zoom
         && pct.is_finite()
