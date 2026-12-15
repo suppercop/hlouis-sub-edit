@@ -1664,15 +1664,12 @@ impl EditorApp {
                 .and_then(|p| p.to_str());
             project::rebase_project_links_for_save(&mut links, old_dir, new_dir);
         }
-        // The open video's view and its file are written together (after the rebase, so the new link
-        // is not rebased twice); with no video open the existing link/position/zoom stay untouched.
+        // The view belongs to the video written beside it. Do not let a video carried over from
+        // a previous subtitle replace this document's authored video or its saved view.
         if let Some(video) = self.video_path.as_deref()
             && video.is_absolute()
             && let Some(pb) = self.shell.playback.as_ref()
         {
-            links.video_position = Some(pb.current_frame());
-            links.video_zoom_percent = (self.shell.video.zoom_mode == ui_video::ZoomMode::Fixed)
-                .then(|| f64::from(self.shell.video.zoom_tenths) / 1000.0);
             let script_dir = new_dir.or_else(|| {
                 self.current_path
                     .as_deref()
@@ -1686,11 +1683,23 @@ impl EditorApp {
                 ),
                 _ => false,
             };
-            if !keep_existing && let Some(vs) = video.to_str() {
-                links.video_file = Some(script_dir.map_or_else(
-                    || vs.to_owned(),
-                    |dir| project::make_relative_to_script(dir, vs),
-                ));
+            let opened_for_this_doc =
+                self.transport.video_opened_for_document == Some(self.shell.doc.instance_id());
+            let has_authored_link = links
+                .video_file
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            if keep_existing || opened_for_this_doc || !has_authored_link {
+                links.video_position = Some(pb.current_frame());
+                links.video_zoom_percent = (self.shell.video.zoom_mode
+                    == ui_video::ZoomMode::Fixed)
+                    .then(|| f64::from(self.shell.video.zoom_tenths) / 1000.0);
+                if !keep_existing && let Some(vs) = video.to_str() {
+                    links.video_file = Some(script_dir.map_or_else(
+                        || vs.to_owned(),
+                        |dir| project::make_relative_to_script(dir, vs),
+                    ));
+                }
             }
         }
         project::patch_project_garbage(self.shell.doc.script(), &links)
@@ -7556,6 +7565,10 @@ impl EditorApp {
         self.video = video;
         self.sync_frame_cache_budget();
         self.video_path = video_path;
+        self.transport.video_opened_for_document = self
+            .video_path
+            .as_ref()
+            .map(|_| self.shell.doc.instance_id());
         let tc = self.video.timecodes().clone();
         let frame_count = self.video.frame_count();
         let kfs = if self.shell.keyframes_path.is_some() {

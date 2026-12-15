@@ -143,6 +143,9 @@ pub struct TransportState {
     pub(crate) cached_frame_bounds: Option<CachedFrameBounds>,
     /// Tracks whether playback/audio was active before a video seekbar drag started (`#94`).
     pub(crate) seek_drag_resume: bool,
+    /// Subtitle document active when the current file-backed video was opened. An inherited
+    /// video can remain visible without taking ownership of the next document's authored link.
+    pub(crate) video_opened_for_document: Option<u64>,
     /// Extra links awaiting the same decision as the project video.
     pub(crate) pending_sidecars: crate::linked_inputs::Sidecars,
     /// Pending `[Aegisub Project Garbage]` `Video Position` frame restored when `save_ui_state_in_script` is enabled.
@@ -220,6 +223,7 @@ impl Default for TransportState {
             vad_scan_pending_key: None,
             cached_frame_bounds: None,
             seek_drag_resume: false,
+            video_opened_for_document: None,
             pending_sidecars: crate::linked_inputs::Sidecars::default(),
             pending_project_video_pos: None,
             pending_project_video_zoom: None,
@@ -460,6 +464,7 @@ impl EditorApp {
         self.video
             .set_deinterlace_mode(self.shell.settings.video.deinterlace_mode);
         self.video_path = Some(path.to_path_buf());
+        self.transport.video_opened_for_document = Some(self.shell.doc.instance_id());
         self.pending_remembered_video = None;
         self.transport.pending_sidecars = crate::linked_inputs::Sidecars::default();
         self.shell.file_menu.video_path_loaded = true;
@@ -746,6 +751,7 @@ impl EditorApp {
         crate::sign_tracker_host::reset_for_video_change(self);
         self.video = Box::new(provider);
         self.video_path = None;
+        self.transport.video_opened_for_document = None;
         self.shell.file_menu.video_path_loaded = false;
         self.shell.file_menu.video_has_subtitles = false;
         self.transport.video_sub_probe_rx = None;
@@ -2566,6 +2572,7 @@ impl EditorApp {
         self.stage1_timeline = None;
         self.pending_reconcile = None;
         self.video_path = None;
+        self.transport.video_opened_for_document = None;
         self.shell.file_menu.video_path_loaded = false;
         self.shell.file_menu.video_has_subtitles = false;
         self.transport.video_sub_probe_rx = None;
