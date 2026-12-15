@@ -625,6 +625,77 @@ fn dialogue_timing_controller_and_snap_index_wired_through_shell_show() {
 }
 
 #[test]
+fn snap_index_tracks_replaced_document_at_same_revision_with_kept_media() {
+    let make_script = |peer_start_cs| {
+        let mut script = ScriptFile::new_default();
+        let events = script.ensure_events_section_mut();
+        events.insert_event(
+            0,
+            AssEvent::dialogue(AssTime::from_cs(100), AssTime::from_cs(200), "Active"),
+        );
+        events.insert_event(
+            1,
+            AssEvent::dialogue(
+                AssTime::from_cs(peer_start_cs),
+                AssTime::from_cs(peer_start_cs + 45),
+                "Peer",
+            ),
+        );
+        script
+    };
+    let mut shell = AppShell::new(make_script(300));
+    let timecodes = Timecodes::from_cfr(25, 1).expect("CFR media");
+    let keyframe_ms = timecodes.frame_to_time_ms(105, keyframes::TimeType::Start);
+    shell.attach_video(timecodes, 250, vec![105], 16, 9);
+    shell.attach_audio(10_000, TimelineMarkerIndex::default());
+
+    let snap = |shell: &AppShell, ms| {
+        shell.snap_index.snap_excluding(
+            ms,
+            25,
+            None,
+            &TimingControllerConfig::default(),
+            false,
+            Some(0),
+        )
+    };
+    shell.ensure_snap_index();
+    assert_eq!(
+        snap(&shell, 3_005).source,
+        Some(timing_controller::SnapSource::LineBoundary)
+    );
+    assert_eq!(snap(&shell, 3_005).snapped_ms, 3_000);
+    assert_eq!(snap(&shell, 5_005).source, None);
+
+    let media_epoch = shell.snap_index_epoch;
+    let replacement = DocumentController::new(make_script(500));
+    assert_ne!(shell.doc.instance_id(), replacement.instance_id());
+    assert_eq!(
+        shell.doc.non_text_revision(),
+        replacement.non_text_revision()
+    );
+    // As in a normal subtitle open with no new linked inputs, replace only the document.
+    shell.install_doc(replacement);
+    assert_eq!(shell.snap_index_epoch, media_epoch);
+    shell.ensure_snap_index();
+    assert_eq!(
+        snap(&shell, keyframe_ms + 5).source,
+        Some(timing_controller::SnapSource::Keyframe)
+    );
+    assert_eq!(snap(&shell, keyframe_ms + 5).snapped_ms, keyframe_ms);
+    assert_eq!(
+        snap(&shell, 3_005).source,
+        None,
+        "must not snap to the old peer"
+    );
+    assert_eq!(
+        snap(&shell, 5_005).source,
+        Some(timing_controller::SnapSource::LineBoundary)
+    );
+    assert_eq!(snap(&shell, 5_005).snapped_ms, 5_000);
+}
+
+#[test]
 fn quick_timing_batch_never_commits_an_invisible_ass_row() {
     let times = |shell: &AppShell| {
         shell

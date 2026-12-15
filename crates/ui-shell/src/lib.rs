@@ -339,7 +339,7 @@ pub struct AppShell {
     last_video_marker_key: Option<(u32, u64)>,
     last_video_marker_pb_key: Option<(u32, u64)>,
     pub snap_index: SnapIndex,
-    snap_index_key: Option<(u64, u64, usize, bool)>,
+    snap_index_key: Option<(u64, u64, u64, usize, bool)>,
     snap_index_epoch: u64,
     pub karaoke: Option<ui_audio::KaraokeTimingController>,
     karaoke_sync_key: Option<(usize, u64, u32, u32)>,
@@ -1522,10 +1522,11 @@ impl AppShell {
         self.last_video_marker_key = None;
     }
 
-    /// Lazily rebuilds [`Self::snap_index`] only when the script's non-text revision, keyframes,
+    /// Lazily rebuilds the snap index when the document, its non-text revision, keyframes,
     /// or timecodes change.
     pub fn ensure_snap_index(&mut self) {
         let key = (
+            self.doc.instance_id(),
             self.doc.non_text_revision(),
             self.snap_index_epoch,
             self.loaded_keyframes.len(),
