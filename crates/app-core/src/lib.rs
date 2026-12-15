@@ -16,6 +16,7 @@ pub mod media;
 pub mod mkv_host;
 pub mod owner_defaults;
 pub mod reconcile;
+mod recovery_draft;
 pub mod scene_detection;
 pub mod second_sub_bridge;
 mod sign_tracker_host;
@@ -61,6 +62,7 @@ use media::{
 use mkv_import::{TrackPickerModel, import_tracks_with_warnings_cancellable, srt_text_to_ass_into};
 use mkv_subs::list_tracks_cancellable;
 use playback::Clock;
+use recovery_draft::{DraftStamp, RecoveryDraft};
 use settings::{AppSettings, LinkedFilesMode};
 pub use sign_tracker_host::wait_for_sign_tracker_job;
 use std::collections::{BTreeSet, VecDeque};
@@ -92,6 +94,7 @@ pub(crate) struct AutosaveSliceState {
     event_ordinal: usize,
     line_idx: usize,
     buf: String,
+    draft: Option<Box<RecoveryDraft>>,
 }
 
 impl AutosaveSliceState {
@@ -102,6 +105,7 @@ impl AutosaveSliceState {
         self.event_ordinal = 0;
         self.line_idx = 0;
         self.buf.clear();
+        self.draft = None;
     }
 }
 
@@ -244,6 +248,8 @@ pub(crate) struct TrackedAutosaveJob {
     pub(crate) is_second: bool,
     pub(crate) commit_id: u64,
     pub(crate) cancelled: bool,
+    doc_id: Option<u64>,
+    draft: Option<DraftStamp>,
 }
 
 /// Catalog key of the status shown when a close request is refused by an open dialog.
@@ -260,6 +266,7 @@ pub struct EditorApp {
     pub autosave_cfg: AutosaveConfig,
     autosave_worker: Option<AutosaveWorker>,
     autosave_worker_dir: Option<PathBuf>,
+    protected_autosave_draft: [Option<DraftStamp>; 2],
     autosave_in_flight: usize,
     autosave_stale_cancellations: usize,
     autosave_enqueued_commit: Option<u64>,
@@ -719,6 +726,7 @@ impl EditorApp {
             autosave_cfg,
             autosave_worker: None,
             autosave_worker_dir: None,
+            protected_autosave_draft: [None; 2],
             autosave_in_flight: 0,
             autosave_stale_cancellations: 0,
             autosave_enqueued_commit: None,
@@ -828,6 +836,7 @@ impl EditorApp {
             autosave_cfg,
             autosave_worker: None,
             autosave_worker_dir: None,
+            protected_autosave_draft: [None; 2],
             autosave_in_flight: 0,
             autosave_stale_cancellations: 0,
             autosave_enqueued_commit: None,
@@ -1767,8 +1776,10 @@ impl EditorApp {
         }
         let interval_ns = self.shell.autosave_interval_ns;
         let backoff_rem = self.autosave_backoff_until_ns.saturating_sub(now_ns);
-        let main_rem = (self.shell.doc.is_autosave_dirty()
-            && self.autosave_enqueued_commit != Some(self.shell.doc.commit_id()))
+        let main_rem = (!self.has_active_main_autosave_job()
+            && ((self.shell.doc.is_autosave_dirty()
+                && self.autosave_enqueued_commit != Some(self.shell.doc.commit_id()))
+                || self.recovery_draft_changed(false)))
         .then(|| {
             let due_rem = if on_every_change {
                 if self.shell.last_autosave_ns == 0 {
@@ -1786,8 +1797,10 @@ impl EditorApp {
             .second_sub
             .as_ref()
             .filter(|s| {
-                second_sub_bridge::second_sub_has_unsaved_changes(s)
-                    && s.autosave_enqueued_commit != Some(s.doc.commit_id())
+                !self.has_active_second_autosave_job()
+                    && ((second_sub_bridge::second_sub_has_unsaved_changes(s)
+                        && s.autosave_enqueued_commit != Some(s.doc.commit_id()))
+                        || self.recovery_draft_changed(true))
             })
             .map(|_| {
                 let due_rem = if on_every_change {
@@ -1825,8 +1838,11 @@ impl EditorApp {
         self.autosave_cfg.max_age_days = auto.max_age_days;
         self.autosave_cfg.max_keep = auto.keep_count.max(1);
         let desired_dir = self.autosave_cfg.autosave_dir.clone();
-        if self.autosave_worker.is_none() || self.autosave_worker_dir.as_ref() != Some(&desired_dir)
-        {
+        let directory_changed = self.autosave_worker_dir.as_ref() != Some(&desired_dir);
+        if directory_changed {
+            self.protected_autosave_draft = [None; 2];
+        }
+        if self.autosave_worker.is_none() || directory_changed {
             if let Some(old_worker) = self.autosave_worker.take() {
                 old_worker.cancel();
                 let _ = std::thread::Builder::new()
@@ -1859,6 +1875,7 @@ impl EditorApp {
     }
 
     pub(crate) fn cancel_pending_autosaves(&mut self) {
+        self.protected_autosave_draft = [None; 2];
         self.autosave_slice.cancel();
         self.autosave_stale_cancellations = self
             .autosave_stale_cancellations
@@ -1906,6 +1923,7 @@ impl EditorApp {
     }
 
     pub(crate) fn cancel_pending_main_autosaves(&mut self) {
+        self.protected_autosave_draft[0] = None;
         self.autosave_slice.cancel();
         let stem = self.current_autosave_stem();
         if let Some(ref worker) = self.autosave_worker {
@@ -1927,6 +1945,7 @@ impl EditorApp {
     }
 
     pub(crate) fn cancel_pending_second_autosaves(&mut self) {
+        self.protected_autosave_draft[1] = None;
         let stem = self.second_sub_session_lock.as_ref().map_or_else(
             || {
                 let sec_path = self.second_sub.as_ref().and_then(|s| s.path.as_deref());
@@ -2119,7 +2138,13 @@ impl EditorApp {
         enq: autosave::EnqueuedAutosaveJob,
         is_second: bool,
         commit: u64,
+        draft: Option<DraftStamp>,
     ) {
+        let doc_id = if is_second {
+            self.second_sub.as_ref().map(|sec| sec.doc.instance_id())
+        } else {
+            Some(self.shell.doc.instance_id())
+        };
         if let Some(old_id) = enq.superseded_job_id
             && let Some(old_job) = self.autosave_jobs.remove(&old_id)
         {
@@ -2143,6 +2168,8 @@ impl EditorApp {
                 is_second,
                 commit_id: commit,
                 cancelled: false,
+                doc_id,
+                draft,
             },
         );
         self.autosave_in_flight = self.autosave_in_flight.saturating_add(1);
@@ -2198,12 +2225,18 @@ impl EditorApp {
             Ok(path) => {
                 if job.is_second {
                     if let Some(ref mut sec) = self.second_sub
-                        && sec.doc.commit_id() == job.commit_id
+                        && Some(sec.doc.instance_id()) == job.doc_id
                     {
-                        sec.doc.mark_autosaved();
+                        self.protected_autosave_draft[1] = job.draft;
+                        if sec.doc.commit_id() == job.commit_id {
+                            sec.doc.mark_autosaved();
+                        }
                     }
-                } else if self.shell.doc.commit_id() == job.commit_id {
-                    self.shell.doc.mark_autosaved();
+                } else if Some(self.shell.doc.instance_id()) == job.doc_id {
+                    self.protected_autosave_draft[0] = job.draft;
+                    if self.shell.doc.commit_id() == job.commit_id {
+                        self.shell.doc.mark_autosaved();
+                    }
                 }
                 Ok(Some(path))
             }
@@ -2286,20 +2319,37 @@ impl EditorApp {
         format!("{stem}.p{}-0", std::process::id())
     }
 
-    fn enqueue_autosave_snapshot(
+    pub(crate) fn enqueue_autosave_snapshot(
         &mut self,
         stem: String,
         snap: ScriptFile,
         commit: u64,
         last_autosave_ns: u64,
+        is_second: bool,
+        draft: Option<RecoveryDraft>,
     ) -> Result<(), AppError> {
+        let stamp = draft.as_ref().map(|d| d.stamp);
         let enq = self
             .ensure_autosave_worker()?
-            .enqueue_snapshot_tracked(stem, move || ass_core::serialize_ass_bytes(&snap))
+            .enqueue_snapshot_tracked(stem, move || {
+                let snap = if let Some(draft) = draft {
+                    draft.apply(snap)
+                } else {
+                    snap
+                };
+                ass_core::serialize_ass_bytes(&snap)
+            })
             .map_err(|e| AppError::Autosave(e.to_string()))?;
-        self.autosave_enqueued_commit = Some(commit);
-        self.record_enqueued_autosave_job(enq, false, commit);
-        self.shell.last_autosave_ns = last_autosave_ns;
+        self.record_enqueued_autosave_job(enq, is_second, commit, stamp);
+        if is_second {
+            self.second_sub_last_autosave_ns = last_autosave_ns;
+            if let Some(ref mut sec) = self.second_sub {
+                sec.autosave_enqueued_commit = Some(commit);
+            }
+        } else {
+            self.shell.last_autosave_ns = last_autosave_ns;
+            self.autosave_enqueued_commit = Some(commit);
+        }
         Ok(())
     }
 
@@ -2309,13 +2359,23 @@ impl EditorApp {
         bytes: Vec<u8>,
         commit: u64,
         last_autosave_ns: u64,
+        draft: Option<Box<RecoveryDraft>>,
     ) -> Result<(), AppError> {
-        let enq = self
-            .ensure_autosave_worker()?
-            .enqueue_bytes_tracked(stem, bytes)
-            .map_err(|e| AppError::Autosave(e.to_string()))?;
+        let stamp = draft.as_ref().map(|d| d.stamp);
+        let worker = self.ensure_autosave_worker()?;
+        let enq = if let Some(draft) = draft {
+            // Keep the existing large-script UI slicing. Only the worker decodes our
+            // serialized snapshot and layers the copied UI drafts over it when needed.
+            worker.enqueue_snapshot_tracked(stem, move || {
+                let (parsed, _) = ass_core::parse_ass_bytes(&bytes);
+                ass_core::serialize_ass_bytes(&draft.apply(parsed.value))
+            })
+        } else {
+            worker.enqueue_bytes_tracked(stem, bytes)
+        }
+        .map_err(|e| AppError::Autosave(e.to_string()))?;
         self.autosave_enqueued_commit = Some(commit);
-        self.record_enqueued_autosave_job(enq, false, commit);
+        self.record_enqueued_autosave_job(enq, false, commit, stamp);
         self.shell.last_autosave_ns = last_autosave_ns;
         Ok(())
     }
@@ -2328,6 +2388,7 @@ impl EditorApp {
         if self.session_lock.is_none() {
             self.acquire_session_lock_inner(false);
         }
+        let draft = self.capture_recovery_draft(false);
         let script = self.shell.doc.script();
         let mut events_idx = None;
         let mut events_sec_count = 0usize;
@@ -2356,10 +2417,11 @@ impl EditorApp {
                     now_ns,
                 },
             );
+            self.autosave_slice.draft = draft.map(Box::new);
             return Ok(true);
         }
         let snap = self.shell.doc.snapshot_script_with_pending_amend();
-        self.enqueue_autosave_snapshot(stem, snap, commit, now_ns)?;
+        self.enqueue_autosave_snapshot(stem, snap, commit, now_ns, false, draft)?;
         Ok(false)
     }
 
@@ -2470,7 +2532,8 @@ impl EditorApp {
         slice.next_entry_idx = 0;
         slice.event_ordinal = 0;
         slice.line_idx = 0;
-        self.enqueue_autosave_bytes(stem, bytes, slice_commit, now_ns.max(started_ns))
+        let draft = slice.draft.take();
+        self.enqueue_autosave_bytes(stem, bytes, slice_commit, now_ns.max(started_ns), draft)
     }
 
     /// Polls the autosave interval, drains completed off-thread snapshots, and enqueues a new
@@ -2514,14 +2577,13 @@ impl EditorApp {
             if first_err.is_none()
                 && !self.autosave_slice.active
                 && !self.has_active_main_autosave_job()
-                && self.shell.should_autosave(now_ns)
+                && self.shell.autosave_clock_due(now_ns)
+                && ((self.shell.doc.is_autosave_dirty()
+                    && self.autosave_enqueued_commit != Some(self.shell.doc.commit_id()))
+                    || self.recovery_draft_changed(false))
+                && let Err(err) = self.advance_autosave_slice(now_ns)
             {
-                let commit = self.shell.doc.commit_id();
-                if self.autosave_enqueued_commit != Some(commit)
-                    && let Err(err) = self.advance_autosave_slice(now_ns)
-                {
-                    first_err = Some(err);
-                }
+                first_err = Some(err);
             }
             if first_err.is_none()
                 && let Err(err) = second_sub_bridge::poll_second_sub_autosave(self, now_ns)
@@ -3170,77 +3232,24 @@ impl EditorApp {
     fn crash_recovery_snapshots_with_drafts(
         &self,
     ) -> (Option<ass_core::ScriptFile>, Option<ass_core::ScriptFile>) {
-        let kara_dirty = self
-            .shell
-            .karaoke
-            .as_ref()
-            .is_some_and(ui_audio::KaraokeTimingController::is_dirty);
-        let time_dirty = self.shell.editbox.has_pending_time_edit();
-        let target_is_second = second_sub_bridge::edit_target_is_second(self);
-        let main_time_dirty = time_dirty && !target_is_second;
-        // Same timecodes the live commit uses: loaded external timecodes first, then the video's.
-        let tc = if time_dirty {
-            self.shell.loaded_timecodes.as_ref().or_else(|| {
-                self.shell
-                    .playback
-                    .as_ref()
-                    .map(playback::PlaybackController::timecodes)
-            })
-        } else {
-            None
+        let snapshot = |doc: &DocumentController, draft: Option<RecoveryDraft>| {
+            let snap = doc.snapshot_script_with_pending_amend();
+            if let Some(draft) = draft {
+                draft.apply(snap)
+            } else {
+                snap
+            }
         };
+        let main = &self.shell.doc;
+        let main_draft = self.capture_recovery_draft(false);
+        let main_snap =
+            (main.is_dirty() || main.amended_text_line().is_some() || main_draft.is_some())
+                .then(|| snapshot(main, main_draft));
 
-        let main_dirty = self.shell.doc.is_dirty()
-            || self.shell.doc.amended_text_line().is_some()
-            || kara_dirty
-            || main_time_dirty;
-        let main_snap = main_dirty.then(|| {
-            let snap = self.shell.doc.snapshot_script_with_pending_amend();
-            if !main_time_dirty && !kara_dirty {
-                return snap;
-            }
-            let mut tmp_doc = document::DocumentController::new(snap);
-            // A time edit applies to every selected line, as it does in the live document.
-            tmp_doc.set_selection(self.shell.doc.active_line(), self.shell.doc.selection());
-            if main_time_dirty {
-                let mut tmp_eb = self.shell.editbox.clone();
-                let _ = tmp_eb.commit_pending_time_field(&mut tmp_doc, tc);
-            }
-            if kara_dirty
-                && let Some(ref kara) = self.shell.karaoke
-                && let Some(orig_text) = tmp_doc
-                    .effective_event_text(kara.line_index())
-                    .map(str::to_owned)
-            {
-                let mut tmp_kara = kara.clone();
-                if let Some(cmd) = tmp_kara.commit(&orig_text) {
-                    let ct = if matches!(cmd, EditCommand::ModifyEventText { .. }) {
-                        CommitType::TEXT
-                    } else {
-                        CommitType::TEXT.union(CommitType::TIMES)
-                    };
-                    let _ = tmp_doc.commit("crash recovery karaoke", cmd, ct);
-                }
-            }
-            tmp_doc.into_script()
-        });
-
-        let second_time_dirty = time_dirty && target_is_second;
         let second_snap = self.second_sub.as_ref().and_then(|sec| {
-            let dirty = sec.has_unsaved_changes()
-                || sec.doc.amended_text_line().is_some()
-                || second_time_dirty;
-            dirty.then(|| {
-                let snap = sec.doc.snapshot_script_with_pending_amend();
-                if !second_time_dirty {
-                    return snap;
-                }
-                let mut tmp_doc = document::DocumentController::new(snap);
-                tmp_doc.set_selection(sec.doc.active_line(), sec.doc.selection());
-                let mut tmp_eb = self.shell.editbox.clone();
-                let _ = tmp_eb.commit_pending_time_field(&mut tmp_doc, tc);
-                tmp_doc.into_script()
-            })
+            let draft = self.capture_recovery_draft(true);
+            (sec.has_unsaved_changes() || sec.doc.amended_text_line().is_some() || draft.is_some())
+                .then(|| snapshot(&sec.doc, draft))
         });
 
         (main_snap, second_snap)
@@ -11669,10 +11678,10 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
             assert!(t0.elapsed().as_secs() < 10, "worker must start");
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        app.enqueue_autosave_bytes("doc".to_owned(), b"v1".to_vec(), 1, 0)
+        app.enqueue_autosave_bytes("doc".to_owned(), b"v1".to_vec(), 1, 0, None)
             .expect("v1");
         app.cancel_pending_autosaves();
-        app.enqueue_autosave_bytes("doc".to_owned(), b"v2".to_vec(), 2, 0)
+        app.enqueue_autosave_bytes("doc".to_owned(), b"v2".to_vec(), 2, 0, None)
             .expect("v2");
         assert_eq!(app.autosave_in_flight, 1);
         gate.store(true, Ordering::Release);
@@ -11697,7 +11706,7 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
             .expect("worker")
             .enqueue_snapshot_tracked("doc", || panic!("test: snapshot panics"))
             .expect("enqueue");
-        app.record_enqueued_autosave_job(enq, false, 1);
+        app.record_enqueued_autosave_job(enq, false, 1, None);
         let t0 = std::time::Instant::now();
         let mut reported = false;
         while !reported && t0.elapsed().as_secs() < 5 {
@@ -11707,7 +11716,7 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
         assert!(reported, "a dead worker must be reported");
         assert_eq!(app.autosave_in_flight, 0);
         assert!(app.autosave_worker.is_none());
-        app.enqueue_autosave_bytes("doc".to_owned(), b"after".to_vec(), 3, 0)
+        app.enqueue_autosave_bytes("doc".to_owned(), b"after".to_vec(), 3, 0, None)
             .expect("fresh worker");
         assert!(app.flush_autosave().expect("flush").is_some());
 
@@ -11716,7 +11725,7 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
             .expect("worker")
             .enqueue_bytes_tracked("second", b"sec".to_vec())
             .expect("second");
-        app.record_enqueued_autosave_job(enq, true, 9);
+        app.record_enqueued_autosave_job(enq, true, 9, None);
         app.save_as(&dir.path().join("main.ass"))
             .expect("save main");
         assert!(

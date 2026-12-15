@@ -669,31 +669,26 @@ pub(crate) fn poll_second_sub_autosave(app: &mut EditorApp, now_ns: u64) -> Resu
         .second_sub_session_lock
         .as_ref()
         .map(|l| l.autosave_stem().to_owned());
+    let draft_changed = app.recovery_draft_changed(true);
     let (cid, stem, snap) = {
         let Some(ref sec) = app.second_sub else {
             return Ok(false);
         };
-        if !second_sub_has_unsaved_changes(sec) {
+        if sec.mode != SecondSubMode::Editable
+            || (!draft_changed
+                && (!second_sub_has_unsaved_changes(sec)
+                    || sec.autosave_enqueued_commit == Some(sec.doc.commit_id())))
+        {
             return Ok(false);
         }
         let cid = sec.doc.commit_id();
-        if sec.autosave_enqueued_commit == Some(cid) {
-            return Ok(false);
-        }
         let stem = locked_stem
             .unwrap_or_else(|| second_sub_autosave_stem(sec.path.as_deref(), untitled_seq));
         let snap = sec.doc.snapshot_script_with_pending_amend();
         (cid, stem, snap)
     };
-    let enq = app
-        .ensure_autosave_worker()?
-        .enqueue_snapshot_tracked(stem, move || ass_core::serialize_ass_bytes(&snap))
-        .map_err(|e| AppError::Autosave(e.to_string()))?;
-    app.record_enqueued_autosave_job(enq, true, cid);
-    app.second_sub_last_autosave_ns = now_ns;
-    if let Some(ref mut sec) = app.second_sub {
-        sec.autosave_enqueued_commit = Some(cid);
-    }
+    let draft = app.capture_recovery_draft(true);
+    app.enqueue_autosave_snapshot(stem, snap, cid, now_ns, true, draft)?;
     Ok(true)
 }
 

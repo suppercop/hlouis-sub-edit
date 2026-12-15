@@ -2465,8 +2465,14 @@ impl AppShell {
     #[inline]
     #[must_use]
     pub fn should_autosave(&self, now_ns: u64) -> bool {
+        self.doc.is_autosave_dirty() && self.autosave_clock_due(now_ns)
+    }
+
+    /// Timer policy shared by committed edits and buffered recovery drafts.
+    #[must_use]
+    pub fn autosave_clock_due(&self, now_ns: u64) -> bool {
         let auto = &self.applied_settings().autosave;
-        if !auto.enabled || !self.doc.is_autosave_dirty() {
+        if !auto.enabled {
             return false;
         }
         if auto.on_every_change {

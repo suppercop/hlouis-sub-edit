@@ -425,6 +425,7 @@ pub struct DocumentController {
     descs: VecDeque<DescEntry>,
     desc_cursor: usize,
     selection: Vec<usize>,
+    selection_revision: u64,
     path: Option<PathBuf>,
     encoding: String,
     detected_encoding: String,
@@ -475,6 +476,7 @@ impl DocumentController {
             descs: VecDeque::with_capacity(64),
             desc_cursor: 0,
             selection,
+            selection_revision: 0,
             path: None,
             encoding: "UTF-8".to_owned(),
             detected_encoding: "UTF-8".to_owned(),
@@ -567,6 +569,12 @@ impl DocumentController {
         &self.selection
     }
 
+    /// Changes when a different set of rows can receive a pending editor draft.
+    #[must_use]
+    pub const fn selection_revision(&self) -> u64 {
+        self.selection_revision
+    }
+
     fn clamp_selection(&mut self) {
         let count = self
             .script
@@ -634,6 +642,7 @@ impl DocumentController {
         } else {
             self.active_line = None;
         }
+        self.selection_revision = self.selection_revision.wrapping_add(1);
         self.notify(CommitType::SELECTION, false);
     }
 
@@ -678,6 +687,7 @@ impl DocumentController {
                 self.selection.sort_unstable();
             }
         }
+        self.selection_revision = self.selection_revision.wrapping_add(1);
         self.notify(CommitType::SELECTION, false);
     }
 

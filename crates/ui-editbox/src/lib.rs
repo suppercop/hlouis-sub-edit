@@ -802,6 +802,46 @@ impl EditBoxState {
     }
 }
 
+/// Owned input for applying a pending field edit to a disposable document on any thread.
+pub struct PendingRecoveryFields {
+    active_line: Option<usize>,
+    frame_mode: bool,
+    field: Option<TimeFieldKind>,
+    baseline: Option<(AssTime, AssTime)>,
+    time_text: [String; 3],
+    pending_clears: [bool; 4],
+    cached_event: Option<AssEvent>,
+}
+
+impl PendingRecoveryFields {
+    /// Uses the same parsing, clamping and multi-row semantics as confirming the live edit.
+    pub fn commit(self, doc: &mut DocumentController, timecodes: Option<&Timecodes>) {
+        let [start_buf, end_buf, dur_buf] = self.time_text;
+        let [clear_layer, clear_left, clear_right, clear_vertical] = self.pending_clears;
+        let mut state = EditBoxState {
+            active_line: self.active_line,
+            frame_mode: self.frame_mode,
+            dirty_time_field: self.field,
+            focus_baseline_times: self.baseline,
+            start_buf,
+            end_buf,
+            dur_buf,
+            layer_edited_since_focus: clear_layer,
+            margin_l_edited_since_focus: clear_left,
+            margin_r_edited_since_focus: clear_right,
+            margin_v_edited_since_focus: clear_vertical,
+            cached_event: self.cached_event,
+            ..EditBoxState::default()
+        };
+        // The input to a numeric clear is an empty field. Non-pending fields have edited=false.
+        state.layer_buf.clear();
+        state.margin_l_buf.clear();
+        state.margin_r_buf.clear();
+        state.margin_v_buf.clear();
+        let _ = state.commit_pending_time_field(doc, timecodes);
+    }
+}
+
 impl Default for EditBoxState {
     fn default() -> Self {
         Self {
@@ -1199,6 +1239,63 @@ impl EditBoxState {
             || pending_zero(self.margin_l_buf.as_str(), self.margin_l_edited_since_focus)
             || pending_zero(self.margin_r_buf.as_str(), self.margin_r_edited_since_focus)
             || pending_zero(self.margin_v_buf.as_str(), self.margin_v_edited_since_focus)
+    }
+
+    /// Allocation-free identity of the buffered field values used for a recovery snapshot.
+    #[must_use]
+    pub fn pending_recovery_field_key(&self, timecodes: Option<&Timecodes>) -> Option<u64> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+
+        if !self.has_pending_time_edit() {
+            return None;
+        }
+        let mut h = DefaultHasher::new();
+        self.active_line.hash(&mut h);
+        self.pending_recovery_numeric_clears().hash(&mut h);
+        if let Some(field) = self.dirty_time_field {
+            std::mem::discriminant(&field).hash(&mut h);
+            match field {
+                TimeFieldKind::Start => &self.start_buf,
+                TimeFieldKind::End => &self.end_buf,
+                TimeFieldKind::Duration => &self.dur_buf,
+            }
+            .hash(&mut h);
+            self.frame_mode.hash(&mut h);
+            if self.frame_mode {
+                timecodes_sig(timecodes).hash(&mut h);
+            }
+            self.focus_baseline_times
+                .map(|(start, end)| (start.as_cs(), end.as_cs()))
+                .hash(&mut h);
+        }
+        Some(h.finish())
+    }
+
+    /// Copies values, not native dialogs, rendering caches, or editor focus state.
+    #[must_use]
+    pub fn capture_pending_recovery_fields(&self) -> Option<PendingRecoveryFields> {
+        self.has_pending_time_edit().then(|| PendingRecoveryFields {
+            active_line: self.active_line,
+            frame_mode: self.frame_mode,
+            field: self.dirty_time_field,
+            baseline: self.focus_baseline_times,
+            time_text: [
+                self.start_buf.clone(),
+                self.end_buf.clone(),
+                self.dur_buf.clone(),
+            ],
+            pending_clears: self.pending_recovery_numeric_clears(),
+            cached_event: self.cached_event.clone(),
+        })
+    }
+
+    fn pending_recovery_numeric_clears(&self) -> [bool; 4] {
+        [
+            pending_zero(&self.layer_buf, self.layer_edited_since_focus),
+            pending_zero(&self.margin_l_buf, self.margin_l_edited_since_focus),
+            pending_zero(&self.margin_r_buf, self.margin_r_edited_since_focus),
+            pending_zero(&self.margin_v_buf, self.margin_v_edited_since_focus),
+        ]
     }
 
     fn commit_pending_numeric_clears(&mut self, doc: &mut DocumentController, idx: usize) -> bool {

@@ -13,7 +13,10 @@
 use ass_core::{AssEvent, AssTime, EditCommand, EventTimeChange, KaraokeKind};
 use ass_tools::karaoke::rebuild_karaoke_line_into;
 use ass_tools::{KaraokeSyllable, merge_syllables, parse_karaoke_syllables, split_syllable};
+use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
+
+static NEXT_DRAFT_REVISION: AtomicU64 = AtomicU64::new(1);
 
 /// Errors returned by `karaoke-timing`.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -53,7 +56,7 @@ pub struct KaraokeTimingController {
     active_syllable: usize,
     dragging_boundary: Option<usize>,
     last_snap_idx: usize,
-    dirty: bool,
+    draft_revision: u64,
 }
 
 #[inline]
@@ -188,7 +191,7 @@ impl KaraokeTimingController {
             active_syllable: 0,
             dragging_boundary: None,
             last_snap_idx: 0,
-            dirty: false,
+            draft_revision: 0,
         };
         ctrl.rebuild_boundaries();
         ctrl
@@ -321,7 +324,7 @@ impl KaraokeTimingController {
             }
         }
 
-        self.dirty = true;
+        self.draft_revision = NEXT_DRAFT_REVISION.fetch_add(1, Ordering::Relaxed);
         Some(final_ms)
     }
 
@@ -402,7 +405,7 @@ impl KaraokeTimingController {
                 self.boundaries_ms[j] = t;
             }
         }
-        self.dirty = true;
+        self.draft_revision = NEXT_DRAFT_REVISION.fetch_add(1, Ordering::Relaxed);
         Some(final_ms)
     }
 
@@ -548,7 +551,7 @@ impl KaraokeTimingController {
         if self.active_syllable > index {
             self.active_syllable += 1;
         }
-        self.dirty = true;
+        self.draft_revision = NEXT_DRAFT_REVISION.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -664,7 +667,7 @@ impl KaraokeTimingController {
         } else {
             fix_join_duration_and_boundaries_cold(self, start_index, end_ms, old_span_ms);
         }
-        self.dirty = true;
+        self.draft_revision = NEXT_DRAFT_REVISION.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -718,7 +721,7 @@ impl KaraokeTimingController {
         }
         if changed {
             self.rebuild_boundaries();
-            self.dirty = true;
+            self.draft_revision = NEXT_DRAFT_REVISION.fetch_add(1, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -746,7 +749,7 @@ impl KaraokeTimingController {
         if !self.extradata_prefix.is_empty() {
             new_text.insert_str(0, &self.extradata_prefix);
         }
-        self.dirty = false;
+        self.draft_revision = 0;
 
         let final_end_ms = self
             .boundaries_ms
@@ -787,7 +790,17 @@ impl KaraokeTimingController {
     /// Whether uncommitted karaoke edits exist.
     #[must_use]
     pub const fn is_dirty(&self) -> bool {
-        self.dirty
+        self.draft_revision != 0
+    }
+
+    /// Identifies the actual uncommitted edit, including across controller replacement.
+    #[must_use]
+    pub const fn draft_revision(&self) -> Option<u64> {
+        if self.is_dirty() {
+            Some(self.draft_revision)
+        } else {
+            None
+        }
     }
 
     /// Event row index bound to this controller.
