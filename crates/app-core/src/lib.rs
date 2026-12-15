@@ -3042,7 +3042,8 @@ impl EditorApp {
     }
 
     /// Handles a window close request:
-    /// - With Auto Save on and a file path: saves dirty subtitle(s) directly without asking.
+    /// - With Auto Save on and a file path: saves dirty subtitle(s) directly, except that a
+    ///   secondary `WebVTT` overwrite always requires explicit confirmation.
     /// - With Auto Save on and an untitled dirty file: opens Save As (cancel aborts close).
     /// - With Auto Save off: opens the Save / Discard / Cancel prompt covering both main and
     ///   second subtitles so unsaved edits are never silently discarded.
@@ -3105,19 +3106,32 @@ impl EditorApp {
                 }
                 return false;
             }
-            if second_dirty && let Err(e) = self.save_second_subtitle() {
-                if matches!(e, AppError::UnmappableEncoding { .. }) {
-                    self.pending_lossy_continuation = Some(LossySaveContinuation::CloseWindow);
-                } else if self.notice.is_none() {
-                    let err_s = e.to_string();
-                    let msg = self.fmt_msg(
-                        "err-save-second-autosave-close-failed",
-                        &[("error", &err_s)],
-                        &format!("Auto-save second subtitle failed: {err_s}"),
-                    );
-                    self.notify_error(msg);
+            if second_dirty {
+                match self.save_second_subtitle_or_save_as() {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        if self.shell.file_menu.modal.is_some() {
+                            self.pending_non_ass_continuation =
+                                Some(LossySaveContinuation::CloseWindow);
+                        }
+                        return false;
+                    }
+                    Err(e) => {
+                        if matches!(e, AppError::UnmappableEncoding { .. }) {
+                            self.pending_lossy_continuation =
+                                Some(LossySaveContinuation::CloseWindow);
+                        } else if self.notice.is_none() {
+                            let err_s = e.to_string();
+                            let msg = self.fmt_msg(
+                                "err-save-second-autosave-close-failed",
+                                &[("error", &err_s)],
+                                &format!("Auto-save second subtitle failed: {err_s}"),
+                            );
+                            self.notify_error(msg);
+                        }
+                        return false;
+                    }
                 }
-                return false;
             }
             self.second_sub_close_prompt_open = false;
             self.flush_ui_state_save();
@@ -3192,6 +3206,7 @@ impl EditorApp {
             && menu.modal.is_none()
             && menu.confirmed_microdvd.is_none()
             && menu.confirmed_non_ass_save.is_none()
+            && menu.confirmed_second_vtt.is_none()
         {
             self.pending_non_ass_continuation = None;
             menu.pending_unsaved_action = None;
@@ -11778,6 +11793,222 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
         drop(harness);
         assert!(!app.second_sub_close_prompt_open);
         assert!(app.pending_second_sub_action.is_none());
+    }
+
+    const W23_VTT: &str = "WEBVTT\n\nsign-A\n00:00:01.000 --> 00:00:02.500 line:20% position:72% size:25% align:start\nBefore\n\nsign-B\n00:00:03.000 --> 00:00:04.500 align:end\nUntouched\n\n";
+
+    fn dirty_second_vtt(dir: &Path) -> (EditorApp, PathBuf) {
+        let path = dir.join("secondary.VTT");
+        fs::write(&path, W23_VTT).unwrap();
+        let mut app = w19_app(dir);
+        app.autosave_cfg.backup_dir = dir.join("backup");
+        app.open_second_subtitle(&path).unwrap();
+        app.set_second_subtitle_mode(second_sub::SecondSubMode::Editable);
+        app.set_second_subtitle_edit_target(second_sub::EditTarget::Second);
+        let sec = app.second_sub.as_mut().unwrap();
+        sec.doc.amend_text(0, "typing", "After").unwrap();
+        sec.autosave_enqueued_commit = Some(sec.doc.commit_id());
+        app.shell.file_menu.suppress_non_ass_save_notice = true;
+        (app, path)
+    }
+
+    fn assert_unsaved_vtt(app: &EditorApp, path: &Path) {
+        assert_eq!(fs::read_to_string(path).unwrap(), W23_VTT);
+        assert!(!app.close_confirmed);
+        let sec = app.second_sub.as_ref().unwrap();
+        assert_eq!(sec.path.as_deref(), Some(path));
+        assert!(sec.doc.is_dirty());
+        assert_eq!(sec.doc.effective_event_text(0), Some("After"));
+        assert_eq!(sec.autosave_enqueued_commit, Some(sec.doc.commit_id()));
+        let snapshot = app.crash_recovery_snapshots().1.unwrap();
+        assert_eq!(snapshot.events().next().unwrap().text(), "After");
+    }
+
+    #[test]
+    fn second_vtt_direct_save_never_skips_confirmation() {
+        for command in ["subtitle/second/save", "subtitle/save"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut app, path) = dirty_second_vtt(dir.path());
+            app.execute_command(command).unwrap();
+            assert_unsaved_vtt(&app, &path);
+            assert!(app.shell.file_menu.modal.is_some());
+        }
+    }
+
+    #[test]
+    fn second_vtt_save_on_close_must_defer_writing_and_closing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, path) = dirty_second_vtt(dir.path());
+        app.shell.settings.general.save_on_close = true;
+        assert!(
+            !app.request_close(),
+            "close was accepted before explicit confirmation"
+        );
+        assert_unsaved_vtt(&app, &path);
+        assert!(app.shell.file_menu.modal.is_some());
+    }
+
+    #[test]
+    fn second_vtt_explicit_save_as_still_warns_when_generic_notice_is_suppressed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, path) = dirty_second_vtt(dir.path());
+        let out = dir.path().join("chosen.vtt");
+        app.file_dialogs = Some(Box::new(W19SaveDialogs(VecDeque::from([out.clone()]))));
+        assert!(!file_menu::save_as_interactive(&mut app, true).unwrap());
+        assert!(!out.exists());
+        assert_unsaved_vtt(&app, &path);
+        assert!(app.shell.file_menu.modal.is_some());
+        second_vtt_click(&mut app, "Save VTT anyway");
+        assert_eq!(fs::read_to_string(&path).unwrap(), W23_VTT);
+        let saved = fs::read_to_string(&out).unwrap();
+        assert!(saved.contains("After") && saved.contains("Untouched"));
+        let sec = app.second_sub.as_ref().unwrap();
+        assert_eq!(sec.path.as_deref(), Some(out.as_path()));
+        assert!(!sec.doc.is_dirty());
+    }
+
+    #[test]
+    fn second_vtt_close_second_then_save_must_not_discard_the_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, path) = dirty_second_vtt(dir.path());
+        assert!(!app.request_close_second_subtitle());
+        w19_answer_second_prompt(&mut app, "Save");
+        assert_unsaved_vtt(&app, &path);
+        assert!(app.shell.file_menu.modal.is_some());
+        second_vtt_click(&mut app, "Cancel");
+        assert_unsaved_vtt(&app, &path);
+        assert!(!app.request_close_second_subtitle());
+        w19_answer_second_prompt(&mut app, "Save");
+        second_vtt_click(&mut app, "Save VTT anyway");
+        assert!(app.second_sub.is_none());
+        assert!(!app.close_confirmed);
+        assert!(fs::read_to_string(&path).unwrap().contains("After"));
+    }
+
+    #[test]
+    fn second_vtt_replaced_document_cannot_consume_stale_confirmation() {
+        use ui_shell::file_menu_state::{FileModal, SecondVttChoice};
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, path) = dirty_second_vtt(dir.path());
+        app.shell.settings.general.save_on_close = true;
+        assert!(!app.request_close());
+        let Some(FileModal::SecondVttSave { doc_id, dest }) = app.shell.file_menu.modal.take()
+        else {
+            panic!("expected a WebVTT review");
+        };
+        app.shell.file_menu.confirmed_second_vtt = Some((doc_id, dest, SecondVttChoice::WriteVtt));
+        let other = dir.path().join("replacement.ass");
+        fs::write(&other, W19_ASS).unwrap();
+        app.open_second_subtitle(&other).unwrap();
+        app.set_second_subtitle_mode(second_sub::SecondSubMode::Editable);
+        file_menu::run_file_menu_host_command(
+            &mut app,
+            "file/non_ass_save_confirmed",
+            &egui::Context::default(),
+        )
+        .unwrap();
+        assert!(!app.close_confirmed);
+        assert!(app.pending_non_ass_continuation.is_none());
+        assert_eq!(
+            app.second_sub.as_ref().unwrap().path.as_deref(),
+            Some(other.as_path())
+        );
+        assert_eq!(fs::read_to_string(path).unwrap(), W23_VTT);
+        assert_eq!(fs::read_to_string(other).unwrap(), W19_ASS);
+    }
+
+    fn second_vtt_click(app: &mut EditorApp, label: &str) {
+        use egui_kittest::kittest::Queryable as _;
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1120.0, 760.0))
+            .with_accessibility_check(false)
+            .build_ui(|ui| app.show(ui, &FallbackClock));
+        harness.run();
+        harness.get_by_label(label).click();
+        harness.run_steps(3);
+    }
+
+    #[test]
+    fn second_vtt_escape_cancels_window_close_and_later_confirmation_does_not_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, path) = dirty_second_vtt(dir.path());
+        app.shell.settings.general.save_on_close = true;
+        assert!(!app.request_close());
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1120.0, 760.0))
+            .with_accessibility_check(false)
+            .build_ui(|ui| app.show(ui, &FallbackClock));
+        harness.run();
+        harness.key_press(egui::Key::Enter);
+        harness.run_steps(2);
+        harness.key_press(egui::Key::Escape);
+        harness.run_steps(3);
+        drop(harness);
+        assert!(app.shell.file_menu.modal.is_none());
+        assert!(app.pending_non_ass_continuation.is_none());
+        assert_unsaved_vtt(&app, &path);
+        app.execute_command("subtitle/second/save").unwrap();
+        second_vtt_click(&mut app, "Save VTT anyway");
+        assert!(!app.close_confirmed);
+        let saved = fs::read_to_string(path).unwrap();
+        assert!(saved.contains("After") && saved.contains("Untouched"));
+        assert!(!saved.contains("sign-A") && !saved.contains("position:"));
+        let sec = app.second_sub.as_ref().unwrap();
+        assert!(!sec.doc.is_dirty());
+        assert!(sec.autosave_enqueued_commit.is_none());
+    }
+
+    #[test]
+    fn second_vtt_save_ass_picker_cancellation_or_non_ass_extension_aborts_exit() {
+        for bad_extension in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut app, path) = dirty_second_vtt(dir.path());
+            let files = if bad_extension {
+                VecDeque::from([path.clone()])
+            } else {
+                VecDeque::new()
+            };
+            app.file_dialogs = Some(Box::new(W19SaveDialogs(files)));
+            app.shell.settings.general.save_on_close = true;
+            assert!(!app.request_close());
+            second_vtt_click(&mut app, "Save As ASS…");
+            assert_unsaved_vtt(&app, &path);
+            assert!(app.pending_non_ass_continuation.is_none());
+        }
+    }
+
+    #[test]
+    fn second_vtt_save_ass_keeps_source_and_resumes_window_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, path) = dirty_second_vtt(dir.path());
+        let other = dir.path().join("edited.ass");
+        app.file_dialogs = Some(Box::new(W19SaveDialogs(VecDeque::from([other.clone()]))));
+        app.shell.settings.general.save_on_close = true;
+        app.shell.set_locale(i18n_catalog::Locale::Vi);
+        assert!(!app.request_close());
+        second_vtt_click(&mut app, "Lưu thành ASS…");
+        assert_eq!(fs::read_to_string(&path).unwrap(), W23_VTT);
+        let ass = fs::read_to_string(&other).unwrap();
+        assert!(ass.contains("[Events]") && ass.contains("After"));
+        let sec = app.second_sub.as_ref().unwrap();
+        assert_eq!(sec.path.as_deref(), Some(other.as_path()));
+        assert!(!sec.doc.is_dirty());
+        assert!(app.second_sub_session_lock.is_some());
+        assert!(app.close_confirmed);
+    }
+
+    #[test]
+    fn second_vtt_close_prompt_save_respects_cancel_without_autosave_on_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, path) = dirty_second_vtt(dir.path());
+        app.shell.settings.general.save_on_close = false;
+        assert!(!app.request_close());
+        assert!(app.close_prompt_open);
+        second_vtt_click(&mut app, "Save");
+        assert_unsaved_vtt(&app, &path);
+        second_vtt_click(&mut app, "Cancel");
+        assert_unsaved_vtt(&app, &path);
+        assert!(app.pending_non_ass_continuation.is_none());
     }
 
     #[test]

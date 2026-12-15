@@ -76,12 +76,23 @@ pub enum FileModal {
         path: PathBuf,
         encoding: Option<String>,
     },
+    SecondVttSave {
+        dest: PathBuf,
+        doc_id: u64,
+    },
     NonAssSaveNotice {
         dest: PathBuf,
         encoding: String,
         is_second: bool,
         microdvd_fps: Option<f64>,
     },
+}
+
+/// A deliberate choice for one secondary `WebVTT` destination and document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecondVttChoice {
+    SaveAsAss,
+    WriteVtt,
 }
 
 /// One pre-formatted row for the `File -> Recent >` submenu.
@@ -180,6 +191,7 @@ pub struct FileMenuState {
     pub non_ass_dont_show_again: bool,
     /// Confirmed non-ASS Save As parameters drained by `app-core`.
     pub confirmed_non_ass_save: Option<(PathBuf, String, bool, Option<f64>)>,
+    pub confirmed_second_vtt: Option<(u64, PathBuf, SecondVttChoice)>,
     /// Lazily built Cyber-HUD icon atlas covering File, Edit, and Subtitle menus.
     menu_icon_atlas: MenuIconAtlasCache,
     /// Per-menu-session cache of `Path::exists()` checks so open Recent submenus do not hit disk
@@ -223,6 +235,7 @@ impl Default for FileMenuState {
             confirmed_txt_import: None,
             non_ass_dont_show_again: false,
             confirmed_non_ass_save: None,
+            confirmed_second_vtt: None,
             menu_icon_atlas: MenuIconAtlasCache::default(),
             recent_exists_cache: RefCell::new(HashMap::new()),
             recent_entries_cache: RefCell::new([None, None, None, None, None]),
@@ -849,6 +862,11 @@ impl AppShell {
                 .get("dlg-txt-import-title")
                 .unwrap_or("Text Import Options")
                 .to_owned(),
+            FileModal::SecondVttSave { .. } => self
+                .catalog
+                .get("dlg-second-vtt-title")
+                .unwrap_or("Save second subtitle as WebVTT?")
+                .to_owned(),
             FileModal::NonAssSaveNotice { .. } => self
                 .catalog
                 .get("dlg-non-ass-save-title")
@@ -907,6 +925,7 @@ impl AppShell {
             FileModal::ErrorLoading { .. } => Vec2::new(420.0, 155.0),
             FileModal::MicroDvdFps { .. } => Vec2::new(340.0, 320.0),
             FileModal::TxtImportOptions { .. } => Vec2::new(370.0, 210.0),
+            FileModal::SecondVttSave { .. } => Vec2::new(520.0, 245.0),
             FileModal::NonAssSaveNotice { .. } => Vec2::new(450.0, 195.0),
         };
         let mut close_modal = false;
@@ -1104,6 +1123,43 @@ impl AppShell {
                             .push("file/txt_import_confirmed".to_owned());
                         close_modal = true;
                     } else if cancel_clicked || key_cancel {
+                        close_modal = true;
+                    }
+                }
+                FileModal::SecondVttSave { dest, doc_id } => {
+                    let text = |key| self.catalog.get(key).unwrap_or(key);
+                    let name = dest
+                        .file_name()
+                        .unwrap_or(dest.as_os_str())
+                        .to_string_lossy();
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(name.as_ref()).strong()).truncate(),
+                    )
+                    .on_hover_text(dest.display().to_string());
+                    ui.label(text("dlg-second-vtt-loss"));
+                    let cancel_key = ui.is_enabled()
+                        && ui
+                            .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+                    let [save_ass, write_vtt, cancel] = ui_theme::dialog_footer_buttons(
+                        ui,
+                        [
+                            (text("dlg-second-vtt-save-ass"), true, true),
+                            (text("dlg-second-vtt-write"), true, false),
+                            (&cancel_lbl, true, false),
+                        ],
+                    );
+                    if cancel || cancel_key {
+                        close_modal = true;
+                    } else if save_ass || write_vtt {
+                        // No Enter-to-overwrite and no generic "don't ask again" here.
+                        let choice = if save_ass {
+                            SecondVttChoice::SaveAsAss
+                        } else {
+                            SecondVttChoice::WriteVtt
+                        };
+                        self.file_menu.confirmed_second_vtt = Some((*doc_id, dest.clone(), choice));
+                        self.pending_commands
+                            .push("file/non_ass_save_confirmed".to_owned());
                         close_modal = true;
                     }
                 }

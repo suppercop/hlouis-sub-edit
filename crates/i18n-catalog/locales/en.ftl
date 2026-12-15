@@ -490,6 +490,12 @@ prefs-autosave-retention = Snapshots are kept per file up to keep count (File > 
 
 # W7 File menu, dialogs & pickers
 dlg-error-loading-title = Error loading file
+dlg-second-vtt-title = Save second subtitle as WebVTT?
+dlg-second-vtt-loss = Saving WebVTT omits cue IDs, positions, styles and notes. Save your edits as ASS to leave the original VTT untouched. ASS cannot restore omitted VTT data.
+dlg-second-vtt-save-ass = Save As ASS…
+dlg-second-vtt-write = Save VTT anyway
+err-second-vtt-ass-extension = Choose an .ass filename to keep the original VTT untouched.
+err-second-vtt-confirm = Use Save As to review the WebVTT data loss before saving.
 dlg-non-ass-save-title = Save as non-ASS format
 dlg-non-ass-save-message = Saving to this format may lose ASS styling, formatting, and script metadata. Your active document will stay as ASS in memory.
 dlg-non-ass-save-dont-show = Do not show this notice again

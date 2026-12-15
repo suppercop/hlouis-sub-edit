@@ -36,7 +36,7 @@ use ui_dialogs::ActiveDialog;
 use ui_dialogs_extra::{
     AttachmentKind, FontsCollectorMode, FontsLogLine, build_attach_many_command,
 };
-use ui_shell::file_menu_state::{FileModal, UnsavedPendingAction};
+use ui_shell::file_menu_state::{FileModal, SecondVttChoice, UnsavedPendingAction};
 
 const OPEN_ALL_SUB_EXTS: &[&str] = &[
     "ass", "ssa", "srt", "sub", "txt", "ttxt", "vtt", "mkv", "mks", "mka",
@@ -793,6 +793,7 @@ pub fn save_subtitle_any_format_for(
 
 /// Interactive Save As handler for both main and second subtitle: prompts for `MicroDVD` FPS on
 /// `.sub` and shows the localized non-ASS loss notice (unless suppressed) before writing.
+/// Secondary `WebVTT` destinations require a separate, non-suppressible decision.
 pub fn save_as_interactive(app: &mut EditorApp, is_second: bool) -> Result<bool, AppError> {
     let suggested = if is_second {
         app.second_sub
@@ -838,6 +839,9 @@ pub fn save_as_interactive(app: &mut EditorApp, is_second: bool) -> Result<bool,
         ));
     }
     let fmt = SubtitleFormat::from_path(&dest).unwrap_or(SubtitleFormat::Ass);
+    if is_second && fmt == SubtitleFormat::WebVtt {
+        return prompt_second_vtt_save(app, dest);
+    }
     if fmt == SubtitleFormat::Ass {
         if is_second {
             app.save_second_subtitle_as(&dest)?;
@@ -1689,7 +1693,9 @@ pub(crate) fn run_file_menu_host_command(
             }
         }
         "file/non_ass_save_confirmed" => {
-            if let Some((dest, encoding, is_second, microdvd_fps)) =
+            if let Some((doc_id, dest, choice)) = app.shell.file_menu.confirmed_second_vtt.take() {
+                finish_second_vtt_choice(app, ctx, doc_id, &dest, choice)?;
+            } else if let Some((dest, encoding, is_second, microdvd_fps)) =
                 app.shell.file_menu.confirmed_non_ass_save.take()
             {
                 finish_non_ass_save_and_continue(
@@ -1794,6 +1800,83 @@ fn open_recent_or_drop_batch(
         }
         _ => open_subtitle_interactive(app, path, None),
     }
+}
+
+/// The `WebVTT` reader doesn't retain every source field. This gate must come
+/// before any backup, disk write, dirty-state change or close continuation.
+pub(crate) fn prompt_second_vtt_save(app: &mut EditorApp, dest: PathBuf) -> Result<bool, AppError> {
+    let Some(sec) = app
+        .second_sub
+        .as_ref()
+        .filter(|s| s.mode == second_sub::SecondSubMode::Editable)
+    else {
+        let key = "err-second-vtt-confirm";
+        return Err(AppError::Document(
+            app.shell.catalog.get(key).unwrap_or(key).to_owned(),
+        ));
+    };
+    app.shell.file_menu.modal = Some(FileModal::SecondVttSave {
+        dest,
+        doc_id: sec.doc.instance_id(),
+    });
+    Ok(false)
+}
+
+fn finish_second_vtt_choice(
+    app: &mut EditorApp,
+    ctx: &egui::Context,
+    doc_id: u64,
+    dest: &Path,
+    choice: SecondVttChoice,
+) -> Result<(), AppError> {
+    let cancel = |app: &mut EditorApp| {
+        app.pending_non_ass_continuation = None;
+        app.shell.file_menu.pending_unsaved_action = None;
+    };
+    // A queued answer must not apply to a replacement subtitle.
+    if !app.second_sub.as_ref().is_some_and(|sec| {
+        sec.doc.instance_id() == doc_id && sec.mode == second_sub::SecondSubMode::Editable
+    }) {
+        cancel(app);
+        return Ok(());
+    }
+    if choice == SecondVttChoice::WriteVtt {
+        return finish_non_ass_save_and_continue(app, ctx, dest, "UTF-8", true, None);
+    }
+    let title = app
+        .shell
+        .catalog
+        .get("dlg-second-vtt-save-ass")
+        .unwrap_or("Save As ASS…");
+    let name = dest.with_extension("ass");
+    let suggested = name
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("second_subtitle.ass");
+    let filters = [(
+        app.shell
+            .catalog
+            .get("dlg-fmt-ass")
+            .unwrap_or("Advanced Substation Alpha (*.ass)"),
+        &["ass"][..],
+    )];
+    let Some(output) = app
+        .file_dialogs
+        .as_mut()
+        .and_then(|picker| picker.pick_save_filtered(title, suggested, &filters))
+    else {
+        cancel(app);
+        return Ok(());
+    };
+    // The native picker also permits manually typed extensions.
+    if SubtitleFormat::from_path(&output) != Some(SubtitleFormat::Ass) {
+        cancel(app);
+        let key = "err-second-vtt-ass-extension";
+        return Err(AppError::Document(
+            app.shell.catalog.get(key).unwrap_or(key).to_owned(),
+        ));
+    }
+    finish_non_ass_save_and_continue(app, ctx, &output, "UTF-8", true, None)
 }
 
 fn finish_non_ass_save_and_continue(

@@ -1182,7 +1182,15 @@ impl EditorApp {
     }
 
     /// Saves the second subtitle to `dest` (Mode B only).
+    /// Rejects immediate `WebVTT` writes: use interactive Save As for explicit confirmation.
     pub fn save_second_subtitle_as(&mut self, dest: &Path) -> Result<(), AppError> {
+        if second_sub::detect_format(dest) == Some(second_sub::SecondSubFormat::WebVtt) {
+            // This immediate API cannot defer. Interactive callers use the review gate.
+            let key = "err-second-vtt-confirm";
+            return Err(AppError::Document(
+                self.shell.catalog.get(key).unwrap_or(key).to_owned(),
+            ));
+        }
         self.save_second_subtitle_as_inner(dest, None)
     }
 
@@ -1280,14 +1288,13 @@ impl EditorApp {
         Ok(())
     }
 
-    /// Saves the second subtitle directly if it has a path, otherwise opens Save As via
-    /// `self.file_dialogs`. Returns `Ok(true)` if saved or `Ok(false)` if Save As was cancelled.
+    /// Returns true only once saved. Save As cancellation and pending `WebVTT`
+    /// confirmation both leave the document open and return false.
     pub fn save_second_subtitle_or_save_as(&mut self) -> Result<bool, AppError> {
-        let has_path = self
-            .second_sub
-            .as_ref()
-            .is_some_and(|sec| sec.path.is_some());
-        if has_path {
+        if let Some(dest) = self.second_sub.as_ref().and_then(|sec| sec.path.as_ref()) {
+            if second_sub::detect_format(dest) == Some(second_sub::SecondSubFormat::WebVtt) {
+                return crate::file_menu::prompt_second_vtt_save(self, dest.clone());
+            }
             let _ = self.save_second_subtitle()?;
             return Ok(true);
         }

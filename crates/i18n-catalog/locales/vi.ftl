@@ -490,6 +490,12 @@ prefs-autosave-retention = Mỗi tệp giữ tối đa số bản chụp đã đ
 
 # W7 Thực đơn tệp, hộp thoại & bộ chọn tệp
 dlg-error-loading-title = Lỗi mở tệp
+dlg-second-vtt-title = Lưu phụ đề thứ hai dưới dạng WebVTT?
+dlg-second-vtt-loss = Khi lưu WebVTT, mã định danh, vị trí, kiểu hiển thị và ghi chú sẽ bị bỏ qua. Lưu bản chỉnh sửa dưới dạng ASS để giữ nguyên tệp VTT gốc. ASS không thể khôi phục dữ liệu VTT đã bị bỏ qua.
+dlg-second-vtt-save-ass = Lưu thành ASS…
+dlg-second-vtt-write = Vẫn lưu VTT
+err-second-vtt-ass-extension = Hãy chọn tên tệp có đuôi .ass để giữ nguyên tệp VTT gốc.
+err-second-vtt-confirm = Hãy dùng Lưu thành để xem cảnh báo mất dữ liệu WebVTT trước khi lưu.
 dlg-non-ass-save-title = Lưu dưới định dạng không phải ASS
 dlg-non-ass-save-message = Lưu sang định dạng này có thể làm mất kiểu dáng, định dạng và siêu dữ liệu ASS. Tài liệu đang mở sẽ vẫn giữ nguyên dạng ASS trong bộ nhớ.
 dlg-non-ass-save-dont-show = Không hiện lại thông báo này
