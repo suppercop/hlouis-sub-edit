@@ -1263,8 +1263,13 @@ fn serialize_bytes_in_format(
     fps: f64,
     encoding_label: &str,
 ) -> Result<Vec<u8>, String> {
+    let encoding = resolve_export_encoding_label(encoding_label);
+    if format == ExportFormat::Srt && !script.has_bom && encoding.eq_ignore_ascii_case("UTF-8") {
+        // The UTF-8 SRT serializer already owns the final bytes. No transcoder or BOM step.
+        return Ok(subtitle_formats::srt::write_srt(script).into_bytes());
+    }
     let opts = WriteOptions {
-        encoding: resolve_export_encoding_label(encoding_label).to_owned(),
+        encoding: encoding.to_owned(),
         microdvd_fps: fps,
     };
     let format = format.to_subtitle_format();
@@ -3636,6 +3641,44 @@ ScriptType: v4.00+
                 assert_eq!(script.has_bom, source_bom);
             }
         }
+    }
+
+    #[test]
+    fn w23_encoding_srt_default_utf8_matches_explicit_no_bom_bytes() {
+        let cue = "{\\fnQA Fake Serif\\i1}Ti\u{1ebf}ng Vi\u{1ec7}t \u{1f642}{\\i0}\\NSecond line";
+        let mut script = encoding_fixture(cue, false);
+        let mut style = ass_core::AssStyle::default();
+        style.set_name("QA Caption");
+        style.set_fontname("QA Fake Serif");
+        script.ensure_styles_section_mut().insert_style(1, style);
+        script
+            .events_section_mut()
+            .expect("events")
+            .get_event_mut(0)
+            .expect("cue")
+            .set_style("QA Caption");
+        let opts = WriteOptions::default();
+        let expected = write_subtitle_bytes_with_bom(&script, SubtitleFormat::Srt, &opts, false)
+            .expect("explicit BOMless UTF-8");
+        for label in ["Unicode (UTF-8)", "UTF-8", "utf-8", "utf8"] {
+            let actual = serialize_bytes_in_format(&script, ExportFormat::Srt, 25.0, label)
+                .expect("SRT UTF-8");
+            assert_eq!(actual, expected, "{label}");
+            assert!(!actual.starts_with(b"\xEF\xBB\xBF"), "{label}");
+        }
+        script.has_bom = true;
+        let with_bom =
+            serialize_bytes_in_format(&script, ExportFormat::Srt, 25.0, "Unicode (UTF-8)")
+                .expect("SRT UTF-8 with source BOM");
+        assert_eq!(
+            with_bom.strip_prefix(b"\xEF\xBB\xBF"),
+            Some(expected.as_slice())
+        );
+        script.has_bom = false;
+        let wide =
+            serialize_bytes_in_format(&script, ExportFormat::Srt, 25.0, "Unicode (UTF-16LE)")
+                .expect("SRT UTF-16LE");
+        assert!(wide.starts_with(b"\xFF\xFE"));
     }
 
     #[test]
