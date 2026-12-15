@@ -123,10 +123,8 @@ jobs:
               $baseSha = "${{ github.sha }}"
               $matrixJson = ./scripts/select-bench-crates.ps1 -All -ShardCount 8 -TimesPath $timesPath
           } else {
-              $baseSha = (git merge-base "origin/$baseRef" HEAD 2>$null | Select-Object -First 1)
-              if ($LASTEXITCODE -ne 0 -or $baseSha -notmatch '^[0-9a-f]{40}$') {
-                  throw "Cannot pin the exact benchmark merge base for origin/$baseRef."
-              }
+              . ./scripts/bench-baseline-parity.ps1
+              $baseSha = Resolve-ExactBenchMergeBase "refs/remotes/origin/$baseRef"
               $matrixJson = ./scripts/select-bench-crates.ps1 -BaseSha $baseSha -BaseRef $baseRef -ShardCount 8 -MinShardSeconds 120 -TimesPath $timesPath
           }
 

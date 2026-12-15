@@ -1,5 +1,16 @@
 # Shared, fail-closed evidence checks for cached Criterion executables.
 
+function Resolve-ExactBenchMergeBase([string]$BaseRef) {
+    # Do not stop a native pipeline with Select-Object -First. It can return
+    # the line while leaving LASTEXITCODE unset. Drain Git and require one SHA.
+    $baseCandidates = @(git merge-base --all $BaseRef HEAD 2>$null)
+    $gitExit = $LASTEXITCODE
+    if ($gitExit -ne 0 -or $baseCandidates.Count -ne 1 -or $baseCandidates[0] -cnotmatch '\A[0-9a-f]{40}\z') {
+        throw "Cannot pin a unique benchmark merge base for '$BaseRef' (git exit=$gitExit, $($baseCandidates.Count) result(s))."
+    }
+    return $baseCandidates[0]
+}
+
 function Get-BenchProperty($Object, [string]$Name) {
     if ($null -eq $Object) { return $null }
     if ($Object -is [System.Collections.IDictionary]) { return $Object[$Name] }

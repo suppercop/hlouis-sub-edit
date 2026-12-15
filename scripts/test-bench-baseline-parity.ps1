@@ -189,5 +189,38 @@ Check "actual_recipe_changes_with_toolchain_or_package_order" {
         throw "changed compiler, ordered package recipe or workspace features hit old cache"
     }
 }
+Check "complete_git_output_pins_exact_merge_base" {
+    # Exercise the actual native process as well as stubs. HEAD vs HEAD is a
+    # one-line case that exposed early native pipeline termination in CI.
+    Push-Location -LiteralPath (Split-Path -Parent $PSScriptRoot)
+    try {
+        $expected = git rev-parse --verify HEAD
+        if ($LASTEXITCODE -ne 0 -or (Resolve-ExactBenchMergeBase "HEAD") -cne $expected) {
+            throw "did not pin the single exact commit"
+        }
+    } finally { Pop-Location }
+}
+Check "merge_base_output_fails_closed" {
+    function git {
+        $global:LASTEXITCODE = $script:fixtureGitStatus
+        return $script:fixtureGitOutput
+    }
+    foreach ($case in @(
+        @{status = 1; output = @($commit); name = "failed with output"},
+        @{status = 0; output = @(); name = "empty"},
+        @{status = 0; output = @("invalid"); name = "malformed"},
+        @{status = 0; output = @($commit, $lock); name = "multiple"}
+    )) {
+        $script:fixtureGitStatus = $case.status
+        $script:fixtureGitOutput = $case.output
+        $rejected = $false
+        try { [void](Resolve-ExactBenchMergeBase "fixture") }
+        catch {
+            if ($_.Exception.Message -notmatch "Cannot pin a unique benchmark merge base") { throw }
+            $rejected = $true
+        }
+        if (!$rejected) { throw "accepted $($case.name) Git output" }
+    }
+}
 Write-Host "Synthetic fixtures: $fixture"
 if ($failures.Count) { throw "$($failures.Count) benchmark parity tests failed." }
