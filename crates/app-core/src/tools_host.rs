@@ -1425,6 +1425,15 @@ mod tests {
             minor: 1,
             patch: 0,
         });
+        let floor = ui_dialogs::UpdateCheckerUiState::default().current;
+        assert_eq!(
+            floor, cur,
+            "branding must not change stable tag eligibility"
+        );
+        assert!(matches!(
+            check_updates_with_transport(floor, &transport),
+            Ok(UpdateStatus::UpdateAvailable { .. })
+        ));
         assert_eq!(
             check_updates_with_transport(cur, &helper_only).expect("skip non-semver release tag"),
             UpdateStatus::UpToDate { current: cur.core }

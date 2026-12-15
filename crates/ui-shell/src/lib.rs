@@ -1456,10 +1456,10 @@ impl AppShell {
         self.active_timing_lookups
     }
 
-    /// Application display name (single source of truth for window title).
-    pub const APP_NAME: &'static str = "HLouisSub";
-    /// Application version label (single source of truth for window title).
-    pub const APP_VERSION_LABEL: &'static str = "Beta 18";
+    /// Application display name shared with the dialogs.
+    pub const APP_NAME: &'static str = ui_dialogs::APP_NAME;
+    /// Application version label shared with the dialogs.
+    pub const APP_VERSION_LABEL: &'static str = ui_dialogs::APP_VERSION_LABEL;
     /// Legacy alias kept in sync with [`Self::APP_VERSION_LABEL`].
     pub const APP_VERSION: &'static str = Self::APP_VERSION_LABEL;
 
@@ -5652,7 +5652,7 @@ impl AppShell {
                                         &mut self.log_window_state,
                                         &self.ring_log,
                                         &self.settings,
-                                        env!("CARGO_PKG_VERSION"),
+                                        Self::APP_VERSION_LABEL,
                                         &self.catalog,
                                     )
                                 {
