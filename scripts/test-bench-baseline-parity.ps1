@@ -169,6 +169,8 @@ function Assert-FreshFixture([bool]$ReturnArchive) {
 
     $script:fixtureBuilds = 0
     $script:measuredFixturePaths = @()
+    $script:fixtureRoundOrder = @()
+    $script:fixtureMedians = @{ pr = 120.0 }
     function Build-BenchManifest([string[]]$CargoPkgArgs,[string]$WorkDir,[string]$TargetDirOverride) {
         $script:fixtureBuilds++
         if ($WorkDir -cne $baseWt -or $TargetDirOverride -cne $baseTarget -or
@@ -177,9 +179,21 @@ function Assert-FreshFixture([bool]$ReturnArchive) {
         $artifact = [PSCustomObject]@{ crate = "fixture"; target = "fixture"; exe = $candidate }
         return [PSCustomObject]@{ executables = @($artifact); benchmarks = @{test = $artifact} }
     }
-    function Invoke-BenchExe([string]$ExePath,[string]$Baseline,[string]$CriterionHome) {
-        if ($Baseline -ne "main" -or $CriterionHome -ne $case) { throw "Not measuring the fresh main result." }
-        $script:measuredFixturePaths += $ExePath
+    function Invoke-BenchExe([string]$ExePath,[string]$Baseline,[string]$CriterionHome,[string]$ExactId) {
+        if ($CriterionHome -cne $case) { throw "unexpected criterion home" }
+        if ($Baseline -eq "main") {
+            $script:measuredFixturePaths += $ExePath
+            $script:fixtureMedians["main"] = 100.0
+            # Criterion writes native stdout, which must not enter the returned hashtable.
+            Write-Output "synthetic Criterion stdout, still visible on the job log"
+        } elseif ($Baseline -match '\Arecheck-(base|pr)-([2-5])\z' -and $ExactId -ceq "test") {
+            $side = $Matches[1]
+            $round = [int]$Matches[2]
+            $expectedExe = if ($side -eq "base") { $freshExe } else { $sameExe }
+            if ($ExePath -cne $expectedExe) { throw "remeasurement did not reuse the exact executable" }
+            $script:fixtureRoundOrder += "$side$round"
+            $script:fixtureMedians[$Baseline] = if ($side -eq "base") { 100.0 } else { 97.0 + 2 * $round }
+        } else { throw "unexpected recheck command" }
     }
     $keys = [System.Collections.Generic.HashSet[string]]::new()
     [void]$keys.Add("fixture::fixture")
@@ -195,8 +209,32 @@ function Assert-FreshFixture([bool]$ReturnArchive) {
     if ($ReturnArchive) {
         if (!$rejected -or $script:measuredFixturePaths.Count -ne 0) { throw "An archive binary reached measurement." }
     } else {
+        if ($result -isnot [hashtable]) { throw "Criterion stdout contaminated the baseline hashtable used for remeasurement." }
         if ($rejected -or $script:measuredFixturePaths.Count -ne 1 -or $script:measuredFixturePaths[0] -cne $freshExe -or
             $result.test.exe -cne $freshExe) { throw "The freshly linked baseline was not the only measured result." }
+
+        # Exercise the real runner's alternating remeasure logic. The fake
+        # Criterion estimates stay in memory; neither sample PE is executed.
+        function Get-BenchDir([string]$CriterionHome,[string]$RelName) { return (Join-Path $CriterionHome $RelName) }
+        function Remove-RecheckBaselines([string]$BenchDir) {}
+        function Get-CriterionMedianNs([string]$BenchDir,[string]$Baseline) { return $script:fixtureMedians[$Baseline] }
+        function Copy-BaselineDir([string]$BenchDir,[string]$FromBaseline,[string]$ToBaseline) {
+            if (!$script:fixtureMedians.ContainsKey($FromBaseline)) { return $false }
+            $script:fixtureMedians[$ToBaseline] = $script:fixtureMedians[$FromBaseline]
+            return $true
+        }
+        $tok = $null; $parseErrors = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot "run-bench-shard.ps1"), [ref]$tok, [ref]$parseErrors)
+        if ($parseErrors.Count) { throw "Cannot parse the real runner." }
+        $recheck = $ast.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq "Invoke-SymmetricRecheck"}, $true)
+        if (!$recheck) { throw "real recheck function missing" }
+        . ([scriptblock]::Create($recheck.Extent.Text))
+        $failure = [PSCustomObject]@{id = "test"; relName = "test"; exe = $sameExe}
+        Invoke-SymmetricRecheck -FailedEntries @($failure) -BaseManifestMap $result -CriterionHome $case -Rounds 5
+        if (($script:fixtureRoundOrder -join " ") -cne "pr2 base2 base3 pr3 pr4 base4 base5 pr5" -or
+            $script:fixtureMedians["main"] -ne 100 -or $script:fixtureMedians["pr"] -ne 105) {
+            throw "The exact outputs did not reach a full alternating recheck with the expected paired median."
+        }
     }
 }
 

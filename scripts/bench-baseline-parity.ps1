@@ -83,7 +83,9 @@ function Invoke-FreshBenchBaseline {
 
     foreach ($item in $toMeasure) {
         Write-Host "Running freshly rebuilt main bench: $($item.crate) :: $($item.target)"
-        Invoke-BenchExe -ExePath $item.exe -Baseline "main" -CriterionHome $CriterionHome
+        # A native bench logs to stdout. Keep the job log, but reserve this
+        # function's success output for the hashtable remeasurement consumes.
+        Invoke-BenchExe -ExePath $item.exe -Baseline "main" -CriterionHome $CriterionHome | Out-Host
     }
     $measured = @{}
     foreach ($name in $manifest.benchmarks.Keys) {
