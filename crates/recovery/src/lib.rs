@@ -13,6 +13,7 @@ use autosave::{
 use egui::{Color32, RichText, ScrollArea, Ui};
 use i18n_catalog::Catalog;
 use std::cell::Cell;
+use std::ffi::OsString;
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -716,58 +717,37 @@ fn stream_validate_and_count_ass_events(
     Ok(count)
 }
 
-/// Returns `true` if `path` / `file_name` looks like a temporary crash remnant or hidden dotfile.
-fn is_temp_or_hidden_name(path: &Path, file_name: &str) -> bool {
-    if file_name.starts_with('.') {
-        return true;
-    }
-    if path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("tmp"))
-    {
-        return true;
-    }
-    if path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .is_some_and(|stem| {
-            Path::new(stem)
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("tmp"))
-        })
-    {
-        return true;
-    }
-    file_name
-        .as_bytes()
-        .windows(5)
-        .any(|w| w.eq_ignore_ascii_case(b".tmp-"))
-}
-
-/// Inspects a single directory entry, appending non-fatal warnings if an `.ass` file is unreadable,
-/// empty, or corrupt.
+/// Inspects an eligible script, appending non-fatal warnings for unreadable, empty,
+/// or corrupt files. Reject names before getting metadata or opening a payload.
 fn inspect_recoverable_entry(
     dir_entry: &fs::DirEntry,
+    file_name: OsString,
     read_buf: &mut Vec<u8>,
     warnings: &mut Vec<String>,
     include_name: &mut impl FnMut(&str) -> bool,
 ) -> Option<RecoverableEntry> {
-    let path = dir_entry.path();
-    let file_name = path.file_name().map_or_else(
-        || "untitled.ass".to_owned(),
-        |n| n.to_string_lossy().into_owned(),
-    );
-    if is_temp_or_hidden_name(&path, &file_name) {
-        return None;
-    }
-    if !path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("ass"))
+    let file_name = file_name
+        .into_string()
+        .unwrap_or_else(|name| name.to_string_lossy().into_owned());
+    let name_path = Path::new(&file_name);
+    if file_name.starts_with('.')
+        || !name_path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("ass"))
+        || name_path.file_stem().is_some_and(|stem| {
+            Path::new(stem)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("tmp"))
+        })
+        || file_name
+            .as_bytes()
+            .windows(5)
+            .any(|w| w.eq_ignore_ascii_case(b".tmp-"))
         || !include_name(&file_name)
     {
         return None;
     }
+    let path = dir_entry.path();
     let meta = match dir_entry.metadata() {
         Ok(m) => m,
         Err(e) => {
@@ -839,11 +819,23 @@ fn inspect_recoverable_entry(
 pub fn scan_recoverable_scripts(
     autosave_dir: &Path,
 ) -> Result<RecoverableScanReport, RecoveryError> {
-    let mut locks = autosave::RecoveryLockIndex::scan(autosave_dir).map_err(map_autosave_err)?;
-    let mut report = scan_recoverable_scripts_filtered(autosave_dir, |name| {
-        locks.snapshot_owner(name, None).may_recover()
-    })?;
+    let (mut locks, scripts) = autosave::RecoveryLockIndex::scan_with_script_entries(autosave_dir)
+        .map_err(map_autosave_err)?;
+    let mut report = RecoverableScanReport::default();
+    let mut read_buf = Vec::new();
+    for (entry, name) in scripts {
+        if let Some(entry) = inspect_recoverable_entry(
+            &entry,
+            name,
+            &mut read_buf,
+            &mut report.warnings,
+            &mut |name| locks.may_offer_name(name, None),
+        ) {
+            report.entries.push(entry);
+        }
+    }
     report.warnings.extend_from_slice(locks.warnings());
+    sort_recovery_entries(&mut report.entries);
     Ok(report)
 }
 
@@ -877,6 +869,7 @@ pub fn scan_recoverable_scripts_filtered(
         };
         if let Some(entry) = inspect_recoverable_entry(
             &dir_entry,
+            dir_entry.file_name(),
             &mut read_buf,
             &mut report.warnings,
             &mut include_name,
@@ -884,12 +877,16 @@ pub fn scan_recoverable_scripts_filtered(
             report.entries.push(entry);
         }
     }
-    report.entries.sort_by(|a, b| {
+    sort_recovery_entries(&mut report.entries);
+    Ok(report)
+}
+
+fn sort_recovery_entries(entries: &mut [RecoverableEntry]) {
+    entries.sort_by(|a, b| {
         b.modified_unix_secs
             .cmp(&a.modified_unix_secs)
             .then_with(|| b.display_name.cmp(&a.display_name))
     });
-    Ok(report)
 }
 
 /// Scans `autosave_dir` for `.ass` autosave files (ignoring `.tmp` crash remnants), returning

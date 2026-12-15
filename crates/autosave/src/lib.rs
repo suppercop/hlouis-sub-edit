@@ -1445,6 +1445,8 @@ pub struct RecoveryLockIndex {
     quarantined: Vec<String>,
     incomplete: bool,
     has_markers: bool,
+    listed_markers: Option<HashSet<String>>,
+    process_probes: HashMap<(u32, Option<u64>), Result<bool, ErrorKind>>,
     warnings: Vec<String>,
 }
 
@@ -1454,6 +1456,30 @@ impl RecoveryLockIndex {
     /// # Errors
     /// Returns an I/O error when the directory exists but cannot be read.
     pub fn scan(autosave_dir: &Path) -> Result<Self, AutosaveError> {
+        Self::scan_entries(autosave_dir, false, |_, _| {})
+    }
+
+    /// Collects script entries and indexes lock markers using the same directory enumeration.
+    /// Names from the enumeration are reused instead of allocating them again for each script.
+    /// This optimized index is for a read-only listing; Discard must recheck fresh ownership.
+    ///
+    /// # Errors
+    /// Returns an I/O error when the directory exists but cannot be read.
+    pub fn scan_with_script_entries(
+        autosave_dir: &Path,
+    ) -> Result<(Self, Vec<(fs::DirEntry, std::ffi::OsString)>), AutosaveError> {
+        let mut scripts = Vec::new();
+        let index = Self::scan_entries(autosave_dir, true, |entry, name| {
+            scripts.push((entry, name));
+        })?;
+        Ok((index, scripts))
+    }
+
+    fn scan_entries(
+        autosave_dir: &Path,
+        include_listing: bool,
+        mut visit_script: impl FnMut(fs::DirEntry, std::ffi::OsString),
+    ) -> Result<Self, AutosaveError> {
         let mut index = Self {
             autosave_dir: autosave_dir.to_path_buf(),
             secondary: HashMap::new(),
@@ -1462,6 +1488,8 @@ impl RecoveryLockIndex {
             quarantined: Vec::new(),
             incomplete: false,
             has_markers: false,
+            listed_markers: include_listing.then(HashSet::new),
+            process_probes: HashMap::new(),
             warnings: Vec::new(),
         };
         let entries = match fs::read_dir(autosave_dir) {
@@ -1481,24 +1509,32 @@ impl RecoveryLockIndex {
                 }
             };
             let file_name = entry.file_name();
-            if let Some(stem) = file_name
-                .to_str()
-                .and_then(recovery_owner::quarantined_stem)
+            let bytes = file_name.as_encoded_bytes();
+            if bytes
+                .last_chunk::<4>()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case(b".ass"))
             {
+                visit_script(entry, file_name);
+                continue;
+            }
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            if let Some(stem) = recovery_owner::quarantined_stem(name) {
                 index.quarantined.push(stem.to_owned());
                 continue;
             }
-            if file_name.to_str().is_some_and(|name| {
-                name.get(name.len().saturating_sub(".session.lock".len())..)
-                    .is_some_and(|suffix| suffix.eq_ignore_ascii_case(".session.lock"))
-            }) {
-                index.has_markers = true;
-            }
-            let Some((stem, tag)) = file_name
-                .to_str()
-                .and_then(|name| name.strip_suffix(".session.lock"))
-                .and_then(|name| name.rsplit_once(".p"))
+            let Some(stem) = name
+                .get(..name.len().saturating_sub(".session.lock".len()))
+                .filter(|stem| name[stem.len()..].eq_ignore_ascii_case(".session.lock"))
             else {
+                continue;
+            };
+            index.has_markers = true;
+            if let Some(listed) = &mut index.listed_markers {
+                listed.insert(recovery_owner::marker_stem_key(stem).into_owned());
+            }
+            let Some((stem, tag)) = stem.rsplit_once(".p") else {
                 continue;
             };
             if is_instance_tag(tag) {

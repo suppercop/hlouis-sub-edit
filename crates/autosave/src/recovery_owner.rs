@@ -5,6 +5,7 @@ use super::{
     AutosaveError, LockOwner, LockStatus, RecoveryCandidate, RecoveryLockIndex, SessionLock,
     classify_io_err, lock_session_guard, parse_lock_owner, policy,
 };
+use std::borrow::Cow;
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -55,6 +56,15 @@ pub(super) fn stems_eq(a: &str, b: &str) -> bool {
             || (!a.is_ascii() && !b.is_ascii() && a.to_uppercase() == b.to_uppercase())
     } else {
         a == b
+    }
+}
+
+/// A membership key, not a substitute for looking up the actual marker path.
+pub(super) fn marker_stem_key(stem: &str) -> Cow<'_, str> {
+    if cfg!(windows) && (!stem.is_ascii() || stem.bytes().any(|b| b.is_ascii_lowercase())) {
+        Cow::Owned(stem.to_uppercase())
+    } else {
+        Cow::Borrowed(stem)
     }
 }
 
@@ -130,6 +140,13 @@ pub(super) fn valid_marker_owner(text: &str) -> Option<LockOwner> {
 }
 
 pub(super) fn read_marker(path: &Path) -> io::Result<Marker> {
+    read_marker_with(path, probe)
+}
+
+fn read_marker_with(
+    path: &Path,
+    mut probe_owner: impl FnMut(u32, Option<u64>) -> io::Result<bool>,
+) -> io::Result<Marker> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Marker::Absent),
@@ -142,7 +159,7 @@ pub(super) fn read_marker(path: &Path) -> io::Result<Marker> {
         // Only bytes successfully read and rejected by the known format are corrupt.
         return Ok(Marker::Corrupt);
     };
-    if probe(owner.pid, owner.start_time)? {
+    if probe_owner(owner.pid, owner.start_time)? {
         Ok(Marker::Live(owner))
     } else {
         Ok(Marker::Stale(owner))
@@ -185,15 +202,32 @@ impl RecoveryLockIndex {
         self.quarantined.iter().any(|saved| stems_eq(saved, stem))
     }
 
+    fn probe_owner(&mut self, pid: u32, start: Option<u64>) -> io::Result<bool> {
+        let key = (pid, start);
+        if let Some(result) = self.process_probes.get(&key) {
+            return result.map_err(io::Error::from);
+        }
+        let result = probe(pid, start);
+        self.process_probes
+            .insert(key, result.as_ref().copied().map_err(io::Error::kind));
+        result
+    }
+
     fn marker(&mut self, stem: &str) -> Marker {
         if !self.has_markers && !self.incomplete {
+            return Marker::Absent;
+        }
+        if !self.incomplete
+            && let Some(listed) = &self.listed_markers
+            && !listed.contains(marker_stem_key(stem).as_ref())
+        {
             return Marker::Absent;
         }
         if let Some(marker) = self.markers.get(stem) {
             return marker.clone();
         }
         let path = marker_path(&self.autosave_dir, stem);
-        let marker = match read_marker(&path) {
+        let marker = match read_marker_with(&path, |pid, start| self.probe_owner(pid, start)) {
             Ok(Marker::Corrupt) => {
                 self.warnings
                     .push(format!("malformed recovery marker: {}", path.display()));
@@ -217,7 +251,14 @@ impl RecoveryLockIndex {
             .path
             .file_name()
             .and_then(|name| name.to_str())
-            .is_some_and(|name| self.snapshot_owner(name, own).may_recover())
+            .is_some_and(|name| self.may_offer_name(name, own))
+    }
+
+    /// Read-only offer policy. Without lock markers, only PID-tagged snapshots may belong
+    /// to another active process; retain the full classifier for them and partial listings.
+    pub fn may_offer_name(&mut self, name: &str, own: Option<&SessionLock>) -> bool {
+        (!self.has_markers && !self.incomplete && !name.contains(".p"))
+            || self.snapshot_owner(name, own).may_recover()
     }
 
     /// Classify a single raw stem. A held secondary marker is not ownership of
@@ -267,7 +308,7 @@ impl RecoveryLockIndex {
         }
         if let Some(pid) = pid {
             // Untitled files and panic dumps may have a PID but no marker.
-            return match probe(pid, None) {
+            return match self.probe_owner(pid, None) {
                 Ok(false) => SnapshotOwner::Unclaimed,
                 Ok(true) => SnapshotOwner::OtherLive,
                 Err(err) => {
