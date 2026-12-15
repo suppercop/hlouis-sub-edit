@@ -440,6 +440,16 @@ dlg-props-options-group = Options
 dlg-props-mismatch-warn = Warning: Script resolution does not match the loaded video resolution.
 
 # Attachment List dialog
+dlg-attach-conflict-title = Attachment Names Already Exist
+dlg-attach-conflict-body = These names match attachments in the subtitle or this batch. Replace matching files, keep both with different names, or cancel the entire batch.
+dlg-attach-conflict-replace = Replace
+dlg-attach-conflict-keep-both = Keep both
+dlg-attach-conflict-cancel = Cancel
+status-attach-conflict-cancelled = Attachment batch cancelled.
+status-attach-batch-saved = Attachments added to the document.
+err-attach-conflict-busy = Finish the pending attachment batch before adding another.
+err-attach-conflict-stale = The subtitle changed while the attachment prompt was open. Nothing was attached. Reopen the picker to try again.
+err-attach-no-filenames = No attachment had a usable filename.
 dlg-attach-title = Attachment List
 dlg-attach-col-name = Attachment name
 dlg-attach-col-size = Size

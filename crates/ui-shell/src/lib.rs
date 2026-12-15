@@ -9,6 +9,7 @@
 #![allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+mod attachment_conflicts;
 mod audio_commands;
 mod dialogs_dispatch;
 pub mod file_menu_state;
@@ -352,6 +353,7 @@ pub struct AppShell {
     pub style_editor: StyleEditorState,
     pub available_fonts: Vec<String>,
     pub attachments_dialog: AttachmentsDialogState,
+    pending_attachment_batch: Option<attachment_conflicts::PendingAttachmentBatch>,
     pub fonts_check: FontsCheckState,
     pub choose_encoding: ChooseEncodingState,
     pub paste_over: PasteOverState,
@@ -682,6 +684,7 @@ impl AppShell {
             style_editor: p.style_editor,
             available_fonts: Vec::new(),
             attachments_dialog: p.attachments_dialog,
+            pending_attachment_batch: None,
             fonts_check: p.fonts_check,
             choose_encoding: p.choose_encoding,
             paste_over: p.paste_over,
@@ -1162,6 +1165,10 @@ impl AppShell {
     /// that creates or replaces the main document (New, Open, import, recovery, ...) must go
     /// through here so none can fall back to the `DocumentController` default budget.
     pub fn install_doc(&mut self, mut doc: DocumentController) {
+        self.pending_attachment_batch = None;
+        if self.dialogs.open == Some(ActiveDialog::AttachmentConflicts) {
+            self.dialogs.open = None;
+        }
         self.undo_budget.apply_to(&mut doc);
         self.doc = doc;
         // Only the custom destination and preferred mode survive a document switch.
@@ -5442,6 +5449,7 @@ impl AppShell {
             self.last_detached_title_locale = None;
         }
 
+        self.maybe_open_attachment_prompt();
         // 4. Active modal dialog window (localized title, centered, opaque foreground frame).
         if let Some(active_dlg) = self.dialogs.open {
             let help_was_open = self.dialogs.open_help.is_some();
@@ -5476,6 +5484,7 @@ impl AppShell {
             let mut style_mgr_action = StyleManagerUiAction::None;
             let mut style_ed_action = StyleEditorAction::None;
             let mut att_action = AttachmentsAction::None;
+            let mut attachment_answer = None;
             let mut fonts_action = FontsCheckAction::None;
             let mut enc_action = ChooseEncodingAction::None;
             let mut paste_over_action = PasteOverAction::None;
@@ -5581,6 +5590,13 @@ impl AppShell {
                                     &self.available_fonts,
                                     style_preview,
                                     &pal,
+                                    &self.catalog,
+                                );
+                            }
+                            ActiveDialog::AttachmentConflicts => {
+                                attachment_answer = attachment_conflicts::show_attachment_prompt(
+                                    ui,
+                                    self.pending_attachment_batch.as_ref(),
                                     &self.catalog,
                                 );
                             }
@@ -5718,7 +5734,13 @@ impl AppShell {
             {
                 ui.ctx().request_repaint();
             }
-            if closed_x && !self.external_modal_open && !help_was_open {
+            if closed_x
+                && !self.external_modal_open
+                && !help_was_open
+                && active_dlg == ActiveDialog::AttachmentConflicts
+            {
+                self.finish_attachment_prompt(attachment_conflicts::AttachmentAnswer::Cancel);
+            } else if closed_x && !self.external_modal_open && !help_was_open {
                 match active_dlg {
                     ActiveDialog::UnsavedChangesPrompt => {
                         self.file_menu.pending_unsaved_action = None;
@@ -5992,8 +6014,11 @@ impl AppShell {
             } else {
                 self.handle_style_editor_action(style_ed_action);
             }
+            if !closed_x && let Some(answer) = attachment_answer {
+                self.finish_attachment_prompt(answer);
+            }
             self.handle_extra_dialog_actions(
-                &att_action,
+                att_action,
                 &fonts_action,
                 enc_action,
                 paste_over_action,
@@ -6118,6 +6143,11 @@ impl AppShell {
                     .input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
             {
                 match active_dlg {
+                    ActiveDialog::AttachmentConflicts => {
+                        self.finish_attachment_prompt(
+                            attachment_conflicts::AttachmentAnswer::Cancel,
+                        );
+                    }
                     ActiveDialog::StyleEditor if self.style_editor.return_to_manager => {
                         self.dialogs.open = Some(ActiveDialog::StyleManager);
                     }
@@ -7080,6 +7110,7 @@ impl AppShell {
             .or_else(|| self.playback.as_ref().map(PlaybackController::timecodes));
         self.dialogs.cleanup_on_close(ctx, timecodes);
         match self.dialogs.open {
+            Some(ActiveDialog::AttachmentConflicts) => self.pending_attachment_batch = None,
             Some(ActiveDialog::SortLines) => self.sort_targets_second = false,
             Some(ActiveDialog::StyleManager | ActiveDialog::StyleEditor) => {
                 self.second_sub_ui.style_editor_targets_second = false;

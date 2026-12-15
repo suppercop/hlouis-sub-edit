@@ -1,12 +1,13 @@
 //! Aegisub 3.5.1 Attachments Manager (`[Fonts]` and `[Graphics]` embedded ASS attachments):
 //! lossless ASS uuencode/uudecode, list, attach, extract, and delete.
 
-use ass_core::{EditCommand, RawSection, ScriptFile, Section};
+use ass_core::{AttachmentSectionChange, EditCommand, RawSection, ScriptFile, Section};
 use egui::{
     Color32, CornerRadius, Galley, ScrollArea, Sense, Shape, TextStyle, Ui, Vec2, epaint::RectShape,
 };
 use i18n_catalog::{Catalog, Locale};
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
@@ -465,6 +466,247 @@ pub fn delete_attachment_occurrence(
         script.sections.remove(idx);
     }
     removed
+}
+
+/// How a confirmed attachment batch handles conflicting names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttachmentConflictChoice {
+    Replace,
+    KeepBoth,
+}
+
+fn stored_attachment_name(filename: &str) -> String {
+    filename
+        .trim()
+        .chars()
+        .filter(|&c| !matches!(c, '\r' | '\n' | '\0'))
+        .collect()
+}
+
+fn attachment_name_key(name: &str) -> String {
+    // Ordinal case-insensitive matching: fold one character at a time without converting a
+    // single character into an unrelated multi-character filename (e.g. ß is not SS).
+    name.chars()
+        .map(|ch| {
+            let mut upper = ch.to_uppercase();
+            let first = upper.next().unwrap_or(ch);
+            if upper.next().is_some() { ch } else { first }
+        })
+        .collect()
+}
+
+fn existing_attachment_keys(script: &ScriptFile, kind: AttachmentKind) -> HashSet<String> {
+    list_attachments(script)
+        .into_iter()
+        .filter(|entry| entry.kind == kind)
+        .map(|entry| attachment_name_key(&entry.filename))
+        .collect()
+}
+
+/// Returns display names that collide with this document or earlier files in the same batch.
+#[must_use]
+pub fn conflicting_attachment_names(
+    script: &ScriptFile,
+    kind: AttachmentKind,
+    items: &[(String, Vec<u8>)],
+) -> Vec<String> {
+    let mut used = existing_attachment_keys(script, kind);
+    let mut shown = HashSet::new();
+    items
+        .iter()
+        .map(|(name, _)| stored_attachment_name(name))
+        .filter(|name| {
+            if name.is_empty() {
+                return false;
+            }
+            let key = attachment_name_key(name);
+            !used.insert(key.clone()) && shown.insert(key)
+        })
+        .collect()
+}
+
+fn unused_attachment_name(
+    name: &str,
+    used: &mut HashSet<String>,
+    incoming: &HashSet<String>,
+) -> String {
+    let (stem, extension) = name
+        .rsplit_once('.')
+        .map_or((name, ""), |(stem, extension)| {
+            if stem.is_empty() {
+                (name, "")
+            } else {
+                (stem, extension)
+            }
+        });
+    for number in 2u64.. {
+        let tail = if extension.is_empty() {
+            format!(" ({number})")
+        } else {
+            format!(" ({number}).{extension}")
+        };
+        let mut units = tail.encode_utf16().count();
+        let keepable: String = stem
+            .chars()
+            .take_while(|ch| {
+                units += ch.len_utf16();
+                units <= 255
+            })
+            .collect();
+        let candidate = keepable + &tail;
+        let key = attachment_name_key(&candidate);
+        if !incoming.contains(&key) && used.insert(key) {
+            return candidate;
+        }
+    }
+    unreachable!("a finite attachment batch cannot occupy every filename")
+}
+
+fn attachment_batch_to_embed<'a>(
+    script: &ScriptFile,
+    kind: AttachmentKind,
+    items: &'a [(String, Vec<u8>)],
+    choice: AttachmentConflictChoice,
+) -> Vec<(String, &'a [u8])> {
+    let normalized: Vec<_> = items
+        .iter()
+        .filter_map(|(name, bytes)| {
+            let name = stored_attachment_name(name);
+            (!name.is_empty()).then_some((name, bytes.as_slice()))
+        })
+        .collect();
+    match choice {
+        AttachmentConflictChoice::Replace => {
+            let mut seen = HashSet::new();
+            let mut result: Vec<_> = normalized
+                .into_iter()
+                .rev()
+                .filter(|(name, _)| seen.insert(attachment_name_key(name)))
+                .collect();
+            result.reverse();
+            result
+        }
+        AttachmentConflictChoice::KeepBoth => {
+            let mut used = existing_attachment_keys(script, kind);
+            let incoming = normalized
+                .iter()
+                .map(|(name, _)| attachment_name_key(name))
+                .collect();
+            normalized
+                .into_iter()
+                .map(|(name, bytes)| {
+                    if used.insert(attachment_name_key(&name)) {
+                        (name, bytes)
+                    } else {
+                        (unused_attachment_name(&name, &mut used, &incoming), bytes)
+                    }
+                })
+                .collect()
+        }
+    }
+}
+
+fn attachment_raw(section: &Section, kind: AttachmentKind) -> Option<&RawSection> {
+    match (section, kind) {
+        (Section::Fonts(raw), AttachmentKind::Font)
+        | (Section::Graphics(raw), AttachmentKind::Graphic) => Some(raw),
+        _ => None,
+    }
+}
+
+fn attachment_section(raw: RawSection, kind: AttachmentKind) -> Section {
+    match kind {
+        AttachmentKind::Font => Section::Fonts(raw),
+        AttachmentKind::Graphic => Section::Graphics(raw),
+    }
+}
+
+fn drop_replaced_attachment_blocks(
+    raw: &mut RawSection,
+    kind: AttachmentKind,
+    replaced: &HashSet<String>,
+) {
+    let mut dropping = false;
+    raw.lines.retain(|line| {
+        let line = line.trim();
+        if let Some(name) = strip_prefix_ignore_ascii_case(line, kind.header_prefix()) {
+            dropping = replaced.contains(&attachment_name_key(name.trim()));
+        }
+        !dropping || is_ignored_attachment_line(line)
+    });
+}
+
+/// Builds a single undoable command after the caller asks about duplicates.
+/// Unchanged sections and all event data are left out of the undo command.
+#[must_use]
+pub fn build_reviewed_attachment_command(
+    script: &ScriptFile,
+    kind: AttachmentKind,
+    items: &[(String, Vec<u8>)],
+    choice: AttachmentConflictChoice,
+) -> Option<EditCommand> {
+    let output = attachment_batch_to_embed(script, kind, items, choice);
+    if output.is_empty() {
+        return None;
+    }
+
+    let replaced: HashSet<_> = if choice == AttachmentConflictChoice::Replace {
+        output
+            .iter()
+            .map(|(name, _)| attachment_name_key(name))
+            .collect()
+    } else {
+        HashSet::new()
+    };
+    let mut new_lines = Vec::new();
+    for (name, bytes) in output {
+        new_lines.push(format!("{} {name}", kind.header_prefix()));
+        new_lines.extend(ass_uuencode(bytes));
+    }
+    let mut changes = Vec::new();
+    for (index, section) in script.sections.iter().enumerate() {
+        let Some(before) = attachment_raw(section, kind) else {
+            continue;
+        };
+        let has_replaced = !replaced.is_empty()
+            && before.lines.iter().any(|line| {
+                strip_prefix_ignore_ascii_case(line.trim(), kind.header_prefix())
+                    .is_some_and(|name| replaced.contains(&attachment_name_key(name.trim())))
+            });
+        if new_lines.is_empty() && !has_replaced {
+            continue;
+        }
+        let mut after = before.clone();
+        if has_replaced {
+            drop_replaced_attachment_blocks(&mut after, kind, &replaced);
+        }
+        if !new_lines.is_empty() {
+            after.lines.append(&mut new_lines);
+        }
+        changes.push(AttachmentSectionChange {
+            index,
+            before: Some(section.clone()),
+            after: attachment_section(after, kind),
+        });
+    }
+    if !new_lines.is_empty() {
+        let header = match kind {
+            AttachmentKind::Font => "[Fonts]",
+            AttachmentKind::Graphic => "[Graphics]",
+        };
+        changes.push(AttachmentSectionChange {
+            index: script.sections.len(),
+            before: None,
+            after: attachment_section(
+                RawSection {
+                    header: header.to_owned(),
+                    lines: new_lines,
+                },
+                kind,
+            ),
+        });
+    }
+    Some(EditCommand::EditAttachmentSections(changes))
 }
 
 fn snapshot_attachment_sections(script: &ScriptFile) -> (Option<RawSection>, Option<RawSection>) {
@@ -1235,10 +1477,12 @@ fn trigger_attach_picker(
     if state.headless_no_rfd {
         return AttachmentsAction::None;
     }
+    // Picking files does not attach them. The host owns the eventual commit or cancellation.
+    state.status_message = None;
     let Some(hook) = crate::native_file_dialog_hook() else {
         return AttachmentsAction::RequestAttachFiles { kind };
     };
-    let (title, filter_label, exts, status_key, status_many_key, noun_one, noun_many) = match kind {
+    let (title, filter_label, exts) = match kind {
         AttachmentKind::Font => (
             catalog
                 .get("dlg-pick-attach-font")
@@ -1246,10 +1490,6 @@ fn trigger_attach_picker(
                 .unwrap_or("Attach Font"),
             catalog.get("dlg-fmt-fonts").unwrap_or("Fonts"),
             FONT_EXTENSIONS,
-            "status-attached-font",
-            "status-attached-fonts",
-            "font",
-            "fonts",
         ),
         AttachmentKind::Graphic => (
             catalog
@@ -1258,10 +1498,6 @@ fn trigger_attach_picker(
                 .unwrap_or("Attach Graphics"),
             catalog.get("dlg-fmt-graphics").unwrap_or("Graphics"),
             GRAPHIC_EXTENSIONS,
-            "status-attached-graphic",
-            "status-attached-graphics",
-            "graphic",
-            "graphics",
         ),
     };
     let paths = hook.pick_files(title, &[(filter_label, exts)]);
@@ -1282,23 +1518,12 @@ fn trigger_attach_picker(
     if items.len() == 1
         && let Some((filename, bytes)) = items.pop()
     {
-        let mut msg = String::new();
-        if !catalog.format_into(status_key, &[("name", &filename)], &mut msg) {
-            msg = format!("Attached {noun_one} '{filename}'.");
-        }
-        state.status_message = Some(msg);
         AttachmentsAction::AttachFile {
             kind,
             filename,
             bytes,
         }
     } else {
-        let count_s = items.len().to_string();
-        let mut msg = String::new();
-        if !catalog.format_into(status_many_key, &[("count", &count_s)], &mut msg) {
-            msg = format!("Attached {count_s} {noun_many}.");
-        }
-        state.status_message = Some(msg);
         AttachmentsAction::AttachFiles { kind, items }
     }
 }
@@ -1894,6 +2119,43 @@ mod tests {
                 .expect("occ 0 must remain untouched"),
             b"first-dup-bytes"
         );
+    }
+
+    #[test]
+    fn f12_picker_must_not_announce_success_before_review_or_commit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let f1 = dir.path().join("first.png");
+        let f2 = dir.path().join("second.png");
+        fs::write(&f1, b"original").expect("write first fixture");
+        fs::write(&f2, b"new").expect("write second fixture");
+        let catalog = Catalog::for_locale(Locale::En);
+        for files in [vec![], vec![f1.clone()], vec![f1, f2]] {
+            let expected = files.len();
+            let hook: Arc<dyn crate::NativeFileDialogHook> = Arc::new(TestDialogHook {
+                pick: files,
+                save: None,
+            });
+            let mut changed = false;
+            let mut state = AttachmentsDialogState {
+                status_message: Some("Attached graphic 'earlier.png'.".to_owned()),
+                ..AttachmentsDialogState::default()
+            };
+            let action = crate::with_thread_native_file_dialog_hook(hook, || {
+                trigger_attach_picker(AttachmentKind::Graphic, &mut state, &catalog, &mut changed)
+            });
+            assert_eq!(changed, expected != 0);
+            match action {
+                AttachmentsAction::None => assert_eq!(expected, 0),
+                AttachmentsAction::AttachFile { .. } => assert_eq!(expected, 1),
+                AttachmentsAction::AttachFiles { items, .. } => assert_eq!(items.len(), expected),
+                other => panic!("unexpected picker action: {other:?}"),
+            }
+            assert!(
+                state.status_message.is_none(),
+                "{expected} selections still display an old or premature success: {:?}",
+                state.status_message
+            );
+        }
     }
 
     #[test]

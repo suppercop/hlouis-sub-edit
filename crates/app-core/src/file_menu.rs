@@ -33,9 +33,7 @@ use subtitle_formats::{
     OpenOptions, SubtitleFormat, SubtitleFormatError, WriteOptions, open_subtitle_bytes,
 };
 use ui_dialogs::ActiveDialog;
-use ui_dialogs_extra::{
-    AttachmentKind, FontsCollectorMode, FontsLogLine, build_attach_many_command,
-};
+use ui_dialogs_extra::{AttachmentKind, FontsCollectorMode, FontsLogLine};
 use ui_shell::file_menu_state::{
     FileModal, NonAssSaveRequest, SecondVttChoice, UnsavedPendingAction,
 };
@@ -1598,21 +1596,6 @@ pub(crate) fn poll_fonts_collector(app: &mut EditorApp) {
                         });
                         app.notify_status(msg);
                     } else {
-                        if !out.attached_fonts.is_empty() {
-                            let count = out.attached_fonts.len();
-                            let cmd = build_attach_many_command(
-                                app.shell.doc.script(),
-                                AttachmentKind::Font,
-                                &out.attached_fonts,
-                            );
-                            if let Err(err) = app.commit_and_sync(
-                                &format!("attach {count} font(s)"),
-                                cmd,
-                                CommitType::ATTACHMENTS,
-                            ) {
-                                app.notify_error(err.to_string());
-                            }
-                        }
                         let done_msg = app
                             .shell
                             .catalog
@@ -1620,6 +1603,8 @@ pub(crate) fn poll_fonts_collector(app: &mut EditorApp) {
                             .unwrap_or("Fonts Collector completed.")
                             .to_owned();
                         app.notify_status(done_msg);
+                        app.shell
+                            .submit_attachment_batch(AttachmentKind::Font, out.attached_fonts);
                     }
                     app.shell.fonts_check.bump_generation();
                 }
@@ -2129,6 +2114,48 @@ mod tests {
     use super::*;
     use ass_core::{AssEvent, AssTime};
     use tempfile::tempdir;
+
+    #[test]
+    fn f12_fonts_collector_defers_duplicate_before_document_write() {
+        let mut script = ass_core::ScriptFile::new_default();
+        ui_dialogs_extra::attach_bytes(
+            &mut script,
+            AttachmentKind::Font,
+            "myfont.ttf",
+            b"old font",
+        );
+        let mut app = EditorApp::new_without_demo_media(script);
+        app.shell.dialogs.open = Some(ActiveDialog::FontsCheck);
+        let before = ass_core::serialize_ass(app.shell.doc.script());
+        let (_progress, progress_rx) = mpsc::channel();
+        let (done, done_rx) = mpsc::channel();
+        app.transport.fonts_collect_job = Some(FontsCollectJob {
+            doc_instance_id: app.shell.doc.instance_id(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            progress_rx,
+            done_rx,
+        });
+        done.send(Ok(FontsCollectOutcome {
+            report: fonts::FontCheckReport::default(),
+            log_lines: Vec::new(),
+            attached_fonts: vec![("myfont.ttf".to_owned(), b"replacement font".to_vec())],
+            output_dir: None,
+            cancelled: false,
+        }))
+        .unwrap();
+
+        poll_fonts_collector(&mut app);
+        assert!(
+            !app.shell.doc.is_dirty(),
+            "collector must ask before commit"
+        );
+        assert_eq!(ass_core::serialize_ass(app.shell.doc.script()), before);
+        assert_ne!(
+            app.shell.dialogs.open,
+            Some(ActiveDialog::FontsCheck),
+            "collector must open the conflict prompt"
+        );
+    }
 
     struct MicroDvdSavePath(PathBuf);
     impl crate::media::FileDialogs for MicroDvdSavePath {

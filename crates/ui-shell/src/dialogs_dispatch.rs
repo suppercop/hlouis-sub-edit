@@ -14,9 +14,9 @@ use template_doctor::{fix_all_safe, lint_script};
 use ui_dialogs::{ActiveDialog, DialogAction, HelpTopic};
 use ui_dialogs_extra::{
     AttachmentKind, AttachmentsAction, ChooseEncodingAction, FONT_EXTENSIONS, FontsCheckAction,
-    GRAPHIC_EXTENSIONS, PasteOverAction, SortDialogAction, build_attach_command,
-    build_attach_many_command, build_delete_attachment_occurrence_command,
-    extract_attachment_bytes_occurrence, native_file_dialog_hook,
+    GRAPHIC_EXTENSIONS, PasteOverAction, SortDialogAction,
+    build_delete_attachment_occurrence_command, extract_attachment_bytes_occurrence,
+    native_file_dialog_hook,
 };
 use ui_style_manager::{StyleEditorAction, StyleEditorState, StyleManagerUiAction};
 
@@ -241,87 +241,34 @@ impl AppShell {
         }
     }
 
-    fn handle_attachments_action(&mut self, att: &AttachmentsAction) {
+    fn handle_attachments_action(&mut self, att: AttachmentsAction) {
         match att {
             AttachmentsAction::None => {}
             AttachmentsAction::AttachFile {
                 kind,
                 filename,
                 bytes,
-            } => self.handle_attach_single(*kind, filename, bytes),
+            } => self.submit_attachment_batch(kind, vec![(filename, bytes)]),
             AttachmentsAction::AttachFiles { kind, items } => {
-                self.handle_attach_many(*kind, items);
+                self.submit_attachment_batch(kind, items);
             }
             AttachmentsAction::RequestAttachFiles { kind } => {
-                self.handle_request_attach_files(*kind);
+                self.handle_request_attach_files(kind);
             }
             AttachmentsAction::RequestExtract {
                 kind,
                 filename,
                 occurrence,
-            } => self.handle_request_extract_attachment(*kind, filename, *occurrence),
+            } => self.handle_request_extract_attachment(kind, &filename, occurrence),
             AttachmentsAction::Delete {
                 kind,
                 filename,
                 occurrence,
-            } => self.handle_delete_attachment(*kind, filename, *occurrence),
+            } => self.handle_delete_attachment(kind, &filename, occurrence),
             AttachmentsAction::Help => {
                 self.dialogs.open_help = Some(HelpTopic::Attachments);
             }
             AttachmentsAction::Close => self.dialogs.open = None,
-        }
-    }
-
-    fn handle_attach_single(&mut self, kind: AttachmentKind, filename: &str, bytes: &[u8]) {
-        let cmd = build_attach_command(self.doc.script(), kind, filename, bytes);
-        if let Err(err) = self.doc.commit(
-            format!("attach {filename}"),
-            cmd,
-            document::CommitType::ATTACHMENTS,
-        ) {
-            let err_str = err.to_string();
-            let msg = self.format_catalog("err-attach-failed", &[("error", &err_str)], || {
-                format!("Attach failed: {err_str}")
-            });
-            self.record_dialog_error(msg);
-        } else {
-            self.pending_error = None;
-            let fallback = format!("Attached '{filename}'");
-            self.set_status_localized("status-attached-file", &[("name", filename)], &fallback);
-        }
-    }
-
-    fn handle_attach_many(&mut self, kind: AttachmentKind, items: &[(String, Vec<u8>)]) {
-        let cmd = build_attach_many_command(self.doc.script(), kind, items);
-        let count = items.len();
-        let desc = if count == 1 {
-            format!("attach {}", items[0].0)
-        } else {
-            format!("attach {count} files")
-        };
-        if let Err(err) = self
-            .doc
-            .commit(desc, cmd, document::CommitType::ATTACHMENTS)
-        {
-            let err_str = err.to_string();
-            let msg = self.format_catalog("err-attach-failed", &[("error", &err_str)], || {
-                format!("Attach failed: {err_str}")
-            });
-            self.record_dialog_error(msg);
-        } else {
-            self.pending_error = None;
-            if count == 1 {
-                let fallback = format!("Attached '{}'", items[0].0);
-                self.set_status_localized(
-                    "status-attached-file",
-                    &[("name", &items[0].0)],
-                    &fallback,
-                );
-            } else {
-                let cnt_s = count.to_string();
-                let fallback = format!("Attached {count} file(s)");
-                self.set_status_localized("status-attached-files", &[("count", &cnt_s)], &fallback);
-            }
         }
     }
 
@@ -370,7 +317,7 @@ impl AppShell {
             }
         }
         if !items.is_empty() {
-            self.handle_attach_many(kind, &items);
+            self.submit_attachment_batch(kind, items);
         }
     }
 
@@ -467,7 +414,7 @@ impl AppShell {
 
     pub(crate) fn handle_extra_dialog_actions(
         &mut self,
-        att: &AttachmentsAction,
+        att: AttachmentsAction,
         fonts: &FontsCheckAction,
         enc: ChooseEncodingAction,
         paste_over: PasteOverAction,

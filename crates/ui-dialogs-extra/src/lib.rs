@@ -78,10 +78,11 @@ pub fn with_thread_native_file_dialog_hook<R>(
 }
 
 pub use attachments::{
-    AttachmentEntry, AttachmentKind, AttachmentsAction, AttachmentsDialogState, FONT_EXTENSIONS,
-    GRAPHIC_EXTENSIONS, ass_uudecode, ass_uuencode, attach_bytes, build_attach_command,
-    build_attach_many_command, build_delete_attachment_command,
-    build_delete_attachment_occurrence_command, delete_attachment, delete_attachment_occurrence,
+    AttachmentConflictChoice, AttachmentEntry, AttachmentKind, AttachmentsAction,
+    AttachmentsDialogState, FONT_EXTENSIONS, GRAPHIC_EXTENSIONS, ass_uudecode, ass_uuencode,
+    attach_bytes, build_attach_command, build_attach_many_command, build_delete_attachment_command,
+    build_delete_attachment_occurrence_command, build_reviewed_attachment_command,
+    conflicting_attachment_names, delete_attachment, delete_attachment_occurrence,
     extract_attachment_bytes, extract_attachment_bytes_occurrence, list_attachments,
     show_attachments_manager,
 };
