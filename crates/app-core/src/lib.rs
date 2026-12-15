@@ -828,7 +828,6 @@ impl EditorApp {
         let fonts: Box<dyn FontProvider> = Box::new(BasicFontProvider::default());
         shell.available_fonts = fonts.available_fonts();
         let autosave_cfg = resolve_autosave_config(&shell.settings);
-        let applied_autosave_dir_preference = shell.settings.paths.autosave_dir.clone();
         let iface_panes = (
             shell.settings.interface.show_video,
             shell.settings.interface.show_audio,
@@ -836,12 +835,12 @@ impl EditorApp {
         let prefs_log_max = shell.settings.advanced.log_max_entries;
         shell.dialogs.models.sync_from_settings(&shell.settings);
         Self {
+            applied_autosave_dir_preference: shell.settings.paths.autosave_dir.clone(),
             shell,
             current_path: None,
             mkv_source_path: None,
             mkv_picker_records_recent: false,
             autosave_cfg,
-            applied_autosave_dir_preference,
             autosave_worker: None,
             autosave_worker_dir: None,
             protected_autosave_draft: [None; 2],
@@ -3657,7 +3656,10 @@ impl EditorApp {
             let name = name.to_string_lossy();
             let marker = name.to_ascii_lowercase();
             if marker.ends_with(".session.lock")
-                || (marker.starts_with(".hlouis_session.") && marker.ends_with(".lock"))
+                || (marker.starts_with(".hlouis_session.")
+                    && Path::new(&marker)
+                        .extension()
+                        .is_some_and(|ext| ext == "lock"))
                 || recovery::is_recoverable_autosave_or_crash_filename(&name)
             {
                 return Err(occupied());
