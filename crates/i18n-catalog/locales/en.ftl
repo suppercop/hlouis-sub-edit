@@ -265,6 +265,7 @@ mkv-import-separate = Open each selected track as a separate document
 mkv-import-unsupported-codec = Unsupported subtitle format
 mkv-import-bitmap-disabled = Bitmap subtitle track (PGS/VobSub) cannot be edited as text
 mkv-import-zero-events = Selected track yielded 0 subtitle events
+mkv-import-grid-conflict = Tracks { $first } and { $second } have different ASS resolutions ({ $key }). Import one at a time and resample to a common grid before combining them.
 hlouis-select-by-style = Select by Style
 hlouis-clean-whitespace = Clean Text & Punctuation
 kara-templater-run = Apply Karaoke Template

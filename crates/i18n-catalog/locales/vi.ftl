@@ -265,6 +265,7 @@ mkv-import-separate = Mở mỗi track đã chọn thành một tài liệu riê
 mkv-import-unsupported-codec = Định dạng phụ đề này chưa được hỗ trợ
 mkv-import-bitmap-disabled = Phụ đề dạng ảnh (PGS/VobSub) không thể sửa trực tiếp dạng văn bản
 mkv-import-zero-events = Track đã chọn không có dòng phụ đề nào (0 events)
+mkv-import-grid-conflict = Track { $first } và { $second } có độ phân giải ASS khác nhau ({ $key }). Hãy nhập từng track rồi đổi về cùng độ phân giải trước khi gộp.
 hlouis-select-by-style = Chọn theo Style
 hlouis-clean-whitespace = Dọn văn bản & dấu câu
 kara-templater-run = Chạy Karaoke Templater

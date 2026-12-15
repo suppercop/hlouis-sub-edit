@@ -89,6 +89,26 @@ impl Default for MkvImportDialogState {
     }
 }
 
+/// One message for the track picker, direct import and background error notice.
+#[must_use]
+pub fn import_error_message(error: &ImportError, catalog: &Catalog) -> String {
+    if let ImportError::IncompatibleAssGrid { first, second, key } = error {
+        let mut message = String::new();
+        if catalog.format_into(
+            "mkv-import-grid-conflict",
+            &[
+                ("first", &first.to_string()),
+                ("second", &second.to_string()),
+                ("key", key),
+            ],
+            &mut message,
+        ) {
+            return message;
+        }
+    }
+    error.to_string()
+}
+
 impl MkvImportDialogState {
     /// Initializes dialog state from a populated [`TrackPickerModel`].
     #[must_use]
@@ -133,7 +153,7 @@ impl MkvImportDialogState {
                 self.status_warning = Some(format!("{zero_msg}: {err}"));
             }
             Err(err) => {
-                self.status_warning = Some(err.to_string());
+                self.status_warning = Some(import_error_message(err, catalog));
             }
             Ok(output) => {
                 let empty = match output {
@@ -1247,6 +1267,23 @@ mod tests {
                 let _ = show_mkv_import_dialog(ui, &mut st, &cat);
             });
             harness.run();
+        }
+    }
+
+    #[test]
+    fn incompatible_grid_message_names_tracks_and_gives_a_safe_next_step() {
+        let err = ImportError::IncompatibleAssGrid {
+            first: 12,
+            second: 23,
+            key: "LayoutResX",
+        };
+        for (locale, action) in [(Locale::En, "one at a time"), (Locale::Vi, "từng track")] {
+            let mut state = MkvImportDialogState::default();
+            state.record_import_result(Err(&err), &Catalog::for_locale(locale));
+            let warning = state.status_warning.expect("visible conflict warning");
+            for part in ["12", "23", "LayoutResX", action] {
+                assert!(warning.contains(part), "{warning}");
+            }
         }
     }
 

@@ -785,7 +785,8 @@ fn poll_import_job(app: &mut EditorApp) {
                     );
                     app.shell.dialogs.open = Some(ActiveDialog::MkvImport);
                     app.last_open_dialog = app.shell.dialogs.open;
-                    app.notify_error(format!("mkv/import: {err}"));
+                    let message = ui_mkv_import::import_error_message(&err, &app.shell.catalog);
+                    app.notify_error(format!("mkv/import: {message}"));
                 }
             }
         }

@@ -379,3 +379,133 @@ fn fused_import_tracks_matches_plain_extract_plus_srt_converter_equivalence() {
     assert_eq!(t2_fused[0].2, r"Hello\N{\i1}World{\i} \h!");
     assert_eq!(t2_fused[1].2, "Kanjireading");
 }
+
+fn mkv_with_grids(a: &str, b: &str) -> Vec<u8> {
+    let mut tracks = Vec::new();
+    let mut cluster = elem_uint(id::CLUSTER_TIMESTAMP, 0);
+    for (num, codec, grid, data) in [
+        (1, "S_TEXT/ASS", a, "0,0,Default,,0,0,0,,MAIN"),
+        (
+            2,
+            "S_TEXT/ASS",
+            b,
+            r"0,0,Default,,0,0,0,,{\pos(1440,810)}SIGN",
+        ),
+        (3, "S_TEXT/UTF8", "", "SRT"),
+    ] {
+        let mut entry = elem_uint(id::TRACK_NUMBER, num);
+        entry.extend(elem_uint(id::TRACK_TYPE, 17));
+        entry.extend(elem_str(id::CODEC_ID, codec));
+        if codec == "S_TEXT/ASS" {
+            let header = format!("[Script Info]\nScriptType: v4.00+\n{grid}\n");
+            entry.extend(elem_str(id::CODEC_PRIVATE, &header));
+        }
+        tracks.extend(elem(id::TRACK_ENTRY, &entry));
+        cluster.extend(elem(
+            id::SIMPLE_BLOCK,
+            &block_payload(num, 0, data.as_bytes()),
+        ));
+    }
+    let mut segment = elem(id::INFO, &elem_uint(id::TIMESTAMP_SCALE, 1_000_000));
+    segment.extend(elem(id::TRACKS, &tracks));
+    segment.extend(elem(id::CLUSTER, &cluster));
+    let mut mkv = elem(id::EBML, &elem_str(0x4282, "matroska"));
+    mkv.extend(elem(id::SEGMENT, &segment));
+    mkv
+}
+
+#[test]
+fn incompatible_ass_grids_refuse_merge_but_leave_separate_tracks_intact() {
+    let a = "PlayResX: 1280\nPlayResY: 720";
+    let b = "PlayResX: 1920\nPlayResY: 1080";
+    let mkv = mkv_with_grids(a, b);
+    for selected in [&[1, 2][..], &[2, 1], &[3, 1, 2], &[1, 3, 2]] {
+        let result = import_tracks_with_warnings(
+            Cursor::new(&mkv),
+            selected,
+            MultiTrackMode::MergeSeparateStyles,
+        );
+        let expected_tracks = if selected[0] == 2 { (2, 1) } else { (1, 2) };
+        assert!(
+            matches!(
+                result,
+                Err(ImportError::IncompatibleAssGrid { first, second, key: "PlayResX" })
+                    if (first, second) == expected_tracks
+            ),
+            "merge should fail: {selected:?}"
+        );
+    }
+    let (out, _) =
+        import_tracks_with_warnings(Cursor::new(&mkv), &[1, 2], MultiTrackMode::SeparateScripts)
+            .unwrap();
+    let ImportOutput::Separate(rows) = out else {
+        panic!("expected separate scripts")
+    };
+    assert_eq!(rows.len(), 2);
+    for ((track, script), (number, width, text)) in rows
+        .iter()
+        .zip([(1, "1280", "MAIN"), (2, "1920", r"{\pos(1440,810)}SIGN")])
+    {
+        assert_eq!(track.number, number);
+        assert_eq!(script.script_info().unwrap().get("PlayResX"), Some(width));
+        assert_eq!(script.events().next().unwrap().text(), text);
+    }
+}
+
+#[test]
+fn same_grid_and_srt_first_keep_authored_dimensions_without_changing_event_order() {
+    let a = "PlayResX: 1920\nPlayResY: 1080\nLayoutResX: 1280\nLayoutResY: 720";
+    let b = "playresx: 01920\nPlayResY: 1080 \nLayoutResX: 1280\nLayoutResY: 00720";
+    let mkv = mkv_with_grids(a, b);
+    for selected in [&[1, 2][..], &[1, 3, 2], &[3, 1, 2], &[3, 1], &[1]] {
+        let (out, _) = import_tracks_with_warnings(
+            Cursor::new(&mkv),
+            selected,
+            MultiTrackMode::MergeSeparateStyles,
+        )
+        .unwrap();
+        let ImportOutput::Merged(script) = out else {
+            panic!("expected merge")
+        };
+        let info = script.script_info().unwrap();
+        assert_eq!(info.get("PlayResX"), Some("1920"));
+        assert_eq!(info.get("LayoutResY"), Some("720"));
+        let texts: Vec<_> = script.events().map(ass_core::AssEvent::text).collect();
+        let expected: Vec<_> = selected
+            .iter()
+            .map(|num| match num {
+                1 => "MAIN",
+                2 => r"{\pos(1440,810)}SIGN",
+                _ => "SRT",
+            })
+            .collect();
+        assert_eq!(texts, expected);
+    }
+}
+
+#[test]
+fn layout_mismatch_is_not_made_safe_by_equal_playres() {
+    let a = "PlayResX: 1920\nPlayResY: 1080\nLayoutResX: 1280\nLayoutResY: 720";
+    for b in [
+        "PlayResX: 1920\nPlayResY: 1080\nLayoutResX: 1280\nLayoutResY: 960",
+        "PlayResX: 1920\nPlayResY: 1080",
+    ] {
+        let mkv = mkv_with_grids(a, b);
+        let result = import_tracks_with_warnings(
+            Cursor::new(&mkv),
+            &[1, 2],
+            MultiTrackMode::MergeSeparateStyles,
+        );
+        assert!(
+            matches!(
+                result,
+                Err(ImportError::IncompatibleAssGrid {
+                    first: 1,
+                    second: 2,
+                    key: "LayoutResX" | "LayoutResY",
+                })
+            ),
+            "incompatible layout: {b}"
+        );
+    }
+}

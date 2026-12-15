@@ -3377,7 +3377,10 @@ impl EditorApp {
                     &[],
                     &self.shell.catalog,
                 );
-                return Err(AppError::Mkv(err.to_string()));
+                return Err(AppError::Mkv(ui_mkv_import::import_error_message(
+                    &err,
+                    &self.shell.catalog,
+                )));
             }
         };
         mkv_host::apply_imported_mkv_output(self, &mkv_path, out, &warnings)
