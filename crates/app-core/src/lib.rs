@@ -3932,6 +3932,14 @@ impl EditorApp {
         cmd_id: &str,
         from_pending_queue: bool,
     ) -> Result<(), AppError> {
+        let grid = &self.shell.grid.model;
+        if matches!(cmd_id, "edit/line/delete" | "edit/line/cut")
+            && (self.shell.doc.selection().is_empty()
+                || (grid.has_filter_mask() && grid.visible_row_count() == 0))
+        {
+            // A row command cannot fall back to a hidden selection, or queue an empty Cut.
+            return Ok(());
+        }
         if self.shell.video.is_approximate()
             && (cmd_id.starts_with("time/snap/")
                 || cmd_id.starts_with("video/frame/")

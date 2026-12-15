@@ -4938,6 +4938,9 @@ impl AppShell {
                                         self.doc.set_selection(act_row, &sel);
                                     } else if let Some(row) = act_row {
                                         self.doc.set_selection(Some(row), &[row]);
+                                    } else if self.grid.model.visible_row_count() == 0 {
+                                        // A zero-result filter clears the document's selection too.
+                                        self.sync_diverged_grid_selection_to_doc();
                                     }
                                 }
                             }
