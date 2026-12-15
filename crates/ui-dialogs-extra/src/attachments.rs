@@ -65,6 +65,8 @@ fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a st
         .map(|_| &s[prefix.len()..])
 }
 
+const ATTACHMENT_LINE_WIDTH: usize = 80;
+
 /// Encodes raw binary bytes using ASS uuencoding (Aegisub `libaegisub/ass/uuencode.cpp`):
 /// 3 bytes -> 4 ASCII characters (`value + 33`), wrapped at 80 characters per line.
 #[must_use]
@@ -74,11 +76,14 @@ pub fn ass_uuencode(data: &[u8]) -> Vec<String> {
         return Vec::new();
     }
     let total_chars = (data.len() * 4).div_ceil(3);
-    let mut lines = Vec::with_capacity(total_chars.div_ceil(80));
-    let mut line = String::with_capacity(80);
+    let mut lines = Vec::with_capacity(total_chars.div_ceil(ATTACHMENT_LINE_WIDTH));
+    let mut line = String::with_capacity(ATTACHMENT_LINE_WIDTH);
     let push_byte = |b: u8, lines: &mut Vec<String>, line: &mut String| {
-        if line.len() == 80 {
-            lines.push(std::mem::replace(line, String::with_capacity(80)));
+        if line.len() == ATTACHMENT_LINE_WIDTH {
+            lines.push(std::mem::replace(
+                line,
+                String::with_capacity(ATTACHMENT_LINE_WIDTH),
+            ));
         }
         line.push(char::from(b + 33));
     };
@@ -167,18 +172,29 @@ pub fn ass_uudecode(lines: &[String]) -> Result<Vec<u8>, String> {
     ass_uudecode_lines(lines.iter().map(String::as_str), total_chars)
 }
 
+fn is_ignored_attachment_line(trimmed: &str) -> bool {
+    // Semicolon is a valid ASS uuencode digit. Inside an attachment, prefer
+    // data when the line fits the payload alphabet and wrapping. Ordinary
+    // comments such as "; note" cannot be uuencoded data.
+    trimmed.is_empty()
+        || (trimmed.starts_with(';')
+            && (!(2..=ATTACHMENT_LINE_WIDTH).contains(&trimmed.len())
+                || trimmed.len() % 4 == 1
+                || !trimmed.bytes().all(|b| (33..=96).contains(&b))))
+}
+
 /// Parses a `[Fonts]` or `[Graphics]` raw section into `(filename, line_slice)` entries
 /// borrowing directly from `raw.lines` without cloning data lines.
 ///
-/// Skips ASS `; comment` lines and ignores blank header filenames (`fontname:` / `filename:`
-/// with empty remainder) so comments are never decoded as uuencoded payload (`H10B-06`).
+/// Skips comments and ignores blank header filenames (`fontname:` / `filename:`
+/// with empty remainder), but preserves payload lines starting with a semicolon.
 fn parse_section_slices(raw: &RawSection, kind: AttachmentKind) -> Vec<(&str, Vec<&str>)> {
     let prefix = kind.header_prefix();
     let mut entries: Vec<(&str, Vec<&str>)> = Vec::new();
     let mut active_header_valid = false;
     for line in &raw.lines {
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with(';') {
+        if is_ignored_attachment_line(trimmed) {
             continue;
         }
         if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, prefix) {
@@ -217,7 +233,7 @@ fn list_attachments_into(script: &ScriptFile, out: &mut Vec<AttachmentEntry>) {
         let mut current: Option<AttachmentEntry> = None;
         for line in &raw.lines {
             let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with(';') {
+            if is_ignored_attachment_line(trimmed) {
                 continue;
             }
             if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, prefix) {
@@ -378,14 +394,14 @@ pub fn extract_attachment_bytes_occurrence(
 }
 
 /// Deletes the first matching attachment from `script`, removing the section if empty
-/// while preserving any leading `; comment` lines in sections that retain entries.
+/// while preserving `; comment` lines in sections that retain entries.
 /// Returns `true` if an attachment was removed.
 pub fn delete_attachment(script: &mut ScriptFile, kind: AttachmentKind, filename: &str) -> bool {
     delete_attachment_occurrence(script, kind, filename, 0)
 }
 
 /// Deletes the `occurrence`-th (0-based) matching attachment named `filename` from `script`,
-/// preserving leading comments when other entries remain. Returns `true` if removed.
+/// preserving comments when other entries remain. Returns `true` if removed.
 pub fn delete_attachment_occurrence(
     script: &mut ScriptFile,
     kind: AttachmentKind,
@@ -404,55 +420,43 @@ pub fn delete_attachment_occurrence(
             continue;
         };
 
-        let mut leading_comments: Vec<String> = Vec::new();
-        let mut saw_header = false;
-        let mut entries: Vec<(String, Vec<String>)> = Vec::new();
-        let mut active_header_valid = false;
-        for line in &raw.lines {
-            let trimmed = line.trim();
-            if !saw_header && trimmed.starts_with(';') {
-                leading_comments.push(line.clone());
+        let mut delete_range = None;
+        let mut attachment_count = 0;
+        for (idx, line) in raw.lines.iter().enumerate() {
+            let Some(rest) = strip_prefix_ignore_ascii_case(line.trim(), prefix) else {
                 continue;
+            };
+            // Any header, including an empty one, ends the previous payload.
+            if let Some((_, end)) = &mut delete_range
+                && *end == raw.lines.len()
+            {
+                *end = idx;
             }
-            if trimmed.is_empty() || trimmed.starts_with(';') {
-                continue;
-            }
-            if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, prefix) {
-                saw_header = true;
-                let name = rest.trim();
-                if name.is_empty() {
-                    active_header_valid = false;
-                } else {
-                    active_header_valid = true;
-                    entries.push((name.to_owned(), Vec::new()));
+            let name = rest.trim();
+            if !name.is_empty() {
+                attachment_count += 1;
+                if name == filename && delete_range.is_none() {
+                    if matched_seen == occurrence {
+                        delete_range = Some((idx, raw.lines.len()));
+                    } else {
+                        matched_seen += 1;
+                    }
                 }
-            } else if active_header_valid && let Some((_, data_lines)) = entries.last_mut() {
-                data_lines.push(trimmed.to_owned());
             }
         }
 
-        let mut delete_pos = None;
-        for (idx, (n, _)) in entries.iter().enumerate() {
-            if n == filename {
-                if matched_seen == occurrence {
-                    delete_pos = Some(idx);
-                    break;
-                }
-                matched_seen += 1;
-            }
-        }
-
-        if let Some(pos) = delete_pos {
-            entries.remove(pos);
+        if let Some((start, end)) = delete_range {
             removed = true;
-            if entries.is_empty() {
+            if attachment_count == 1 {
                 remove_sec_idx = Some(sec_idx);
             } else {
-                raw.lines = leading_comments;
-                for (n, data_lines) in entries {
-                    raw.lines.push(format!("{prefix} {n}"));
-                    raw.lines.extend(data_lines);
-                }
+                // Keep other attachments and ordinary comments verbatim.
+                let mut idx = 0;
+                raw.lines.retain(|line| {
+                    let keep = idx < start || idx >= end || is_ignored_attachment_line(line.trim());
+                    idx += 1;
+                    keep
+                });
             }
             break;
         }
@@ -1651,6 +1655,123 @@ mod tests {
                 .expect("remaining attachment still valid"),
             b"alpha"
         );
+    }
+
+    #[test]
+    fn attachments_semicolon_payload_roundtrips_fonts_and_graphics_after_save_reopen() {
+        let mut script = ScriptFile::new_default();
+        let cases = [
+            (AttachmentKind::Font, "fixture.ttf", 121),
+            (AttachmentKind::Graphic, "fixture.png", 122),
+        ];
+        for (kind, name, len) in cases {
+            // Two full 60-byte chunks and a 1- or 2-byte tail. Encoding
+            // (0x68 >> 2) + 33 yields a leading semicolon.
+            let bytes = vec![0x68; len];
+            attach_bytes(&mut script, kind, name, &bytes);
+            let raw = script
+                .sections
+                .iter_mut()
+                .find_map(|sec| match (kind, sec) {
+                    (AttachmentKind::Font, Section::Fonts(raw))
+                    | (AttachmentKind::Graphic, Section::Graphics(raw)) => Some(raw),
+                    _ => None,
+                })
+                .expect("attachment section");
+            assert_eq!(
+                raw.lines[1..].iter().map(String::len).collect::<Vec<_>>(),
+                [80, 80, len - 119]
+            );
+            assert!(raw.lines[1..].iter().all(|line| line.starts_with(';')));
+            raw.lines[1] = format!("  {}\t", raw.lines[1]);
+            raw.lines.insert(0, "; comment before header".to_owned());
+            raw.lines.insert(3, "  ; COMMENT INSIDE PAYLOAD".to_owned());
+            raw.lines
+                .push(";lowercase comment after payload".to_owned());
+        }
+
+        let dir = tempfile::tempdir().expect("temp directory");
+        let path = dir.path().join("attachment-payload.ass");
+        fs::write(&path, ass_core::serialize_ass(&script)).expect("save synthetic ASS");
+        let persisted = fs::read_to_string(&path).expect("read synthetic ASS");
+        let reopened = ass_core::parse_ass(&persisted).value;
+        let list = list_attachments(&reopened);
+        assert_eq!(list.len(), cases.len());
+        for ((kind, name, len), entry) in cases.into_iter().zip(list) {
+            assert_eq!(entry.kind, kind);
+            assert_eq!(entry.filename, name);
+            assert_eq!(entry.occurrence, 0);
+            assert_eq!(entry.encoded_bytes, (len * 4).div_ceil(3));
+            assert_eq!(entry.decoded_bytes, len);
+            assert_eq!(
+                extract_attachment_bytes(&reopened, kind, name).expect("extract after reopening"),
+                vec![0x68; len]
+            );
+        }
+    }
+
+    #[test]
+    fn attachments_delete_occurrence_keeps_surviving_semicolon_payload_and_comments() {
+        let keep = vec![0x68; 61];
+        let remove = b"second duplicate";
+        let mut lines = vec![
+            "  ; leading comment".to_owned(),
+            "  FontName: Dup.ttf  ".to_owned(),
+        ];
+        let mut keep_encoded = ass_uuencode(&keep);
+        keep_encoded[0] = format!("\t{} ", keep_encoded[0]);
+        let inline = "; INLINE COMMENT KEPT".to_owned();
+        lines.extend(keep_encoded);
+        lines.insert(3, inline.clone());
+        let original = lines.clone();
+        lines.push("fontname: Dup.ttf".to_owned());
+        lines.extend(ass_uuencode(remove));
+        let trailing = "; trailing note on duplicate".to_owned();
+        lines.push(trailing.clone());
+
+        let mut script = ScriptFile::new_default();
+        script.sections.push(Section::Fonts(RawSection {
+            header: "[Fonts]".to_owned(),
+            lines,
+        }));
+        let list = list_attachments(&script);
+        assert_eq!(
+            list.iter().map(|e| e.occurrence).collect::<Vec<_>>(),
+            [0, 1]
+        );
+        assert_eq!(
+            extract_attachment_bytes_occurrence(&script, AttachmentKind::Font, "Dup.ttf", 1)
+                .expect("extract second occurrence"),
+            remove
+        );
+        assert!(delete_attachment_occurrence(
+            &mut script,
+            AttachmentKind::Font,
+            "Dup.ttf",
+            1
+        ));
+
+        // Neither the surviving attachment bytes nor unrelated raw comments/formatting change.
+        assert_eq!(
+            extract_attachment_bytes(&script, AttachmentKind::Font, "Dup.ttf")
+                .expect("extract surviving occurrence"),
+            keep
+        );
+        let rest = list_attachments(&script);
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].occurrence, 0);
+        assert_eq!(rest[0].decoded_bytes, keep.len());
+        let raw = script
+            .sections
+            .iter()
+            .find_map(|sec| match sec {
+                Section::Fonts(raw) => Some(raw),
+                _ => None,
+            })
+            .expect("fonts section");
+        let mut expected = original;
+        expected.push(trailing);
+        assert_eq!(raw.lines, expected);
     }
 
     struct TestDialogHook {
