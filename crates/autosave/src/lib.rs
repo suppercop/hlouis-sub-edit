@@ -1214,7 +1214,7 @@ impl SessionLock {
                 let stem = format!("{safe_stem}.p{cur_pid}-{seq}");
                 if !scan
                     .reserved
-                    .iter()
+                    .keys()
                     .any(|s| recovery_owner::stems_eq(s, &stem))
                 {
                     break stem;
@@ -1348,11 +1348,21 @@ struct SessionMarkerScan {
     had_stale: bool,
     had_corrupt: bool,
     isolate: bool,
-    reserved: Vec<String>,
+    // A raw stem can have many versions but only needs one reservation.
+    // The flag distinguishes retained modern autosaves from lock-only/panic names.
+    reserved: HashMap<String, bool>,
     warnings: Vec<String>,
 }
 
 impl SessionMarkerScan {
+    fn reserve(&mut self, stem: &str, has_modern_autosave: bool) {
+        if let Some(present) = self.reserved.get_mut(stem) {
+            *present |= has_modern_autosave;
+        } else {
+            self.reserved.insert(stem.to_owned(), has_modern_autosave);
+        }
+    }
+
     fn note_unconfirmed(&mut self, dir: &Path, stem: &str, path: &Path, status: &LockStatus) {
         self.isolate = true;
         if *status == LockStatus::Corrupt {
@@ -1377,14 +1387,39 @@ impl SessionMarkerScan {
 
 fn inspect_secondary_markers(dir: &Path, stem: &str) -> Result<SessionMarkerScan, AutosaveError> {
     let mut scan = SessionMarkerScan::default();
-    let mut stale_markers: Vec<(String, PathBuf)> = Vec::new();
-    let mut autosave_names: Vec<String> = Vec::new();
+    let mut stale_markers = Vec::new();
     for entry in fs::read_dir(dir).map_err(|e| classify_io_err(dir.to_path_buf(), e))? {
         let entry = entry.map_err(|e| classify_io_err(dir.to_path_buf(), e))?;
         let fname = entry.file_name();
-        if scan.primary == PrimaryMarker::NotListed && may_name_session_marker(&fname, stem) {
-            scan.primary = PrimaryMarker::Possible;
+
+        if has_session_marker_suffix(&fname) {
+            if scan.primary == PrimaryMarker::NotListed && may_name_session_marker(&fname, stem) {
+                scan.primary = PrimaryMarker::Possible;
+            }
+            let Some(raw) = fname
+                .to_str()
+                .and_then(|name| secondary_marker_stem(name, stem))
+            else {
+                continue;
+            };
+            let path = entry.path();
+            scan.reserve(raw, false);
+            match inspect_before_acquire(&path) {
+                LockStatus::Live { pid, .. } => {
+                    scan.live_pid.get_or_insert(pid);
+                }
+                LockStatus::Stale => {
+                    scan.had_stale = true;
+                    stale_markers.push(path);
+                }
+                status @ (LockStatus::Corrupt | LockStatus::Unknown) => {
+                    scan.note_unconfirmed(dir, raw, &path, &status);
+                }
+                LockStatus::Absent => {}
+            }
+            continue;
         }
+
         let Some(name) = fname.to_str() else {
             continue;
         };
@@ -1392,43 +1427,38 @@ fn inspect_secondary_markers(dir: &Path, stem: &str) -> Result<SessionMarkerScan
             if recovery_owner::stems_eq(quarantined, stem) {
                 scan.isolate = true;
                 scan.had_corrupt = true;
-                scan.reserved.push(quarantined.to_owned());
+                scan.reserve(quarantined, false);
             } else if quarantined.rsplit_once(".p").is_some_and(|(base, tag)| {
                 recovery_owner::stems_eq(base, stem) && is_instance_tag(tag)
             }) {
                 scan.had_corrupt = true;
-                scan.reserved.push(quarantined.to_owned());
-            }
-            continue;
-        }
-        if let Some(raw) = secondary_marker_stem(name, stem) {
-            let path = entry.path();
-            scan.reserved.push(raw.to_owned());
-            match inspect_before_acquire(&path) {
-                LockStatus::Live { pid, .. } => {
-                    scan.live_pid.get_or_insert(pid);
-                }
-                LockStatus::Stale => {
-                    scan.had_stale = true;
-                    stale_markers.push((format!("{raw}.AUTOSAVE."), path));
-                }
-                status @ (LockStatus::Corrupt | LockStatus::Unknown) => {
-                    scan.note_unconfirmed(dir, raw, &path, &status);
-                }
-                LockStatus::Absent => {}
+                scan.reserve(quarantined, false);
             }
         } else if name.contains(".p")
             && let Some((raw, base, pid, _)) = parse_autosave_or_recovery_parts(name)
             && pid.is_some()
             && recovery_owner::stems_eq(base, stem)
         {
-            scan.reserved.push(raw.to_owned());
-            autosave_names.push(name.to_owned());
+            // Stale-marker retention has always required the exact modern
+            // raw-stem prefix; panic dumps still reserve their name but are
+            // not promoted to count-based autosaves.
+            let modern = name
+                .strip_prefix(raw)
+                .is_some_and(|suffix| suffix.starts_with(".AUTOSAVE."));
+            scan.reserve(raw, modern);
         }
     }
-    // Prune stale secondary markers that have no remaining autosaves so they never accumulate.
-    for (prefix, path) in stale_markers {
-        if !autosave_names.iter().any(|n| n.starts_with(&prefix)) {
+    // Reuse the same stem reservations instead of retaining each autosave's
+    // full filename and running another snapshot lookup for every stale marker.
+    for path in stale_markers {
+        let has_autosave = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".session.lock"))
+            .and_then(|raw| scan.reserved.get(raw))
+            .copied()
+            .unwrap_or(false);
+        if !has_autosave {
             // Best-effort orphan cleanup; must not block lock acquisition if already removed.
             let _ = fs::remove_file(path);
         }
@@ -1442,15 +1472,14 @@ fn session_marker_name(name: &str) -> Option<&str> {
     suffix.eq_ignore_ascii_case(SUFFIX).then_some(stem)
 }
 
-fn may_name_session_marker(name: &std::ffi::OsStr, stem: &str) -> bool {
+fn has_session_marker_suffix(name: &std::ffi::OsStr) -> bool {
     const SUFFIX: &[u8] = b".session.lock";
     let raw = name.as_encoded_bytes();
-    if !raw
-        .get(raw.len().saturating_sub(SUFFIX.len())..)
+    raw.get(raw.len().saturating_sub(SUFFIX.len())..)
         .is_some_and(|suffix| suffix.eq_ignore_ascii_case(SUFFIX))
-    {
-        return false;
-    }
+}
+
+fn may_name_session_marker(name: &std::ffi::OsStr, stem: &str) -> bool {
     name.to_str()
         .and_then(session_marker_name)
         .is_none_or(|candidate| {
@@ -2488,7 +2517,7 @@ fn prune_old_autosaves(
             && has_ass_extension(name)
         {
             files.push(fname);
-        } else if !marker_maybe_present {
+        } else if !marker_maybe_present && has_session_marker_suffix(&fname) {
             marker_maybe_present = may_name_session_marker(&fname, safe_stem);
         }
     }
@@ -3016,6 +3045,46 @@ mod tests {
         let after = canonical_path_hash(&new_file);
         assert_eq!(before, after);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn w23_core12_one_reservation_per_secondary_stem_retains_modern_snapshots() {
+        let dir = temp_test_dir("core12_secondary_reservation");
+        let with_versions = "episode.p999999999-1";
+        let orphan = "episode.p999999999-2";
+        for raw in [with_versions, orphan] {
+            fs::write(
+                dir.join(format!("{raw}.session.lock")),
+                b"pid=999999999\nstart_time=1\nts=1\n",
+            )
+            .expect("seed synthetic stale marker");
+        }
+        for seq in 0..24 {
+            let path = dir.join(format!(
+                "{with_versions}.AUTOSAVE.1700000000000-{seq:08}.ass"
+            ));
+            fs::write(path, b"synthetic version").expect("seed synthetic version");
+        }
+        let guard = lock_session_guard(&dir.join("episode.session.lock")).expect("scan guard");
+        let scan = inspect_secondary_markers(&dir, "episode").expect("scan once");
+        assert!(scan.had_stale);
+        assert_eq!(
+            scan.reserved.len(),
+            2,
+            "one reservation per stem, not per version"
+        );
+        assert_eq!(scan.reserved.get(with_versions), Some(&true));
+        assert!(dir.join(format!("{with_versions}.session.lock")).is_file());
+        assert!(!dir.join(format!("{orphan}.session.lock")).exists());
+        drop(guard);
+        for entry in fs::read_dir(&dir).expect("isolated fixture") {
+            let entry = entry.expect("fixture entry");
+            let path = entry.path();
+            assert_eq!(path.parent(), Some(dir.as_path()));
+            assert!(entry.file_type().expect("fixture type").is_file());
+            fs::remove_file(path).expect("remove generated fixture file");
+        }
+        fs::remove_dir(dir).expect("clean empty synthetic directory");
     }
 
     #[test]
