@@ -3305,6 +3305,13 @@ impl EditorApp {
                     );
                 }
             }
+            "video/timecodes/open/recent" => {
+                if let Some(path) = self.shell.file_menu.pending_recent_timecodes_open.take()
+                    && let Err(err) = self.load_aux_timecodes_file(&path)
+                {
+                    self.notify_error(err.to_string());
+                }
+            }
             "timecode/save" | "video/timecodes/save" => {
                 let title = self
                     .shell
@@ -3388,6 +3395,13 @@ impl EditorApp {
                         "status-keyframes-open-cancelled",
                         "Open Keyframes cancelled or unavailable",
                     );
+                }
+            }
+            "video/keyframes/open/recent" => {
+                if let Some(path) = self.shell.file_menu.pending_recent_keyframes_open.take()
+                    && let Err(err) = self.load_aux_keyframes_file(&path)
+                {
+                    self.notify_error(err.to_string());
                 }
             }
             "keyframe/save" | "video/keyframes/save" => {
