@@ -14,6 +14,7 @@ const DECOYS: &[&str] = &[
     "owner.AUTOSAVE.notes.ass",
     "x.AUTOSAVE.ass.bak",
     "AUTOSAVE.ass",
+    "owner.AUTOSAVE.ass", // Aegisub 3.0 bare spelling is unsafe to assume.
     "mixed.aUtOsAvE.notes.ASS",
     "owner.AUTOSAVE.-0001.ass",
     "owner.AUTOSAVE.1700000000000-12x4.ass",
@@ -220,7 +221,11 @@ fn core13_clean_exit_retains_ordinary_untitled_and_second_subtitle_names() {
 #[test]
 fn core13_explicit_discard_revalidates_identity_and_preserves_decoys() {
     let dir = Fixture::new();
-    for name in ["owner.AUTOSAVE.notes.ass", "owner-notes.ass"] {
+    for name in [
+        "owner.AUTOSAVE.notes.ass",
+        "owner.AUTOSAVE.ass",
+        "owner-notes.ass",
+    ] {
         let path = dir.add(name);
         let candidate = RecoveryCandidate {
             modified: fs::metadata(&path)
