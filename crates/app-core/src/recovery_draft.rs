@@ -132,3 +132,7 @@ impl EditorApp {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "w23_media01_second_scope_tests.rs"]
+mod media01_second_scope_tests;
