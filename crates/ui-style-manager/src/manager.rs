@@ -14,7 +14,8 @@ use std::path::{Path, PathBuf};
 use style_editor::{duplicate_style, prepare_delete_style, sort_styles};
 use styles_catalog::{
     CatalogRevision, ConflictPolicy, StyleCatalog, StylesCatalogError, delete_catalog_checked,
-    import_styles, list_catalogs, load_catalog_with_revision, save_catalog_checked,
+    import_styles, list_catalogs, load_catalog_with_revision, normalize_style_schema,
+    save_catalog_checked,
 };
 
 /// Outcome emitted by [`show_styles_manager`].
@@ -667,7 +668,10 @@ impl StyleManagerState {
             return Err(msg);
         }
 
-        let prev = std::mem::replace(&mut self.catalogs[cat_idx].styles[index], style);
+        let prev = std::mem::replace(
+            &mut self.catalogs[cat_idx].styles[index],
+            normalize_style_schema(style),
+        );
         if let Err(err) = self.persist_catalog_at(cat_idx, catalog) {
             self.catalogs[cat_idx].styles[index] = prev;
             return Err(err);
@@ -873,7 +877,7 @@ impl StyleManagerState {
             ));
         }
         let parsed = ass_core::parse_ass(&raw).value;
-        let styles: Vec<AssStyle> = parsed.styles().cloned().collect();
+        let styles: Vec<AssStyle> = parsed.styles().cloned().map(normalize_style_schema).collect();
         let count = styles.len();
         let count_s = count.to_string();
         self.import_panel.selected = vec![true; count];
@@ -2129,7 +2133,7 @@ fn render_script_group(
                 }
                 state.status_message = Some(msg);
                 *action = StyleManagerUiAction::CopyStyleToOther {
-                    style: (*st).clone(),
+                    style: normalize_style_schema((*st).clone()),
                     to_second,
                 };
             }

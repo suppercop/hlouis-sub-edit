@@ -1132,6 +1132,7 @@ fn apply_override_tag<'a>(
             *active_family = &current_style.family;
             *active_weight = current_style.weight;
             *active_italic = current_style.italic;
+            *drawing_level = 0;
             if depth == 0 {
                 extra_specs.clear();
             }

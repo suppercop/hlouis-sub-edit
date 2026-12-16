@@ -81,6 +81,8 @@ mod ffi {
     ) {
     }
 
+    const EVENT_SEG_CHUNK: usize = 32;
+
     pub(crate) struct RawAssContext {
         library: NonNull<ASS_Library>,
         renderer: Option<NonNull<ASS_Renderer>>,
@@ -98,7 +100,10 @@ mod ffi {
         #[cfg(test)]
         pub(super) embedded_fonts_clear_count: u64,
         sorted_events: Vec<(i64, i64, usize)>,
-        prefix_max_end: Vec<i64>,
+        seg_max_end: Vec<i64>,
+        seg_leaves: usize,
+        cache_lo_ms: i64,
+        cache_hi_ms: i64,
         active_events: Vec<usize>,
         scratch_active: Vec<usize>,
     }
@@ -173,7 +178,10 @@ mod ffi {
                 #[cfg(test)]
                 embedded_fonts_clear_count: 0,
                 sorted_events: Vec::new(),
-                prefix_max_end: Vec::new(),
+                seg_max_end: Vec::new(),
+                seg_leaves: 0,
+                cache_lo_ms: 1,
+                cache_hi_ms: 0,
                 active_events: Vec::new(),
                 scratch_active: Vec::new(),
             })
@@ -290,7 +298,10 @@ mod ffi {
                 unsafe { ass_free_track(old_track.as_ptr()) };
             }
             self.sorted_events.clear();
-            self.prefix_max_end.clear();
+            self.seg_max_end.clear();
+            self.seg_leaves = 0;
+            self.cache_lo_ms = 1;
+            self.cache_hi_ms = 0;
             self.active_events.clear();
             self.scratch_active.clear();
             if let Some(renderer) = self.renderer.take() {
@@ -447,7 +458,10 @@ mod ffi {
 
         fn index_track_events(&mut self) {
             self.sorted_events.clear();
-            self.prefix_max_end.clear();
+            self.seg_max_end.clear();
+            self.seg_leaves = 0;
+            self.cache_lo_ms = 1;
+            self.cache_hi_ms = 0;
             self.active_events.clear();
             self.scratch_active.clear();
             let Some(track) = self.track else {
@@ -466,7 +480,6 @@ mod ffi {
                 return;
             }
             self.sorted_events.reserve(n_events);
-            self.prefix_max_end.reserve(n_events);
             // Pre-reserve both active/scratch sets on track load so steady-state and transition
             // `images(time_ms)` frames never allocate on typical scripts (`alloc_invariants`).
             let prealloc = n_events.min(64);
@@ -482,40 +495,106 @@ mod ffi {
                     ev.ReadOrder = c_int::try_from(idx).unwrap_or(c_int::MAX);
                 }
             }
+            if self.sorted_events.is_empty() {
+                return;
+            }
             self.sorted_events
                 .sort_unstable_by_key(|&(start, _, idx)| (start, idx));
-            let mut max_end = i64::MIN;
+            let num_chunks = self.sorted_events.len().div_ceil(EVENT_SEG_CHUNK);
+            let seg_leaves = num_chunks.next_power_of_two();
+            self.seg_leaves = seg_leaves;
+            self.seg_max_end.resize(seg_leaves * 2, i64::MIN);
             for (rank, &(_, end_ms, idx)) in self.sorted_events.iter().enumerate() {
                 // SAFETY: `idx < n_events` was validated above and indices are unique.
                 let ev: &mut ASS_Event = unsafe { &mut *events_ptr.add(idx) };
                 ev.ReadOrder = c_int::try_from(rank).unwrap_or(c_int::MAX);
-                max_end = max_end.max(end_ms);
-                self.prefix_max_end.push(max_end);
+                let leaf = seg_leaves + (rank / EVENT_SEG_CHUNK);
+                self.seg_max_end[leaf] = self.seg_max_end[leaf].max(end_ms);
+            }
+            for node in (1..seg_leaves).rev() {
+                self.seg_max_end[node] =
+                    self.seg_max_end[node * 2].max(self.seg_max_end[node * 2 + 1]);
+            }
+        }
+
+        fn collect_active_in_chunks(
+            &mut self,
+            hi: usize,
+            now_ms: i64,
+            min_active_end: &mut i64,
+        ) {
+            if self.seg_leaves <= 1 {
+                for &(_, end_ms, idx) in &self.sorted_events[..hi] {
+                    if end_ms > now_ms {
+                        self.scratch_active.push(idx);
+                        *min_active_end = (*min_active_end).min(end_ms);
+                    }
+                }
+                return;
+            }
+            let last_chunk = (hi - 1) / EVENT_SEG_CHUNK;
+            let seg_leaves = self.seg_leaves;
+            let mut stack = [(0usize, 0usize, 0usize); 64];
+            stack[0] = (1, 0, seg_leaves);
+            let mut sp = 1usize;
+            while sp > 0 {
+                sp -= 1;
+                let (node, c_lo, c_hi) = stack[sp];
+                if c_lo > last_chunk || self.seg_max_end[node] <= now_ms {
+                    continue;
+                }
+                if node >= seg_leaves {
+                    let chunk = node - seg_leaves;
+                    let ev_lo = chunk * EVENT_SEG_CHUNK;
+                    let ev_hi = ((chunk + 1) * EVENT_SEG_CHUNK).min(hi);
+                    for &(_, end_ms, idx) in &self.sorted_events[ev_lo..ev_hi] {
+                        if end_ms > now_ms {
+                            self.scratch_active.push(idx);
+                            *min_active_end = (*min_active_end).min(end_ms);
+                        }
+                    }
+                } else {
+                    let mid = c_lo + (c_hi - c_lo) / 2;
+                    if mid <= last_chunk
+                        && self.seg_max_end[node * 2 + 1] > now_ms
+                        && sp < stack.len()
+                    {
+                        stack[sp] = (node * 2 + 1, mid, c_hi);
+                        sp += 1;
+                    }
+                    if self.seg_max_end[node * 2] > now_ms && sp < stack.len() {
+                        stack[sp] = (node * 2, c_lo, mid);
+                        sp += 1;
+                    }
+                }
             }
         }
 
         fn prepare_active_collisions(&mut self, now_ms: i64) {
             let Some(track) = self.track else {
                 self.active_events.clear();
+                self.cache_lo_ms = 1;
+                self.cache_hi_ms = 0;
                 return;
             };
+            if now_ms >= self.cache_lo_ms && now_ms < self.cache_hi_ms {
+                return;
+            }
             if self.sorted_events.is_empty() {
                 self.active_events.clear();
+                self.cache_lo_ms = i64::MIN;
+                self.cache_hi_ms = i64::MAX;
                 return;
             }
             let hi = self.sorted_events.partition_point(|&(s, _, _)| s <= now_ms);
+            let next_start = self.sorted_events.get(hi).map_or(i64::MAX, |e| e.0);
             self.scratch_active.clear();
-            let mut i = hi;
-            while i > 0 {
-                i -= 1;
-                if self.prefix_max_end[i] <= now_ms {
-                    break;
-                }
-                let (_, end_ms, idx) = self.sorted_events[i];
-                if end_ms > now_ms {
-                    self.scratch_active.push(idx);
-                }
+            let mut min_active_end = i64::MAX;
+            if hi > 0 {
+                self.collect_active_in_chunks(hi, now_ms, &mut min_active_end);
             }
+            self.cache_lo_ms = now_ms;
+            self.cache_hi_ms = next_start.min(min_active_end);
             self.scratch_active.sort_unstable();
             if self.scratch_active == self.active_events {
                 return;

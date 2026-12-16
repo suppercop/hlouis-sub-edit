@@ -185,6 +185,8 @@ pub enum SubtitleFormatError {
     MicroDvdFpsRequired,
     #[error("subtitle parse error: {0}")]
     ParseError(String),
+    #[error("subtitle format limit exceeded: {0}")]
+    LimitExceeded(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }

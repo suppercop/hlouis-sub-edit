@@ -174,6 +174,17 @@ pub struct StyleCatalog {
     pub styles: Vec<AssStyle>,
 }
 
+/// Drops any cached verbatim source `Style:` line from `style` so future serialization uses the
+/// destination `[V4+ Styles]` section's `Format:` column order.
+#[inline]
+#[must_use]
+pub fn normalize_style_schema(mut style: AssStyle) -> AssStyle {
+    if style.has_cached_raw_line() {
+        style.set_bold(style.bold());
+    }
+    style
+}
+
 impl StyleCatalog {
     /// Creates an empty catalog with the given name.
     #[must_use]
@@ -205,7 +216,7 @@ impl StyleCatalog {
             buf.push_str(body);
             ass_core::parse_ass(&buf).value
         };
-        let styles = parsed.styles().cloned().collect();
+        let styles = parsed.styles().cloned().map(normalize_style_schema).collect();
         Self {
             name: name.into(),
             styles,
@@ -221,7 +232,7 @@ impl StyleCatalog {
             sec.remove_style(0);
         }
         for (i, st) in self.styles.iter().enumerate() {
-            sec.insert_style(i, st.clone());
+            sec.insert_style(i, normalize_style_schema(st.clone()));
         }
         script
             .sections
@@ -266,7 +277,7 @@ impl StyleCatalog {
             if let Some(&idx) = existing.get(&key) {
                 match policy {
                     ConflictPolicy::Overwrite => {
-                        self.styles[idx] = st.clone();
+                        self.styles[idx] = normalize_style_schema(st.clone());
                         changed += 1;
                     }
                     ConflictPolicy::RenameWithSuffix => {
@@ -285,7 +296,7 @@ impl StyleCatalog {
             } else {
                 let new_idx = self.styles.len();
                 existing.insert(StyleKey::owned(st.name().to_owned()), new_idx);
-                self.styles.push(st.clone());
+                self.styles.push(normalize_style_schema(st.clone()));
                 changed += 1;
             }
         }
@@ -534,7 +545,7 @@ pub fn import_styles(
                 }
                 cmds.push(EditCommand::InsertStyle {
                     index: next_insert_idx,
-                    style: Box::new(st.clone()),
+                    style: Box::new(normalize_style_schema(st.clone())),
                 });
                 next_insert_idx += 1;
             }
@@ -551,7 +562,7 @@ pub fn import_styles(
                         cmds.push(EditCommand::ModifyStyle {
                             index: existing_idx,
                             before: Box::new(before),
-                            after: Box::new(st.clone()),
+                            after: Box::new(normalize_style_schema(st.clone())),
                         });
                     }
                     ConflictPolicy::RenameWithSuffix => {

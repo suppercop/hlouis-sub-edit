@@ -21,6 +21,20 @@ use windows::core::{BOOL, HRESULT, HSTRING, Interface, PCWSTR, Result};
 /// `HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER)` returned by `GetUnicodeRanges(None, &mut count)`.
 const E_NOT_SUFFICIENT_BUFFER: HRESULT = HRESULT(0x8007_007A_u32.cast_signed());
 
+/// Permanent DirectWrite / Win32 errors indicating the backing font file is missing.
+const DWRITE_E_FILENOTFOUND: HRESULT = HRESULT(0x8898_5003_u32.cast_signed());
+const ERROR_FILE_NOT_FOUND_HRESULT: HRESULT = HRESULT(0x8007_0002_u32.cast_signed());
+const ERROR_PATH_NOT_FOUND_HRESULT: HRESULT = HRESULT(0x8007_0003_u32.cast_signed());
+
+/// Returns `true` when `err` definitively means the underlying font file is absent on disk.
+#[inline]
+pub(crate) fn is_missing_font_file_error(err: &windows::core::Error) -> bool {
+    matches!(
+        err.code(),
+        DWRITE_E_FILENOTFOUND | ERROR_FILE_NOT_FOUND_HRESULT | ERROR_PATH_NOT_FOUND_HRESULT
+    )
+}
+
 /// Retries for transient DirectWrite shared-factory / `FontCache` contention errors under load.
 const DWRITE_TRANSIENT_RETRIES: usize = 3;
 
@@ -480,10 +494,19 @@ impl Font {
     }
 
     fn face(&self) -> Result<IDWriteFontFace> {
-        retry_dwrite_result(|| {
+        let mut attempt = 0usize;
+        loop {
             // SAFETY: `self.font` is live.
-            unsafe { self.font.CreateFontFace() }
-        })
+            match unsafe { self.font.CreateFontFace() } {
+                Ok(face) => return Ok(face),
+                Err(err) if is_missing_font_file_error(&err) => return Err(err),
+                Err(_) if attempt + 1 < DWRITE_TRANSIENT_RETRIES => {
+                    attempt += 1;
+                    std::thread::yield_now();
+                }
+                Err(err) => return Err(err),
+            }
+        }
     }
 
     /// Creates the `IDWriteFontFace` once and returns its local file key `(path, face_index)`
