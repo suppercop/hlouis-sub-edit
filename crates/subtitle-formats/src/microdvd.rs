@@ -136,9 +136,10 @@ fn ass_time_to_frame(time: AssTime, fps: f64) -> u64 {
 #[inline]
 fn ass_end_time_to_frame(time: AssTime, fps: f64) -> u64 {
     // Invert `frame_to_ass_end_time`'s `+ 0.5` frame midpoint offset so inclusive MicroDVD end
-    // frames round-trip without a `+1` off-by-one or 0-duration inflation.
-    let frame = ((time.as_ms() as f64) * fps * 0.001 - 0.5).round();
-    if frame <= 0.0 {
+    // frames round-trip cleanly while exact CFR boundaries (`.5` midpoint after `- 0.5`) do not
+    // round away from zero to `+1` extra inclusive frame (`ASS-09`).
+    let frame = ((time.as_ms() as f64) * fps / 1000.0 - 0.5 - 1e-9).round();
+    if frame <= 0.0 || !frame.is_finite() {
         return 0;
     }
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -646,5 +647,20 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn ass09_end_frame_exact_boundaries_never_round_away_from_zero() {
+        assert_eq!(ass_end_time_to_frame(AssTime::from_cs(4), 25.0), 0);
+        assert_eq!(ass_end_time_to_frame(AssTime::from_cs(12), 25.0), 2);
+        assert_eq!(ass_end_time_to_frame(AssTime::from_cs(14), 25.0), 3);
+        assert_eq!(
+            ass_end_time_to_frame(AssTime::from_cs(360_100), 24.0),
+            86_423
+        );
+        assert_eq!(
+            ass_end_time_to_frame(AssTime::from_cs(360_102), 24.0),
+            86_424
+        );
     }
 }
