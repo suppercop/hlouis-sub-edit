@@ -3289,4 +3289,126 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         assert_eq!(renderer.ctx.embedded_fonts_clear_count, 2);
         assert!(renderer.ctx.embedded_fonts_sig.is_none());
     }
+
+    #[test]
+    fn ass_02_long_sign_interval_lookup_avoids_linear_scan_on_20k_script() {
+        use std::fmt::Write as _;
+        use std::time::{Duration, Instant};
+
+        fn build_80k_script(early_long_sign: bool) -> String {
+            let mut out = String::with_capacity(80_000 * 64 + 512);
+            out.push_str(
+                "[Script Info]\nScriptType: v4.00+\nPlayResX: 640\nPlayResY: 360\n\n\
+                 [V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, \
+                 OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, \
+                 Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, \
+                 MarginV, Encoding\n\
+                 Style: Default,Arial,36,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,\
+                 100,100,0,0,1,1,0,2,10,10,10,1\n\n\
+                 [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, \
+                 Effect, Text\n",
+            );
+            let sign = if early_long_sign {
+                "Dialogue: 0,0:00:00.00,0:15:00.00,Default,,0,0,0,,\n"
+            } else {
+                // Starts right at the query window so `no_sign` renders the same 2 active events
+                // per frame without placing an overlapping event at rank 0.
+                "Dialogue: 0,0:13:00.00,0:15:00.00,Default,,0,0,0,,\n"
+            };
+            out.push_str(sign);
+            for i in 1..=80_000u32 {
+                let s_cs = i;
+                let e_cs = i + 1;
+                let _ = writeln!(
+                    out,
+                    "Dialogue: 0,{}:{:02}:{:02}.{:02},{}:{:02}:{:02}.{:02},Default,,0,0,0,,",
+                    s_cs / 360_000,
+                    (s_cs / 6_000) % 60,
+                    (s_cs / 100) % 60,
+                    s_cs % 100,
+                    e_cs / 360_000,
+                    (e_cs / 6_000) % 60,
+                    (e_cs / 100) % 60,
+                    e_cs % 100,
+                );
+            }
+            out
+        }
+
+        let measure_queries = |script: &str| -> Duration {
+            let mut renderer = AssSubRenderer::new(640, 360).expect("renderer");
+            renderer.load_ass_memory(script).expect("load 80k");
+            // Warm up once.
+            let _ = renderer.has_bitmaps_at(780_005);
+            let mut best = Duration::MAX;
+            for _ in 0..3 {
+                let t0 = Instant::now();
+                for k in 0..2_000i64 {
+                    // Advance across distinct 10ms intervals in [780_000ms, 800_000ms).
+                    let _ = renderer.has_bitmaps_at(780_005 + k * 10);
+                }
+                best = best.min(t0.elapsed());
+            }
+            best
+        };
+
+        let late_sign = measure_queries(&build_80k_script(false));
+        let early_sign = measure_queries(&build_80k_script(true));
+        let ceiling = late_sign.saturating_mul(3) + Duration::from_millis(20);
+        assert!(
+            early_sign <= ceiling,
+            "long sign triggered linear per-frame interval scan: early_sign={early_sign:?}, \
+             late_sign={late_sign:?}, ceiling={ceiling:?}"
+        );
+    }
+
+    #[test]
+    fn ass_02_long_sign_preserves_overlap_drop_semantics() {
+        use std::fmt::Write as _;
+
+        let sign = "Dialogue: 0,0:00:00.00,0:02:00.00,Default,,0,0,0,,{\\an7\\pos(10,10)\\p1}m 0 0 l 8 0 8 8 0 8\n";
+        let row0 = "Dialogue: 0,0:00:52.00,0:00:55.00,Default,,0,0,0,,Later Start Upper Row\n";
+        let row1 = "Dialogue: 0,0:00:51.00,0:00:54.00,Default,,0,0,0,,Earlier Start Lower Row\n";
+
+        let mut events = String::from(sign);
+        for i in 1..=2_000u32 {
+            let s_cs = i * 2;
+            let e_cs = s_cs + 1;
+            let _ = writeln!(
+                events,
+                "Dialogue: 0,{}:{:02}:{:02}.{:02},{}:{:02}:{:02}.{:02},Default,,0,0,0,,",
+                s_cs / 360_000,
+                (s_cs / 6_000) % 60,
+                (s_cs / 100) % 60,
+                s_cs % 100,
+                e_cs / 360_000,
+                (e_cs / 6_000) % 60,
+                (e_cs / 100) % 60,
+                e_cs % 100,
+            );
+        }
+        events.push_str(row0);
+        events.push_str(row1);
+
+        let mut baseline = AssSubRenderer::new(640, 360).expect("baseline");
+        baseline
+            .load_ass_memory(&build_w15_script(&format!("{sign}{row0}{row1}")))
+            .expect("load baseline");
+        let mut scaled = AssSubRenderer::new(640, 360).expect("scaled");
+        scaled
+            .load_ass_memory(&build_w15_script(&events))
+            .expect("load scaled");
+
+        for t in [51_500_i64, 51_550, 52_500, 52_600, 54_000, 54_500, 52_500] {
+            let base_ov = baseline.subtitle_overlay(t, 640, 360).expect("baseline ov");
+            let scaled_ov = scaled.subtitle_overlay(t, 640, 360).expect("scaled ov");
+            assert_eq!(base_ov.rect(), scaled_ov.rect(), "rect mismatch at t={t}");
+            assert_eq!(
+                base_ov.regions(),
+                scaled_ov.regions(),
+                "regions mismatch at t={t}"
+            );
+            assert_eq!(base_ov.rgba(), scaled_ov.rgba(), "rgba mismatch at t={t}");
+        }
+    }
 }

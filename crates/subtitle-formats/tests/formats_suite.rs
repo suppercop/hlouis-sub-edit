@@ -1555,3 +1555,48 @@ fn ebu_stl_diacritic_newline_clamp_zero_warning_and_block_limit_guard() {
     let err = ebu_stl::write_ebu_stl(&huge, &ebu_stl::EbuStlOptions::default()).unwrap_err();
     assert!(matches!(err, SubtitleFormatError::ParseError(_)), "{err:?}");
 }
+
+#[test]
+fn ass_12_ebu_stl_returns_error_instead_of_saturating_counters() {
+    // 1. > 65_535 cues exceeds 16-bit EBU STL TTI SN (and must error instead of clamping SN to u16::MAX).
+    let mut many_subs = ScriptFile::new_default();
+    let sec_subs = many_subs.ensure_events_section_mut();
+    sec_subs.reserve_entries(65_536);
+    for i in 0..65_536u32 {
+        sec_subs.push_event(AssEvent::dialogue(
+            AssTime::from_cs(i * 10),
+            AssTime::from_cs(i * 10 + 5),
+            "A",
+        ));
+    }
+    let Err(err_subs) = ebu_stl::write_ebu_stl(&many_subs, &ebu_stl::EbuStlOptions::default())
+    else {
+        panic!("EBU STL must reject > 65535 cues instead of saturating SN");
+    };
+    assert!(
+        !err_subs.to_string().is_empty(),
+        "expected descriptive error for > 65535 cues: {err_subs:?}"
+    );
+
+    // 2. <= 65_535 cues whose total TTI block count exceeds 5-digit GSI TNB (99_999) must error
+    //    instead of clamping TNB to "99999".
+    let mut many_blocks = ScriptFile::new_default();
+    let sec_blocks = many_blocks.ensure_events_section_mut();
+    let payload_251_blocks = "A".repeat(28_100);
+    sec_blocks.reserve_entries(400);
+    for i in 0..400u32 {
+        sec_blocks.push_event(AssEvent::dialogue(
+            AssTime::from_cs(i * 100),
+            AssTime::from_cs(i * 100 + 50),
+            payload_251_blocks.clone(),
+        ));
+    }
+    let Err(err_tti) = ebu_stl::write_ebu_stl(&many_blocks, &ebu_stl::EbuStlOptions::default())
+    else {
+        panic!("EBU STL must reject > 99999 TTI blocks instead of clamping GSI TNB");
+    };
+    assert!(
+        !err_tti.to_string().is_empty(),
+        "expected descriptive error for > 99999 TTI blocks: {err_tti:?}"
+    );
+}
