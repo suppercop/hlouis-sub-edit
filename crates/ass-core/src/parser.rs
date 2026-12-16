@@ -762,12 +762,10 @@ fn parse_event_line(
         return;
     };
 
-    if !*default_fmt && ev_cols.is_empty() {
-        sec.push_entry_parsed(EventEntry::Raw(raw_line.to_owned()));
-        return;
-    }
-
-    if *events_reserve_budget > 0 && sec.event_count() == 0 {
+    if *events_reserve_budget > 0
+        && sec.event_count() == 0
+        && (*default_fmt || !ev_cols.is_empty())
+    {
         sec.reserve_entries(*events_reserve_budget);
         *events_reserve_budget = 0;
     }
@@ -793,6 +791,12 @@ fn parse_event_line(
         && let Some(ev) = parse_canonical_event_fast(kind, payload, id_batch, no_cr_in_file)
     {
         sec.push_event_parsed(ev);
+        return;
+    }
+
+    // The canonical fast return above must not inspect the custom schema for each row.
+    if !*default_fmt && ev_cols.is_empty() {
+        sec.push_entry_parsed(EventEntry::Raw(raw_line.to_owned()));
         return;
     }
 
