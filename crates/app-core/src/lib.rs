@@ -9,6 +9,8 @@
 
 pub mod automation_bridge;
 pub mod bench_scenarios;
+#[cfg(all(test, windows))]
+mod core01_publication_tests;
 mod dialogs_exec;
 pub mod dialogs_extra_bridge;
 mod linked_inputs;
@@ -1501,6 +1503,8 @@ impl EditorApp {
         {
             return Err(self.save_conflict());
         }
+        #[cfg(all(test, windows))]
+        core01_publication_tests::after_save_reservation(dest);
         Ok(LockedSaveDestination {
             _guard: guard,
             path_changed,

@@ -657,3 +657,128 @@ fn w23_core01_manual_save_still_checks_bytes_at_equal_size_and_mtime() {
     assert!(app.shell.doc.is_dirty());
     assert_eq!(fs::read(path).expect("external version survives"), external);
 }
+
+#[cfg(windows)]
+#[test]
+fn w23_core01_export_new_child_contender() {
+    let Some(root) = std::env::var_os("HLOUIS_CORE01_EXPORT_RACE_ROOT") else {
+        return;
+    };
+    let root = std::path::PathBuf::from(root);
+    let side = std::env::var("HLOUIS_CORE01_EXPORT_RACE_SIDE").expect("fixture contender");
+    assert!(matches!(side.as_str(), "A" | "B"));
+    let dest = root.join("contended-new.ass");
+    let mut script = script();
+    script
+        .ensure_events_section_mut()
+        .get_event_mut(0)
+        .expect("synthetic cue")
+        .set_text(format!("New Export winner {side}"));
+    let catalog = Catalog::for_locale(Locale::En);
+    let mut state = ExportDialogState::default();
+    state.automation_filters.push(ExportAutomationFilterEntry {
+        id: "wait-for-both-observations".into(),
+        name: "Synthetic test barrier".into(),
+        description: String::new(),
+        priority: 1,
+        enabled: true,
+    });
+    let mut barrier = |_: &str, _: &mut ScriptFile| {
+        // Export has already observed the destination before it starts any filter.
+        assert!(!dest.exists(), "parent has not released either contender");
+        fs::write(root.join(format!("ready-{side}")), []).expect("ready signal");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !root.join("publish-now").exists() {
+            assert!(std::time::Instant::now() < deadline, "barrier timed out");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        Ok(())
+    };
+    let result = state.execute_export_with_runners(
+        &script,
+        &dest,
+        None,
+        &catalog,
+        ExportFilterRunners {
+            run_automation_filter: Some(&mut barrier),
+            ..Default::default()
+        },
+    );
+    match result {
+        Ok(_) => println!("CORE01_NEW_EXPORT_WIN_{side}"),
+        Err(err) => {
+            assert_eq!(
+                Some(err.as_str()),
+                catalog.get("export-destination-changed"),
+                "a losing creation must be an Export conflict, not a lock error"
+            );
+            println!("CORE01_NEW_EXPORT_CONFLICT_{side}");
+        }
+    }
+}
+
+#[cfg(windows)]
+fn spawn_export_new_contender(root: &Path, side: &str) -> std::process::Child {
+    let profile = root.join(format!("profile-{side}"));
+    fs::create_dir(&profile).expect("independent fake profile");
+    std::process::Command::new(std::env::current_exe().expect("this exact test executable"))
+        .args(["--exact", "w23_core01_export_new_child_contender", "--nocapture"])
+        .env("HLOUIS_CORE01_EXPORT_RACE_ROOT", root)
+        .env("HLOUIS_CORE01_EXPORT_RACE_SIDE", side)
+        .env("APPDATA", &profile)
+        .env("LOCALAPPDATA", &profile)
+        .env("TMP", &profile)
+        .env("TEMP", &profile)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn independent Export process")
+}
+
+#[cfg(windows)]
+#[test]
+fn w23_core01_new_export_two_processes_choose_one_winner_without_save_lock() {
+    let fixture = tempfile::tempdir().expect("synthetic Export race");
+    let root = fixture.path();
+    let dest = root.join("contended-new.ass");
+    // Keep a genuine Manual Save reservation live while both observed-new Export requests publish.
+    // This is safe only if every proven-absent Manual Save also publishes without replacing.
+    let save_reservation = SaveLockGuard::try_acquire_destination(&dest)
+        .expect("reserve synthetic Save As destination")
+        .expect("first reservation");
+    let a = spawn_export_new_contender(root, "A");
+    let b = spawn_export_new_contender(root, "B");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !root.join("ready-A").exists() || !root.join("ready-B").exists() {
+        assert!(std::time::Instant::now() < deadline, "contenders never both observed absence");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    fs::write(root.join("publish-now"), []).expect("release both contenders");
+
+    let mut winner = None;
+    let mut lost = 0;
+    for (side, child) in [("A", a), ("B", b)] {
+        let output = child.wait_with_output().expect("Export child output");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if stdout.contains(&format!("CORE01_NEW_EXPORT_WIN_{side}")) {
+            assert!(winner.replace(side).is_none(), "both processes reported winning");
+        } else {
+            assert!(stdout.contains(&format!("CORE01_NEW_EXPORT_CONFLICT_{side}")), "{stdout}");
+            lost += 1;
+        }
+    }
+    let winning_text = format!("New Export winner {}", winner.expect("exactly one winner"));
+    assert_eq!(lost, 1);
+    assert!(fs::read_to_string(&dest).expect("published bytes").contains(&winning_text));
+    drop(save_reservation);
+    for entry in fs::read_dir(root).expect("fixture output directory") {
+        let name = entry.expect("fixture entry").file_name();
+        let name = name.to_string_lossy();
+        assert!(!name.contains(".tmp-") && !name.ends_with(".save.lock"), "{name}");
+    }
+}
