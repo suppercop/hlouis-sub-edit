@@ -50,6 +50,8 @@ pub use time::AssTime;
 /// Errors returned by `ass-core` operations.
 #[derive(Debug, Error)]
 pub enum AssError {
+    #[error("script state is missing for the selected history step")]
+    MissingScriptHistoryState,
     #[error("fold metadata changed since this edit was prepared")]
     StaleFoldMetadata,
     #[error("attachment sections changed since this edit was prepared")]

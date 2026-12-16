@@ -7,7 +7,7 @@ use crate::model::{
     StyleEntry,
 };
 use crate::time::AssTime;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 /// Default memory cap for undo + redo stacks (256 MiB).
 pub const DEFAULT_MAX_HISTORY_BYTES: usize = 256 * 1024 * 1024;
@@ -1196,16 +1196,17 @@ fn script_storage_bytes(script: &ScriptFile) -> usize {
 
 const ENTRY_BEFORE_EXTRADATA: u8 = 1 << 0;
 const ENTRY_AFTER_EXTRADATA: u8 = 1 << 1;
+const ENTRY_SCRIPT_SWAP: u8 = 1 << 2;
 
-#[derive(Debug, Clone)]
-enum HistoryCommand {
-    Edit(EditCommand),
-    SwapScript(Box<ScriptFile>),
+#[derive(Debug, Clone, Default)]
+struct ScriptSwaps {
+    front: usize,
+    scripts: BTreeMap<usize, Box<ScriptFile>>,
 }
 
 #[derive(Debug, Clone)]
 struct HistoryEntry {
-    cmd: HistoryCommand,
+    cmd: EditCommand,
     bytes: usize,
     text_prefix_flags: u8,
 }
@@ -1214,6 +1215,8 @@ struct HistoryEntry {
 #[derive(Debug, Clone)]
 pub struct UndoHistory {
     entries: VecDeque<HistoryEntry>,
+    // Allocate only when importing a full script. Ordinary HistoryEntry stays unchanged.
+    script_swaps: Option<Box<ScriptSwaps>>,
     cursor: usize,
     used_bytes: usize,
     max_bytes: usize,
@@ -1239,6 +1242,7 @@ impl UndoHistory {
     pub fn with_budget(max_bytes: usize, min_steps: usize) -> Self {
         Self {
             entries: VecDeque::new(),
+            script_swaps: None,
             cursor: 0,
             used_bytes: 0,
             max_bytes: max_bytes.max(1024),
@@ -1338,7 +1342,7 @@ impl UndoHistory {
                 (self.entries.get(self.cursor - 1), &cmd),
                 (
                     Some(HistoryEntry {
-                        cmd: HistoryCommand::Edit(EditCommand::ModifyEventText { index: prev_i, .. }),
+                        cmd: EditCommand::ModifyEventText { index: prev_i, .. },
                         ..
                     }),
                     EditCommand::ModifyEventText { index: new_i, .. }
@@ -1349,16 +1353,15 @@ impl UndoHistory {
                 after: new_after, ..
             } = cmd
                 && let Some(last) = self.entries.get_mut(self.cursor - 1)
-                && let HistoryCommand::Edit(last_cmd) = &mut last.cmd
                 && let EditCommand::ModifyEventText {
                     after: prev_after, ..
-                } = &mut *last_cmd
+                } = &mut last.cmd
             {
                 let old_bytes = last.bytes;
                 *prev_after = new_after;
                 last.text_prefix_flags = (last.text_prefix_flags & ENTRY_BEFORE_EXTRADATA)
                     | (prefix_flags & ENTRY_AFTER_EXTRADATA);
-                let new_bytes = last_cmd.approx_bytes();
+                let new_bytes = last.cmd.approx_bytes();
                 last.bytes = new_bytes;
                 self.used_bytes = self
                     .used_bytes
@@ -1373,7 +1376,7 @@ impl UndoHistory {
 
         self.coalescing_open = is_text;
         self.entries.push_back(HistoryEntry {
-            cmd: HistoryCommand::Edit(cmd),
+            cmd,
             bytes,
             text_prefix_flags: prefix_flags,
         });
@@ -1402,9 +1405,8 @@ impl UndoHistory {
         if self.coalescing_open
             && self.cursor > 0
             && let Some(last) = self.entries.get_mut(self.cursor - 1)
-            && let HistoryCommand::Edit(last_cmd) = &mut last.cmd
         {
-            match (&mut *last_cmd, &cmd) {
+            match (&mut last.cmd, &cmd) {
                 (
                     EditCommand::ModifyEvent { index: prev_i, .. },
                     EditCommand::ModifyEvent { index: new_i, .. },
@@ -1414,11 +1416,11 @@ impl UndoHistory {
                     } = cmd
                         && let EditCommand::ModifyEvent {
                             after: prev_after, ..
-                        } = &mut *last_cmd
+                        } = &mut last.cmd
                     {
                         let old_bytes = last.bytes;
                         *prev_after = new_after;
-                        let new_bytes = last_cmd.approx_bytes();
+                        let new_bytes = last.cmd.approx_bytes();
                         last.bytes = new_bytes;
                         self.used_bytes = self
                             .used_bytes
@@ -1445,7 +1447,7 @@ impl UndoHistory {
                         }) =>
                 {
                     if let EditCommand::Batch(new_cmds) = cmd
-                        && let EditCommand::Batch(prev_cmds) = &mut *last_cmd
+                        && let EditCommand::Batch(prev_cmds) = &mut last.cmd
                     {
                         let old_bytes = last.bytes;
                         for (prev_c, new_c) in prev_cmds.iter_mut().zip(new_cmds) {
@@ -1461,7 +1463,7 @@ impl UndoHistory {
                                 *prev_after = new_after;
                             }
                         }
-                        let new_bytes = last_cmd.approx_bytes();
+                        let new_bytes = last.cmd.approx_bytes();
                         last.bytes = new_bytes;
                         self.used_bytes = self
                             .used_bytes
@@ -1482,7 +1484,7 @@ impl UndoHistory {
         self.coalescing_open =
             matches!(cmd, EditCommand::ModifyEvent { .. } | EditCommand::Batch(_));
         self.entries.push_back(HistoryEntry {
-            cmd: HistoryCommand::Edit(cmd),
+            cmd,
             bytes,
             text_prefix_flags: 0,
         });
@@ -1494,25 +1496,43 @@ impl UndoHistory {
         Ok(false)
     }
 
-    /// Replaces the complete script as one edit without duplicating its events or attachments.
-    /// The budget reserves the larger side because either side may be stored after undo/redo.
+    /// Replaces the complete script as one edit without duplicating events or attachments.
+    /// The budget reserves the larger side because either side may be inactive after Undo/Redo.
     pub fn replace_script(&mut self, script: &mut ScriptFile, incoming: ScriptFile) {
         self.coalescing_open = false;
         self.clear_redo();
         let bytes = script_storage_bytes(script)
             .max(script_storage_bytes(&incoming))
             .saturating_add(std::mem::size_of::<HistoryEntry>());
-        let previous = std::mem::replace(script, incoming);
+        let previous = Box::new(std::mem::replace(script, incoming));
+        let swaps = self.script_swaps.get_or_insert_with(Box::default);
+        swaps.scripts.insert(swaps.front + self.cursor, previous);
         self.entries.push_back(HistoryEntry {
-            cmd: HistoryCommand::SwapScript(Box::new(previous)),
+            // Only this private marker is paired with a sparse complete-script payload.
+            cmd: EditCommand::Batch(Vec::new()),
             bytes,
-            text_prefix_flags: 0,
+            text_prefix_flags: ENTRY_SCRIPT_SWAP,
         });
         self.cursor = self.entries.len();
         self.used_bytes = self.used_bytes.saturating_add(bytes);
         if self.used_bytes > self.max_bytes {
             self.evict_oldest_if_over_budget();
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn swap_script_at(&mut self, script: &mut ScriptFile, index: usize) -> Result<(), AssError> {
+        let swaps = self
+            .script_swaps
+            .as_mut()
+            .ok_or(AssError::MissingScriptHistoryState)?;
+        let previous = swaps
+            .scripts
+            .get_mut(&(swaps.front + index))
+            .ok_or(AssError::MissingScriptHistoryState)?;
+        std::mem::swap(script, previous.as_mut());
+        Ok(())
     }
 
     /// Undoes the most recent command, returning `true` if a step was undone.
@@ -1525,10 +1545,9 @@ impl UndoHistory {
         if self.cursor == 0 {
             return Ok(false);
         }
-        let entry = &mut self.entries[self.cursor - 1];
-        match &mut entry.cmd {
-            HistoryCommand::SwapScript(other) => std::mem::swap(script, other.as_mut()),
-            HistoryCommand::Edit(EditCommand::ModifyEventText { index, before, .. }) => {
+        let entry = &self.entries[self.cursor - 1];
+        match &entry.cmd {
+            EditCommand::ModifyEventText { index, before, .. } => {
                 apply_modify_event_text_fast(
                     script,
                     *index,
@@ -1536,10 +1555,13 @@ impl UndoHistory {
                     entry.text_prefix_flags & ENTRY_BEFORE_EXTRADATA,
                 )?;
             }
-            HistoryCommand::Edit(EditCommand::ModifyEventTime(ch)) => {
+            EditCommand::ModifyEventTime(ch) => {
                 apply_single_time_change(script, *ch, false)?;
             }
-            HistoryCommand::Edit(cmd) => cmd.revert(script)?,
+            EditCommand::Batch(_) if entry.text_prefix_flags & ENTRY_SCRIPT_SWAP != 0 => {
+                self.swap_script_at(script, self.cursor - 1)?;
+            }
+            cmd => cmd.revert(script)?,
         }
         self.cursor -= 1;
         Ok(true)
@@ -1555,10 +1577,9 @@ impl UndoHistory {
         if self.cursor >= self.entries.len() {
             return Ok(false);
         }
-        let entry = &mut self.entries[self.cursor];
-        match &mut entry.cmd {
-            HistoryCommand::SwapScript(other) => std::mem::swap(script, other.as_mut()),
-            HistoryCommand::Edit(EditCommand::ModifyEventText { index, after, .. }) => {
+        let entry = &self.entries[self.cursor];
+        match &entry.cmd {
+            EditCommand::ModifyEventText { index, after, .. } => {
                 apply_modify_event_text_fast(
                     script,
                     *index,
@@ -1566,10 +1587,13 @@ impl UndoHistory {
                     entry.text_prefix_flags & ENTRY_AFTER_EXTRADATA,
                 )?;
             }
-            HistoryCommand::Edit(EditCommand::ModifyEventTime(ch)) => {
+            EditCommand::ModifyEventTime(ch) => {
                 apply_single_time_change(script, *ch, true)?;
             }
-            HistoryCommand::Edit(cmd) => cmd.apply(script)?,
+            EditCommand::Batch(_) if entry.text_prefix_flags & ENTRY_SCRIPT_SWAP != 0 => {
+                self.swap_script_at(script, self.cursor)?;
+            }
+            cmd => cmd.apply(script)?,
         }
         self.cursor += 1;
         Ok(true)
@@ -1579,6 +1603,11 @@ impl UndoHistory {
     fn clear_redo(&mut self) {
         while self.entries.len() > self.cursor {
             if let Some(entry) = self.entries.pop_back() {
+                if entry.text_prefix_flags & ENTRY_SCRIPT_SWAP != 0
+                    && let Some(swaps) = self.script_swaps.as_mut()
+                {
+                    swaps.scripts.remove(&(swaps.front + self.entries.len()));
+                }
                 self.used_bytes = self.used_bytes.saturating_sub(entry.bytes);
             }
         }
@@ -1590,6 +1619,12 @@ impl UndoHistory {
         let floor = self.min_steps.max(1);
         while self.used_bytes > self.max_bytes && self.cursor > floor {
             if let Some(oldest) = self.entries.pop_front() {
+                if let Some(swaps) = self.script_swaps.as_mut() {
+                    if oldest.text_prefix_flags & ENTRY_SCRIPT_SWAP != 0 {
+                        swaps.scripts.remove(&swaps.front);
+                    }
+                    swaps.front += 1;
+                }
                 self.cursor -= 1;
                 self.used_bytes = self.used_bytes.saturating_sub(oldest.bytes);
             }
@@ -1603,6 +1638,97 @@ mod tests {
     use crate::model::{AssEvent, AssStyle, EventEntry};
     use crate::time::AssTime;
     use std::time::Instant;
+
+    #[test]
+    fn sparse_import_keeps_the_ordinary_history_entry_layout() {
+        use std::mem::{align_of, size_of};
+        let baseline = (size_of::<EditCommand>() + size_of::<usize>() + size_of::<u8>())
+            .next_multiple_of(align_of::<HistoryEntry>());
+        assert_eq!(size_of::<HistoryEntry>(), baseline);
+        eprintln!(
+            "UNDO_LAYOUT HistoryEntry={} EditCommand={}",
+            size_of::<HistoryEntry>(),
+            size_of::<EditCommand>()
+        );
+    }
+
+    #[test]
+    fn sparse_script_swap_payload_tracks_eviction_and_discarded_redo() {
+        fn with_text(id: char) -> ScriptFile {
+            let mut script = ScriptFile::new_default();
+            script
+                .ensure_events_section_mut()
+                .push_event(AssEvent::dialogue(
+                    AssTime::ZERO,
+                    AssTime::from_cs(100),
+                    id.to_string().repeat(4096),
+                ));
+            script
+        }
+        let mut script = with_text('A');
+        let mut history = UndoHistory::new(64 * 1024);
+        history.replace_script(&mut script, with_text('B'));
+        history.replace_script(&mut script, with_text('C'));
+        history.set_budget(1024, 1);
+        assert_eq!(history.undo_len(), 1);
+        assert_eq!(
+            history
+                .script_swaps
+                .as_ref()
+                .expect("sparse store")
+                .scripts
+                .len(),
+            1
+        );
+        assert!(history.undo(&mut script).expect("swap to retained B"));
+        assert_eq!(
+            script.events().next().expect("event B").text(),
+            "B".repeat(4096)
+        );
+        assert!(history.redo(&mut script).expect("swap back to C"));
+        assert_eq!(
+            script.events().next().expect("event C").text(),
+            "C".repeat(4096)
+        );
+        assert!(history.undo(&mut script).expect("prepare to branch"));
+        history
+            .execute(
+                &mut script,
+                EditCommand::ModifyEventText {
+                    index: 0,
+                    before: "B".repeat(4096),
+                    after: "branched".to_owned(),
+                },
+            )
+            .expect("new edit must drop C's redo payload");
+        assert!(
+            history
+                .script_swaps
+                .as_ref()
+                .expect("sparse store")
+                .scripts
+                .is_empty()
+        );
+        assert!(
+            history
+                .undo(&mut script)
+                .expect("text undo uses original route")
+        );
+        assert_eq!(
+            script.events().next().expect("event B").text(),
+            "B".repeat(4096)
+        );
+        history.replace_script(&mut script, with_text('D'));
+        assert!(
+            history
+                .undo(&mut script)
+                .expect("new D swap must not reference discarded C")
+        );
+        assert_eq!(
+            script.events().next().expect("event B").text(),
+            "B".repeat(4096)
+        );
+    }
 
     #[test]
     fn coalesces_consecutive_text_edits_and_supports_undo_redo() {

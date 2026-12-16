@@ -8,8 +8,8 @@
 //! - `src/selection_controller.cpp` (active line + sorted multi-selection set)
 //!
 //! Performance:
-//! - Single-line text commit incl. listener notification: `< 2 µs`
-//! - Undo / redo of a single-line edit: `< 5 µs`
+//! - Single-line text commit incl. listener notification: `< 2 ┬╡s`
+//! - Undo / redo of a single-line edit: `< 5 ┬╡s`
 //! - `"amend"` merging of consecutive keystrokes on the same field: **0 heap allocations** via a
 //!   pre-allocated scratch buffer flushed lazily on commit/undo/redo/save/selection-change.
 
@@ -26,7 +26,7 @@ use autosave::{
     write_atomic_with_durability,
 };
 use std::borrow::Cow;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::fs;
 use std::hash::{BuildHasher as _, Hasher as _, RandomState};
@@ -465,13 +465,17 @@ struct ActiveAmend {
 struct DescEntry {
     desc: UndoDescription,
     commit_type: CommitType,
-    inactive_backing: Option<Box<ScriptSwapBacking>>,
 }
 
 struct ScriptHistoryIdentity {
     display_name: String,
     host_path: Option<PathBuf>,
     document_path_at_capture: Option<PathBuf>,
+}
+
+#[derive(Default)]
+struct ScriptBackingHistory {
+    entries: BTreeMap<usize, ScriptSwapBacking>,
 }
 
 struct ScriptSwapBacking {
@@ -515,6 +519,7 @@ pub struct DocumentController {
     // coordinate so eviction cannot make an unrelated state look saved.
     history_base: usize,
     script_history_identity: Option<ScriptHistoryIdentity>,
+    script_backings: Option<Box<ScriptBackingHistory>>,
     selection: Vec<usize>,
     selection_revision: u64,
     path: Option<PathBuf>,
@@ -568,6 +573,7 @@ impl DocumentController {
             desc_cursor: 0,
             history_base: 0,
             script_history_identity: None,
+            script_backings: None,
             selection,
             selection_revision: 0,
             path: None,
@@ -1034,7 +1040,7 @@ impl DocumentController {
         let new_len = self.undo.undo_len();
         let evicted = prev_len.saturating_sub(new_len);
         if evicted > 0 {
-            self.history_base += evicted;
+            self.advance_history_base(evicted);
             self.saved_undo_depth = self.saved_undo_depth.and_then(|d| d.checked_sub(evicted));
             for _ in 0..evicted.min(self.desc_cursor) {
                 let _ = self.descs.pop_front();
@@ -1163,12 +1169,11 @@ impl DocumentController {
         }
         let new_len = self.undo.undo_len();
         if self.desc_cursor < self.descs.len() {
-            self.descs.truncate(self.desc_cursor);
+            self.truncate_redo_descriptions();
         }
         self.descs.push_back(DescEntry {
             desc: UndoDescription::from_str_slice(description.as_ref()),
             commit_type,
-            inactive_backing: None,
         });
         self.desc_cursor = self.descs.len();
         if new_len <= prev_len {
@@ -1245,12 +1250,11 @@ impl DocumentController {
             self.dirty = true;
         } else {
             if self.desc_cursor < self.descs.len() {
-                self.descs.truncate(self.desc_cursor);
+                self.truncate_redo_descriptions();
             }
             self.descs.push_back(DescEntry {
                 desc: UndoDescription::from_str_slice(desc_str),
                 commit_type,
-                inactive_backing: None,
             });
             self.desc_cursor = self.descs.len();
             if new_len <= prev_len {
@@ -1482,7 +1486,7 @@ impl DocumentController {
     #[inline(never)]
     fn trim_after_eviction_exact(&mut self, evicted: usize, new_len: usize) {
         if evicted > 0 {
-            self.history_base += evicted;
+            self.advance_history_base(evicted);
             self.saved_undo_depth = self.saved_undo_depth.and_then(|d| d.checked_sub(evicted));
         }
         let excess = self.desc_cursor.saturating_sub(new_len);
@@ -1569,12 +1573,11 @@ impl DocumentController {
         }
         let new_len = self.undo.undo_len();
         if self.desc_cursor < self.descs.len() {
-            self.descs.truncate(self.desc_cursor);
+            self.truncate_redo_descriptions();
         }
         self.descs.push_back(DescEntry {
             desc: UndoDescription::from_str_slice(&self.amend_desc),
             commit_type,
-            inactive_backing: None,
         });
         self.desc_cursor = self.descs.len();
         if new_len <= prev_len {
@@ -1616,7 +1619,7 @@ impl DocumentController {
             document_path_at_capture: self.path.clone(),
         });
         self.undo.replace_script(&mut self.script, incoming);
-        let mut inactive = Box::new(ScriptSwapBacking {
+        let mut inactive = ScriptSwapBacking {
             identity: Some(ScriptHistoryIdentity {
                 display_name: import_name,
                 host_path: None,
@@ -1631,13 +1634,16 @@ impl DocumentController {
             load_warnings: Vec::new(),
             active_line,
             selection: active_line.into_iter().collect(),
-        });
+        };
         self.swap_script_backing(&mut inactive);
-        self.descs.truncate(self.desc_cursor);
+        self.truncate_redo_descriptions();
+        self.script_backings
+            .get_or_insert_with(Box::default)
+            .entries
+            .insert(self.history_base + self.desc_cursor, inactive);
         self.descs.push_back(DescEntry {
             desc: UndoDescription::from_str_slice(description),
             commit_type: CommitType::EVERYTHING,
-            inactive_backing: Some(inactive),
         });
         self.desc_cursor = self.descs.len();
         let new_len = self.undo.undo_len();
@@ -1688,14 +1694,47 @@ impl DocumentController {
         std::mem::swap(&mut self.selection, &mut inactive.selection);
     }
 
-    fn swap_history_backing(&mut self, index: usize) -> bool {
-        if let Some(mut inactive) = self.descs[index].inactive_backing.take() {
-            self.swap_script_backing(&mut inactive);
-            self.descs[index].inactive_backing = Some(inactive);
-            true
-        } else {
-            false
+    #[cold]
+    #[inline(never)]
+    fn advance_history_base(&mut self, evicted: usize) {
+        self.history_base += evicted;
+        if let Some(history) = self.script_backings.as_mut() {
+            while history
+                .entries
+                .first_key_value()
+                .is_some_and(|(&key, _)| key < self.history_base)
+            {
+                history.entries.pop_first();
+            }
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn truncate_redo_descriptions(&mut self) {
+        self.descs.truncate(self.desc_cursor);
+        if let Some(history) = self.script_backings.as_mut() {
+            let keep_before = self.history_base + self.desc_cursor;
+            while history
+                .entries
+                .last_key_value()
+                .is_some_and(|(&key, _)| key >= keep_before)
+            {
+                history.entries.pop_last();
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn swap_history_backing(&mut self, index: usize) {
+        let Some(mut history) = self.script_backings.take() else {
+            return;
+        };
+        if let Some(inactive) = history.entries.get_mut(&(self.history_base + index)) {
+            self.swap_script_backing(inactive);
+        }
+        self.script_backings = Some(history);
     }
 
     /// Undoes the most recent edit (flushing any active amend first) and returns its description.
@@ -1703,30 +1742,19 @@ impl DocumentController {
     /// # Errors
     /// Returns [`DocumentError::Ass`] if reverting fails.
     pub fn undo(&mut self) -> Result<Option<UndoDescription>, DocumentError> {
-        self.undo_with_backing_change()
-            .map(|outcome| outcome.map(|(desc, _)| desc))
-    }
-
-    /// Steps through history and reports whether the open file identity changed.
-    ///
-    /// # Errors
-    /// Returns a document error if settling or applying the edit fails.
-    pub fn undo_with_backing_change(
-        &mut self,
-    ) -> Result<Option<(UndoDescription, bool)>, DocumentError> {
         self.settle_amend()?;
         if !self.undo.undo(&mut self.script)? {
             return Ok(None);
         }
-        let (desc, commit_type, backing_changed) = if self.desc_cursor > 0 {
+        let (desc, commit_type) = if self.desc_cursor > 0 {
             self.desc_cursor -= 1;
-            let changed = self.swap_history_backing(self.desc_cursor);
             let e = &self.descs[self.desc_cursor];
-            (e.desc.clone(), e.commit_type, changed)
+            (e.desc.clone(), e.commit_type)
         } else {
-            (UndoDescription::EMPTY, CommitType::EVERYTHING, false)
+            (UndoDescription::EMPTY, CommitType::EVERYTHING)
         };
         if commit_type.contains(CommitType::ORDER) {
+            self.swap_history_backing(self.desc_cursor);
             self.clamp_selection();
         }
         self.commit_id = self.commit_id.wrapping_add(1);
@@ -1737,7 +1765,7 @@ impl DocumentController {
         self.dirty = self.saved_undo_depth != Some(self.undo.undo_len());
         self.autosave_dirty = self.dirty;
         self.notify(commit_type, false);
-        Ok(Some((desc, backing_changed)))
+        Ok(Some(desc))
     }
 
     /// Redoes the most recently undone edit and returns its description.
@@ -1745,30 +1773,20 @@ impl DocumentController {
     /// # Errors
     /// Returns [`DocumentError::Ass`] if re-applying fails.
     pub fn redo(&mut self) -> Result<Option<UndoDescription>, DocumentError> {
-        self.redo_with_backing_change()
-            .map(|outcome| outcome.map(|(desc, _)| desc))
-    }
-
-    /// Steps through history and reports whether the open file identity changed.
-    ///
-    /// # Errors
-    /// Returns a document error if settling or applying the edit fails.
-    pub fn redo_with_backing_change(
-        &mut self,
-    ) -> Result<Option<(UndoDescription, bool)>, DocumentError> {
         self.settle_amend()?;
         if !self.undo.redo(&mut self.script)? {
             return Ok(None);
         }
-        let (desc, commit_type, backing_changed) = if self.desc_cursor < self.descs.len() {
-            let changed = self.swap_history_backing(self.desc_cursor);
+        let index = self.desc_cursor;
+        let (desc, commit_type) = if self.desc_cursor < self.descs.len() {
             let e = &self.descs[self.desc_cursor];
             self.desc_cursor += 1;
-            (e.desc.clone(), e.commit_type, changed)
+            (e.desc.clone(), e.commit_type)
         } else {
-            (UndoDescription::EMPTY, CommitType::EVERYTHING, false)
+            (UndoDescription::EMPTY, CommitType::EVERYTHING)
         };
         if commit_type.contains(CommitType::ORDER) {
+            self.swap_history_backing(index);
             self.clamp_selection();
         }
         self.commit_id = self.commit_id.wrapping_add(1);
@@ -1779,7 +1797,31 @@ impl DocumentController {
         self.dirty = self.saved_undo_depth != Some(self.undo.undo_len());
         self.autosave_dirty = self.dirty;
         self.notify(commit_type, false);
-        Ok(Some((desc, backing_changed)))
+        Ok(Some(desc))
+    }
+
+    /// Host hook for restoring the backing identity of an undoable import.
+    ///
+    /// # Errors
+    /// Returns the same error as Self::undo.
+    pub fn undo_with_backing_change(
+        &mut self,
+    ) -> Result<Option<(UndoDescription, bool)>, DocumentError> {
+        let before = self.instance_id;
+        let result = self.undo()?;
+        Ok(result.map(|desc| (desc, self.instance_id != before)))
+    }
+
+    /// Host hook for restoring the backing identity of an undoable import.
+    ///
+    /// # Errors
+    /// Returns the same error as Self::redo.
+    pub fn redo_with_backing_change(
+        &mut self,
+    ) -> Result<Option<(UndoDescription, bool)>, DocumentError> {
+        let before = self.instance_id;
+        let result = self.redo()?;
+        Ok(result.map(|desc| (desc, self.instance_id != before)))
     }
 
     /// Saves the document to its current path using [`autosave::write_atomic`].
@@ -2105,6 +2147,7 @@ impl DocumentController {
         self.desc_cursor = 0;
         self.history_base = 0;
         self.script_history_identity = None;
+        self.script_backings = None;
         self.amend_text_idx = usize::MAX;
         self.amend_state = None;
         self.last_flush_error = None;
@@ -2809,7 +2852,7 @@ mod tests {
 
         let mut doc = DocumentController::open_file(&dest).expect("open");
         doc.set_encoding_metadata("Windows-1252", false);
-        doc.amend_text(0, "typing", "日本語テスト")
+        doc.amend_text(0, "typing", "µùÑµ£¼Φ¬₧πâåπé╣πâê")
             .expect("amend jp");
 
         // Pre-save lossless check must reject unmappable chars BEFORE touching disk or dirty state.
@@ -3163,5 +3206,99 @@ mod tests {
             .and_then(|s| s.get_event(0))
             .expect("ev0");
         assert_eq!(ev0.text(), "{=7}Edited");
+    }
+}
+
+#[cfg(test)]
+mod sparse_backing_tests {
+    use super::*;
+
+    fn labelled_script(label: char) -> ScriptFile {
+        let mut script = ScriptFile::new_default();
+        script
+            .ensure_events_section_mut()
+            .push_event(ass_core::AssEvent::dialogue(
+                ass_core::AssTime::ZERO,
+                ass_core::AssTime::from_cs(100),
+                label.to_string().repeat(4096),
+            ));
+        script
+    }
+
+    #[test]
+    fn sparse_import_keeps_the_baseline_description_layout() {
+        assert_eq!(std::mem::size_of::<DescEntry>(), 32);
+        eprintln!(
+            "UNDO_LAYOUT DescEntry={} UndoDescription={}",
+            std::mem::size_of::<DescEntry>(),
+            std::mem::size_of::<UndoDescription>()
+        );
+    }
+
+    #[test]
+    fn sparse_backing_survives_eviction_but_not_redo_reuse() {
+        let mut doc = DocumentController::new(labelled_script('A'));
+        doc.replace_script_as_import(labelled_script('B'), "import B", "A", None, "B".into())
+            .expect("import B");
+        doc.replace_script_as_import(labelled_script('C'), "import C", "B", None, "C".into())
+            .expect("import C");
+        doc.set_undo_budget(1024, 1);
+        assert_eq!(doc.undo_len(), 1);
+        assert_eq!(
+            doc.script_backings
+                .as_ref()
+                .expect("import backing store")
+                .entries
+                .len(),
+            1
+        );
+        assert!(
+            doc.undo_with_backing_change()
+                .expect("undo C")
+                .expect("step")
+                .1
+        );
+        assert_eq!(doc.imported_script_identity(), Some(("B", None)));
+        assert!(
+            doc.redo_with_backing_change()
+                .expect("redo C")
+                .expect("step")
+                .1
+        );
+        assert_eq!(doc.imported_script_identity(), Some(("C", None)));
+        doc.undo().expect("undo C again");
+        doc.commit(
+            "ordinary edit",
+            EditCommand::ModifyEventText {
+                index: 0,
+                before: "B".repeat(4096),
+                after: "ordinary".to_owned(),
+            },
+            CommitType::TEXT,
+        )
+        .expect("branch history");
+        assert!(
+            doc.script_backings
+                .as_ref()
+                .expect("import map")
+                .entries
+                .is_empty()
+        );
+        assert!(
+            !doc.undo_with_backing_change()
+                .expect("undo text")
+                .expect("step")
+                .1
+        );
+        assert_eq!(doc.imported_script_identity(), Some(("B", None)));
+        doc.replace_script_as_import(labelled_script('D'), "import D", "B", None, "D".into())
+            .expect("import D");
+        assert!(
+            doc.undo_with_backing_change()
+                .expect("undo D")
+                .expect("step")
+                .1
+        );
+        assert_eq!(doc.imported_script_identity(), Some(("B", None)));
     }
 }
