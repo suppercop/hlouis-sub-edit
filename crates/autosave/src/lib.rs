@@ -4320,4 +4320,142 @@ mod tests {
         drop(worker);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn w23_sharing_violation_not_misclassified_as_read_only_target() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        let dir = temp_test_dir("sharing_violation");
+        let target = dir.join("locked.ass");
+        fs::write(&target, b"original").expect("seed target");
+
+        for code in [32, 33] {
+            let err = classify_io_err(target.clone(), std::io::Error::from_raw_os_error(code));
+            assert!(
+                !matches!(
+                    err,
+                    AutosaveError::ReadOnlyTarget { .. }
+                        | AutosaveError::Io { .. }
+                        | AutosaveError::DiskFull { .. }
+                ),
+                "os error {code} should map to dedicated sharing error, got {err:?}"
+            );
+        }
+
+        // Real ERROR_ACCESS_DENIED (5) and read-only attribute must remain ReadOnlyTarget.
+        let denied = classify_io_err(target.clone(), std::io::Error::from_raw_os_error(5));
+        assert!(matches!(denied, AutosaveError::ReadOnlyTarget { .. }));
+
+        // Real FileShare::None (`share_mode(0)`) lock on target must NOT be reported as read-only.
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&target)
+            .expect("open FileShare::None");
+        let err = write_atomic_fast(&target, b"updated").expect_err("locked file must fail");
+        assert!(
+            !matches!(
+                err,
+                AutosaveError::ReadOnlyTarget { .. }
+                    | AutosaveError::Io { .. }
+                    | AutosaveError::DiskFull { .. }
+            ),
+            "locked target misclassified as {err:?}"
+        );
+        let msg = err.to_string().to_ascii_lowercase();
+        assert!(
+            msg.contains("in use") || msg.contains("locked"),
+            "expected in-use/locked message, got: {msg}"
+        );
+
+        match ExportDestination::capture(&target) {
+            Err(cap_err) => {
+                assert!(
+                    !matches!(
+                        cap_err,
+                        AutosaveError::ReadOnlyTarget { .. }
+                            | AutosaveError::Io { .. }
+                            | AutosaveError::DiskFull { .. }
+                    ),
+                    "capture misclassified sharing error as {cap_err:?}"
+                );
+            }
+            Ok(dest_cap) => {
+                let pub_err = dest_cap
+                    .publish(b"exported")
+                    .expect_err("locked export target must fail");
+                match pub_err {
+                    ExportPublishError::Io(io_err) => {
+                        assert!(
+                            !matches!(
+                                io_err,
+                                AutosaveError::ReadOnlyTarget { .. }
+                                    | AutosaveError::Io { .. }
+                                    | AutosaveError::DiskFull { .. }
+                            ),
+                            "export publish misclassified sharing error as {io_err:?}"
+                        );
+                    }
+                    other => panic!("expected ExportPublishError::Io, got {other:?}"),
+                }
+            }
+        }
+        drop(held);
+        assert_eq!(fs::read(&target).expect("original preserved"), b"original");
+
+        let ro = dir.join("readonly.ass");
+        fs::write(&ro, b"ro").expect("seed readonly");
+        let mut perms = fs::metadata(&ro).expect("meta").permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&ro, perms).expect("set readonly");
+        assert!(matches!(
+            write_atomic_fast(&ro, b"overwrite"),
+            Err(AutosaveError::ReadOnlyTarget { .. })
+        ));
+        #[allow(clippy::permissions_set_readonly_false)]
+        {
+            let mut perms2 = fs::metadata(&ro).expect("meta2").permissions();
+            perms2.set_readonly(false);
+            let _ = fs::set_permissions(&ro, perms2);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w23_core02_scan_with_script_entries_prefilters_non_snapshot_ass_files() {
+        let dir = temp_test_dir("core02_prefilter");
+        let snap1 = dir.join("ep01.AUTOSAVE.1700000000000-00000001.ass");
+        let snap2 = dir.join("ep02.p999999999-1-1700000000000-CRASH-RECOVERY.ass");
+        fs::write(&snap1, b"s1").expect("write snap1");
+        fs::write(&snap2, b"s2").expect("write snap2");
+
+        for decoy in [
+            ".hidden.ass",
+            "ordinary.ass",
+            "remnant.tmp.ass",
+            "ep01.AUTOSAVE.notes.ass",
+            "dead-CRASH-RECOVERY.ass",
+            ".ep01.ass.tmp-999999999-0",
+        ] {
+            fs::write(dir.join(decoy), b"decoy").expect("write decoy");
+        }
+
+        let (_index, scripts) =
+            RecoveryLockIndex::scan_with_script_entries(&dir).expect("scan_with_script_entries");
+        let mut names: Vec<String> = scripts
+            .into_iter()
+            .map(|(_, n)| n.to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "ep01.AUTOSAVE.1700000000000-00000001.ass".to_owned(),
+                "ep02.p999999999-1-1700000000000-CRASH-RECOVERY.ass".to_owned(),
+            ]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

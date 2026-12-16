@@ -380,3 +380,142 @@ fn core13_standalone_recovery_scan_and_filter_reject_ordinary_aliases() {
         valid,
     );
 }
+
+struct ChildGuard(Option<std::process::Child>);
+
+impl ChildGuard {
+    fn kill_and_wait(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.kill_and_wait();
+    }
+}
+
+#[test]
+fn w23_item_d_live_child_helper() {
+    let Some(ready_path) = std::env::var_os("HLOUIS_RECOVERY_LIVE_CHILD_READY") else {
+        return;
+    };
+    std::fs::write(&ready_path, std::process::id().to_string()).expect("signal ready");
+    std::thread::sleep(std::time::Duration::from_secs(30));
+}
+
+#[test]
+fn w23_item_d_cleanup_stale_temp_files_verifies_dead_pid_and_strict_patterns() {
+    let dir = tempdir().expect("isolated temp cleanup dir");
+    let ready_file = dir.path().join("child_ready.txt");
+    let exe = std::env::current_exe().expect("current test executable");
+    let child = std::process::Command::new(exe)
+        .args(["--exact", "w23_item_d_live_child_helper", "--nocapture"])
+        .env("HLOUIS_RECOVERY_LIVE_CHILD_READY", &ready_file)
+        .spawn()
+        .expect("spawn live child helper");
+    let mut guard = ChildGuard(Some(child));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !ready_file.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "live child helper did not start in time"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let child_pid: u32 = std::fs::read_to_string(&ready_file)
+        .expect("read child pid")
+        .trim()
+        .parse()
+        .expect("parse child pid");
+
+    let self_pid = std::process::id();
+    let dead_pid = 999_999_999u32;
+
+    let dead_temps = [
+        format!(".sub.ass.tmp-{dead_pid}-0"),
+        format!(".my.tmp-file.ass.tmp-{dead_pid}-1"),
+        format!(".fonts_zip.{dead_pid}.0.tmp"),
+        format!(".font_copy.{dead_pid}.1.tmp"),
+        format!(".font_sym.{dead_pid}.2.tmp"),
+    ];
+    let live_self_temps = [
+        format!(".live_self.ass.tmp-{self_pid}-0"),
+        format!(".fonts_zip.{self_pid}.0.tmp"),
+    ];
+    let live_child_temps = [
+        format!(".live_child.ass.tmp-{child_pid}-0"),
+        format!(".fonts_zip.{child_pid}.1.tmp"),
+    ];
+    let unrelated = [
+        "keep.ass",
+        ".hidden.ass",
+        ".my.tmp-notes.txt",
+        ".sub.ass.tmp-999999999-0.bak",
+        ".sub.ass.tmp-0-0",
+        ".fonts_zip.randomid.tmp",
+        ".unrelated.999999999.0.tmp",
+        "ep01.AUTOSAVE.1700000000000-00000001.ass",
+    ];
+
+    for name in dead_temps
+        .iter()
+        .chain(live_self_temps.iter())
+        .chain(live_child_temps.iter())
+        .map(String::as_str)
+        .chain(unrelated)
+    {
+        std::fs::write(dir.path().join(name), b"synthetic").expect("seed fixture");
+    }
+    #[cfg(windows)]
+    let system_pid_temp = dir.path().join(".system.ass.tmp-4-0");
+    #[cfg(windows)]
+    std::fs::write(&system_pid_temp, b"synthetic").expect("seed system pid temp");
+
+    let cleaned = cleanup_stale_temp_files(dir.path()).expect("cleanup while child alive");
+    assert_eq!(
+        cleaned,
+        dead_temps.len(),
+        "only confirmed-dead temp files matching known patterns must be removed"
+    );
+    for name in &dead_temps {
+        assert!(!dir.path().join(name).exists(), "dead temp kept: {name}");
+    }
+    for name in live_self_temps.iter().chain(live_child_temps.iter()) {
+        assert!(dir.path().join(name).exists(), "live temp deleted: {name}");
+    }
+    for name in unrelated {
+        assert!(
+            dir.path().join(name).exists(),
+            "unrelated file deleted: {name}"
+        );
+    }
+    #[cfg(windows)]
+    assert!(
+        system_pid_temp.exists(),
+        "ERROR_ACCESS_DENIED system PID 4 temp must be treated as alive"
+    );
+
+    guard.kill_and_wait();
+    let cleaned_after_exit =
+        cleanup_stale_temp_files(dir.path()).expect("cleanup after child terminated");
+    assert_eq!(cleaned_after_exit, live_child_temps.len());
+    for name in &live_child_temps {
+        assert!(
+            !dir.path().join(name).exists(),
+            "terminated child temp not cleaned: {name}"
+        );
+    }
+    for name in &live_self_temps {
+        assert!(
+            dir.path().join(name).exists(),
+            "own live temp deleted: {name}"
+        );
+    }
+    #[cfg(windows)]
+    assert!(system_pid_temp.exists());
+}
