@@ -8,8 +8,8 @@
 //! - `src/selection_controller.cpp` (active line + sorted multi-selection set)
 //!
 //! Performance:
-//! - Single-line text commit incl. listener notification: `< 2 ┬╡s`
-//! - Undo / redo of a single-line edit: `< 5 ┬╡s`
+//! - Single-line text commit incl. listener notification: `< 2 µs`
+//! - Undo / redo of a single-line edit: `< 5 µs`
 //! - `"amend"` merging of consecutive keystrokes on the same field: **0 heap allocations** via a
 //!   pre-allocated scratch buffer flushed lazily on commit/undo/redo/save/selection-change.
 
@@ -60,6 +60,8 @@ impl CommitType {
     pub const ATTACHMENTS: Self = Self(1 << 6);
     pub const EXTRADATA: Self = Self(1 << 7);
     pub const EVERYTHING: Self = Self(0xFF);
+    // A private description-history bit, never sent to a document listener.
+    const SCRIPT_SWAP: Self = Self(1 << 31);
 
     /// Combines two commit flags.
     #[inline]
@@ -105,6 +107,8 @@ pub enum DocumentError {
     SubtitleFormat(#[from] SubtitleFormatError),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("the inactive script for this import history step is no longer available")]
+    MissingImportedScriptBacking,
 }
 
 /// Compact, zero-allocation notification payload delivered to listeners on every commit/undo/redo.
@@ -496,6 +500,7 @@ impl ScriptBackingHistory {
 }
 
 struct ScriptSwapBacking {
+    script: Box<ScriptFile>,
     identity: Option<ScriptHistoryIdentity>,
     path: Option<PathBuf>,
     encoding: String,
@@ -532,8 +537,7 @@ pub struct DocumentController {
     undo: UndoHistory,
     descs: VecDeque<DescEntry>,
     desc_cursor: usize,
-    // Ordinary documents never allocate or carry an inline imported identity.
-    script_backings: Option<Box<ScriptBackingHistory>>,
+
     selection: Vec<usize>,
     selection_revision: u64,
     path: Option<PathBuf>,
@@ -545,6 +549,8 @@ pub struct DocumentController {
     undo_min_steps: usize,
     last_load_warnings: Vec<ParseWarning>,
     last_flush_error: Option<String>,
+    // Ordinary documents never allocate or carry an inline imported identity.
+    script_backings: Option<Box<ScriptBackingHistory>>,
 }
 
 impl Default for DocumentController {
@@ -585,7 +591,6 @@ impl DocumentController {
             undo: UndoHistory::with_budget(DEFAULT_MAX_HISTORY_BYTES, DEFAULT_MIN_HISTORY_STEPS),
             descs: VecDeque::with_capacity(64),
             desc_cursor: 0,
-            script_backings: None,
             selection,
             selection_revision: 0,
             path: None,
@@ -597,6 +602,7 @@ impl DocumentController {
             undo_min_steps: DEFAULT_MIN_HISTORY_STEPS,
             last_load_warnings: Vec::new(),
             last_flush_error: None,
+            script_backings: None,
         }
     }
 
@@ -1631,8 +1637,11 @@ impl DocumentController {
             host_path: old_host_path.map(Path::to_path_buf),
             document_path_at_capture: self.path.clone(),
         });
-        self.undo.replace_script(&mut self.script, incoming);
+        let bytes = ass_core::history::script_storage_bytes(&self.script)
+            .max(ass_core::history::script_storage_bytes(&incoming));
+        self.undo.push_accounted_noop(bytes);
         let mut inactive = ScriptSwapBacking {
+            script: Box::new(incoming),
             identity: Some(ScriptHistoryIdentity {
                 display_name: import_name,
                 host_path: None,
@@ -1657,7 +1666,7 @@ impl DocumentController {
         self.script_backings = Some(history);
         self.descs.push_back(DescEntry {
             desc: UndoDescription::from_str_slice(description),
-            commit_type: CommitType::EVERYTHING,
+            commit_type: CommitType::EVERYTHING.union(CommitType::SCRIPT_SWAP),
         });
         self.desc_cursor = self.descs.len();
         let new_len = self.undo.undo_len();
@@ -1702,6 +1711,7 @@ impl DocumentController {
         // Never revive a previous instance ID while a stale async result can still refer to it.
         self.instance_id = NEXT_DOC_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
         self.selection_revision = self.selection_revision.wrapping_add(1);
+        std::mem::swap(&mut self.script, inactive.script.as_mut());
         std::mem::swap(active_identity, &mut inactive.identity);
         std::mem::swap(&mut self.path, &mut inactive.path);
         std::mem::swap(&mut self.encoding, &mut inactive.encoding);
@@ -1739,16 +1749,47 @@ impl DocumentController {
 
     #[cold]
     #[inline(never)]
-    fn finish_structural_history_step(&mut self, redo: bool) {
-        if let Some(mut history) = self.script_backings.take() {
-            // On redo the cursor is already one step past the entry just replayed.
-            let index = self.desc_cursor.saturating_sub(usize::from(redo));
-            if let Some(inactive) = history.entries.get_mut(&(history.base + index)) {
-                self.swap_script_backing(&mut history.active_identity, history.base, inactive);
+    fn finish_structural_history_step(
+        &mut self,
+        commit_type: CommitType,
+        redo: bool,
+    ) -> Result<CommitType, DocumentError> {
+        let visible_type = if commit_type.contains(CommitType::SCRIPT_SWAP) {
+            if self.restore_import_backing(redo) {
+                CommitType(commit_type.0 & !CommitType::SCRIPT_SWAP.0)
+            } else {
+                // The underlying ASS history edit was an empty batch. Restore both cursors
+                // without altering the live script or notifying listeners on this error.
+                if redo {
+                    self.undo.undo(&mut self.script)?;
+                    self.desc_cursor -= 1;
+                } else {
+                    self.undo.redo(&mut self.script)?;
+                    self.desc_cursor += 1;
+                }
+                return Err(DocumentError::MissingImportedScriptBacking);
             }
-            self.script_backings = Some(history);
-        }
+        } else {
+            commit_type
+        };
         self.clamp_selection();
+        Ok(visible_type)
+    }
+
+    fn restore_import_backing(&mut self, redo: bool) -> bool {
+        let Some(mut history) = self.script_backings.take() else {
+            return false;
+        };
+        // On redo the cursor is already one step past the entry just replayed.
+        let index = self.desc_cursor.saturating_sub(usize::from(redo));
+        let restored = if let Some(inactive) = history.entries.get_mut(&(history.base + index)) {
+            self.swap_script_backing(&mut history.active_identity, history.base, inactive);
+            true
+        } else {
+            false
+        };
+        self.script_backings = Some(history);
+        restored
     }
 
     /// Undoes the most recent edit (flushing any active amend first) and returns its description.
@@ -1760,7 +1801,7 @@ impl DocumentController {
         if !self.undo.undo(&mut self.script)? {
             return Ok(None);
         }
-        let (desc, commit_type) = if self.desc_cursor > 0 {
+        let (desc, mut commit_type) = if self.desc_cursor > 0 {
             self.desc_cursor -= 1;
             let e = &self.descs[self.desc_cursor];
             (e.desc.clone(), e.commit_type)
@@ -1768,7 +1809,7 @@ impl DocumentController {
             (UndoDescription::EMPTY, CommitType::EVERYTHING)
         };
         if commit_type.contains(CommitType::ORDER) {
-            self.finish_structural_history_step(false);
+            commit_type = self.finish_structural_history_step(commit_type, false)?;
         }
         self.commit_id = self.commit_id.wrapping_add(1);
         self.non_text_revision = self.non_text_revision.wrapping_add(1);
@@ -1790,7 +1831,7 @@ impl DocumentController {
         if !self.undo.redo(&mut self.script)? {
             return Ok(None);
         }
-        let (desc, commit_type) = if self.desc_cursor < self.descs.len() {
+        let (desc, mut commit_type) = if self.desc_cursor < self.descs.len() {
             let e = &self.descs[self.desc_cursor];
             self.desc_cursor += 1;
             (e.desc.clone(), e.commit_type)
@@ -1798,7 +1839,7 @@ impl DocumentController {
             (UndoDescription::EMPTY, CommitType::EVERYTHING)
         };
         if commit_type.contains(CommitType::ORDER) {
-            self.finish_structural_history_step(true);
+            commit_type = self.finish_structural_history_step(commit_type, true)?;
         }
         self.commit_id = self.commit_id.wrapping_add(1);
         self.non_text_revision = self.non_text_revision.wrapping_add(1);
@@ -2861,7 +2902,7 @@ mod tests {
 
         let mut doc = DocumentController::open_file(&dest).expect("open");
         doc.set_encoding_metadata("Windows-1252", false);
-        doc.amend_text(0, "typing", "µùÑµ£¼Φ¬₧πâåπé╣πâê")
+        doc.amend_text(0, "typing", "日本語テスト")
             .expect("amend jp");
 
         // Pre-save lossless check must reject unmappable chars BEFORE touching disk or dirty state.
@@ -3235,6 +3276,28 @@ mod sparse_backing_tests {
     }
 
     #[test]
+    fn sparse_import_keeps_the_ass_history_layout() {
+        assert_eq!(std::mem::size_of::<UndoHistory>(), 72);
+    }
+
+    #[test]
+    fn sparse_import_document_hot_field_offsets() {
+        use std::mem::{offset_of, size_of};
+        eprintln!(
+            "DOC_LAYOUT size={} script={} undo={} descs={} desc_cursor={} saved_undo_depth={} commit_id={} dirty={} listeners={}",
+            size_of::<DocumentController>(),
+            offset_of!(DocumentController, script),
+            offset_of!(DocumentController, undo),
+            offset_of!(DocumentController, descs),
+            offset_of!(DocumentController, desc_cursor),
+            offset_of!(DocumentController, saved_undo_depth),
+            offset_of!(DocumentController, commit_id),
+            offset_of!(DocumentController, dirty),
+            offset_of!(DocumentController, listeners),
+        );
+    }
+
+    #[test]
     fn sparse_import_keeps_the_baseline_description_layout() {
         assert_eq!(std::mem::size_of::<DescEntry>(), 32);
         eprintln!(
@@ -3242,6 +3305,43 @@ mod sparse_backing_tests {
             std::mem::size_of::<DescEntry>(),
             std::mem::size_of::<UndoDescription>()
         );
+    }
+
+    #[test]
+    fn sparse_import_marker_never_reaches_document_listeners() {
+        struct Capture(std::sync::Arc<std::sync::atomic::AtomicU32>);
+        impl DocumentListener for Capture {
+            fn on_document_changed(&mut self, event: ChangeNotification) {
+                self.0.store(event.commit_type.bits(), Ordering::Relaxed);
+            }
+        }
+        let mut doc = DocumentController::new(labelled_script('A'));
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        doc.add_listener(Box::new(Capture(seen.clone())));
+        doc.replace_script_as_import(labelled_script('B'), "import B", "A", None, "B".into())
+            .expect("import B");
+        assert_eq!(seen.load(Ordering::Relaxed), CommitType::EVERYTHING.bits());
+        doc.undo().expect("undo B");
+        assert_eq!(seen.load(Ordering::Relaxed), CommitType::EVERYTHING.bits());
+        doc.redo().expect("redo B");
+        assert_eq!(seen.load(Ordering::Relaxed), CommitType::EVERYTHING.bits());
+    }
+
+    #[test]
+    fn sparse_import_missing_backing_does_not_advance_either_cursor() {
+        let mut doc = DocumentController::new(labelled_script('A'));
+        doc.replace_script_as_import(labelled_script('B'), "import B", "A", None, "B".into())
+            .expect("import B");
+        let before = doc.commit_id;
+        let backing = doc.script_backings.take();
+        assert!(matches!(doc.undo(), Err(DocumentError::MissingImportedScriptBacking)));
+        assert_eq!(doc.desc_cursor, 1);
+        assert_eq!(doc.undo.undo_len(), 1);
+        assert_eq!(doc.commit_id, before);
+        assert_eq!(doc.script().events().next().expect("B").text(), "B".repeat(4096));
+        doc.script_backings = backing;
+        doc.undo().expect("recover after returning backing");
+        assert_eq!(doc.script().events().next().expect("A").text(), "A".repeat(4096));
     }
 
     #[test]
