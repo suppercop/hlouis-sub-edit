@@ -4435,6 +4435,52 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{\\k50}ha{\\k50}lo{\\k5
         );
     }
 
+
+    #[test]
+    fn w23_core01_export_busy_tells_the_user_how_to_retry_export_in_both_locales() {
+        for (locale, wording) in [
+            (Locale::En, "Export wasn't written because another window is writing to this destination. Try again or choose a different file."),
+            (Locale::Vi, "Chưa xuất tệp vì cửa sổ khác đang ghi vào đích này. Hãy thử lại hoặc chọn tệp khác."),
+        ] {
+            let fixture = tempfile::tempdir().expect("Export busy fixture");
+            let path = fixture.path().join("out.srt");
+            fs::write(&path, b"original").expect("existing file");
+            let catalog = Catalog::for_locale(locale);
+            let witness = capture_export_destination(&path, Some(&catalog)).expect("observe destination");
+            let guard = autosave::SaveLockGuard::try_acquire_destination(&path)
+                .expect("reserve destination")
+                .expect("first writer holds lock");
+
+            let err = write_export_under_lock(&path, b"new bytes", &witness, Some(&catalog))
+                .expect_err("busy Export must not write");
+            assert_eq!(err, wording);
+            assert_eq!(catalog.get("export-destination-busy"), Some(wording));
+            assert_eq!(fs::read(&path).expect("original survives"), b"original");
+            drop(guard);
+        }
+    }
+
+    #[test]
+    fn w23_core01_export_changed_never_tells_the_user_to_save_as_in_either_locale() {
+        for (locale, wording) in [
+            (Locale::En, "Export wasn't written because the destination changed. Choose a different file or export again."),
+            (Locale::Vi, "Chưa xuất tệp vì đích đã thay đổi. Hãy chọn tệp khác hoặc xuất lại."),
+        ] {
+            let fixture = tempfile::tempdir().expect("Export conflict fixture");
+            let path = fixture.path().join("out.srt");
+            fs::write(&path, b"original").expect("existing file");
+            let catalog = Catalog::for_locale(locale);
+            let witness = capture_export_destination(&path, Some(&catalog)).expect("observe destination");
+            autosave::write_atomic(&path, b"newer version").expect("another writer published");
+
+            let err = write_export_under_lock(&path, b"new bytes", &witness, Some(&catalog))
+                .expect_err("stale Export must not write");
+            assert_eq!(err, wording);
+            assert_eq!(catalog.get("export-destination-changed"), Some(wording));
+            assert_eq!(fs::read(&path).expect("newer version survives"), b"newer version");
+        }
+    }
+
     #[test]
     fn w23_core01_pending_microdvd_export_preserves_changed_destination() {
         let fixture = tempfile::tempdir().expect("export fixture");
