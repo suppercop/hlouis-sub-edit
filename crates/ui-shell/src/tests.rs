@@ -2110,7 +2110,7 @@ fn p0_regressions_split_video_open_video_and_modals() {
             .contains(&"edit/line/split/video".to_owned())
     );
 
-    // 2. P0-5: hosted subtitle/open/video queues command (when clean) or opens UnsavedChangesPrompt (when dirty).
+    // The hosted File Video command scans first; only a known replacement can prompt.
     shell.pending_commands.clear();
     while shell.doc.can_undo() {
         let _ = shell.doc.undo();
@@ -2123,9 +2123,19 @@ fn p0_regressions_split_video_open_video_and_modals() {
     );
     assert_eq!(shell.dialogs.open, None);
 
+    shell.pending_commands.clear();
+    shell.file_menu.second_sub_dirty = true;
+    shell.execute_command("subtitle/open/video");
+    assert_eq!(shell.pending_commands, vec!["subtitle/open/video".to_owned()]);
+    assert_eq!(shell.dialogs.open, None);
+    shell.pending_commands.clear();
+
     // 3. P0-6: Esc on UnsavedChangesPrompt clears pending_unsaved_action; Esc on Preferences rolls back.
     shell.file_menu.pending_unsaved_action =
-        Some(crate::file_menu_state::UnsavedPendingAction::OpenFromVideo);
+        Some(crate::file_menu_state::UnsavedPendingAction::ApplyMkvReplacement {
+            main: false,
+            second: true,
+        });
     shell.dialogs.open = Some(ui_dialogs::ActiveDialog::UnsavedChangesPrompt);
     let ctx = egui::Context::default();
     ctx.set_fonts(ui_theme::build_font_definitions(

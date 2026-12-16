@@ -141,6 +141,8 @@ pub struct TransportState {
     pub(crate) mkv_scan_job: Option<crate::mkv_host::MkvScanJob>,
     pub(crate) mkv_preview_job: Option<crate::mkv_host::MkvPreviewJob>,
     pub(crate) mkv_import_job: Option<crate::mkv_host::MkvImportJob>,
+    pub(crate) mkv_picker_from_video: bool,
+    pub(crate) pending_mkv_replacement: Option<Box<crate::mkv_host::PendingVideoReplacement>>,
     pub(crate) retired_mkv_handles: Vec<std::thread::JoinHandle<()>>,
     /// Off-thread windowed VAD segment scan receiver (`#109`).
     pub(crate) vad_scan_rx:
@@ -226,6 +228,8 @@ impl Default for TransportState {
             mkv_scan_job: None,
             mkv_preview_job: None,
             mkv_import_job: None,
+            mkv_picker_from_video: false,
+            pending_mkv_replacement: None,
             retired_mkv_handles: Vec::new(),
             vad_scan_rx: None,
             vad_scan_pending_key: None,
@@ -2767,6 +2771,9 @@ impl EditorApp {
             }
             "mkv/import" => {
                 crate::mkv_host::start_mkv_import_job(self)?;
+            }
+            "mkv/replace_confirmed" => {
+                crate::mkv_host::confirm_video_replacement_without_save(self)?;
             }
             "mkv/request_preview" => {
                 if let Some(track_num) = self.shell.pending_mkv_preview_track.take() {

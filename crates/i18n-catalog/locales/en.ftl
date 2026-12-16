@@ -757,6 +757,7 @@ status-doctor-none = Template Doctor: no safe auto-fixes available.
 status-audio-track-switched = Audio track: { $track }
 err-unable-load-subtitle = Unable to load subtitle file.
 err-mkv-no-tracks-imported = no tracks imported
+err-mkv-replacement-stale = The subtitle documents changed while this import was waiting. No documents were replaced.
 err-invalid-srt = Not a valid SubRip (.srt) file: no subtitle timestamps found.
 err-invalid-ass = Not a valid ASS subtitle file.
 err-encoding-preview-changed = This file changed while you were choosing an encoding. Reopen it to load the latest version.

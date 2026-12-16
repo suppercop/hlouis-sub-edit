@@ -1538,7 +1538,7 @@ impl EditorApp {
         has_bom: bool,
     ) -> Result<(), AppError> {
         self.flush_pending_post_open();
-        self.commit_pending_editbox_time_if_needed();
+        file_menu::commit_pending_time_before_save(self, false);
         let _ = self.commit_pending_karaoke_if_dirty()?;
         let mut save_lock = self.lock_save_destination(dest, false)?;
         self.shell
@@ -3539,6 +3539,7 @@ impl EditorApp {
         {
             self.pending_drop_batch = None;
         }
+        mkv_host::clear_cancelled_video_replacement(self);
     }
 
     /// Crash-recovery snapshots `(main, second)` for the panic path. If including unsaved drafts
@@ -3700,6 +3701,7 @@ impl EditorApp {
         // A new picker can replace a previous import even if the document has not changed.
         mkv_host::cancel_mkv_jobs(self);
         self.mkv_picker_records_recent = false;
+        self.transport.mkv_picker_from_video = false;
         self.shell.mkv_dialog = MkvImportDialogState::from_picker(picker);
         self.mkv_source_path = Some(mkv_path.to_path_buf());
         self.shell.dialogs.open = Some(ActiveDialog::MkvImport);

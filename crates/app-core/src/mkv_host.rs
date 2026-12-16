@@ -17,6 +17,7 @@ use mkv_import::{
 use mkv_subs::{MkvError, list_tracks_cancellable};
 use ui_dialogs::ActiveDialog;
 use ui_mkv_import::{MAX_SEPARATE_TRACKS, MkvImportDialogState, separate_track_limit_message};
+use ui_shell::file_menu_state::UnsavedPendingAction;
 
 use crate::{AppError, EditorApp};
 
@@ -61,6 +62,7 @@ pub(crate) struct MkvImportJob {
     pub path: PathBuf,
     record_recent: bool,
     merge_is_edit: bool,
+    from_video: bool,
     pub cancel: Arc<AtomicBool>,
     pub progress_bits: Arc<AtomicU32>,
     pub rx: mpsc::Receiver<Result<(ImportOutput, Vec<String>), ImportError>>,
@@ -169,6 +171,8 @@ pub fn start_mkv_scan_job(app: &mut EditorApp, path: &Path) {
     }
 
     app.mkv_picker_records_recent = false;
+    app.transport.mkv_picker_from_video = true;
+    app.transport.pending_mkv_replacement = None;
     let path_owned = path.to_path_buf();
     let cancel = Arc::new(AtomicBool::new(false));
     let progress_bits = Arc::new(AtomicU32::new(0.0f32.to_bits()));
@@ -379,6 +383,7 @@ pub fn start_mkv_import_job(app: &mut EditorApp) -> Result<(), AppError> {
         path: mkv_path,
         record_recent: app.mkv_picker_records_recent,
         merge_is_edit,
+        from_video: app.transport.mkv_picker_from_video,
         cancel,
         progress_bits,
         rx,
@@ -392,6 +397,7 @@ pub fn cancel_mkv_jobs(app: &mut EditorApp) {
     // Cancelling a running import can leave the picker open to retry; closing it ends that intent.
     if app.shell.dialogs.open != Some(ActiveDialog::MkvImport) {
         app.mkv_picker_records_recent = false;
+        app.transport.mkv_picker_from_video = false;
     }
     app.shell
         .mkv_dialog
@@ -429,6 +435,176 @@ pub(crate) fn cancel_scan_and_preview_jobs(app: &mut EditorApp) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MkvInstall {
+    ReplaceBoth,
+    ReplaceMain,
+    UndoableMerge { keep_active_second: bool },
+}
+
+#[derive(Clone, Copy)]
+enum SecondReplacement {
+    Preserve,
+    Replace(Option<u64>),
+}
+
+// Hold the already extracted content until the exact replacement is confirmed.
+pub(crate) struct PendingVideoReplacement {
+    main_id: u64,
+    second: SecondReplacement,
+    path: PathBuf,
+    output: ImportOutput,
+    warnings: Vec<String>,
+}
+
+fn second_instance_id(app: &EditorApp) -> Option<u64> {
+    app.second_sub.as_ref().map(|sec| sec.doc.instance_id())
+}
+
+fn replacement_error(app: &EditorApp) -> AppError {
+    AppError::Mkv(app.fmt_msg(
+        "err-mkv-replacement-stale",
+        &[],
+        "The subtitle documents changed while this import was waiting. No documents were replaced.",
+    ))
+}
+
+pub(crate) fn validate_pending_video_replacement(app: &mut EditorApp) -> Result<(), AppError> {
+    let current = app.transport.pending_mkv_replacement.as_ref();
+    if current.is_some_and(|pending| {
+        pending.main_id == app.shell.doc.instance_id()
+            && match pending.second {
+                SecondReplacement::Preserve => true,
+                SecondReplacement::Replace(second) => second == second_instance_id(app),
+            }
+    }) {
+        return Ok(());
+    }
+    app.transport.pending_mkv_replacement = None;
+    if matches!(
+        app.shell.file_menu.pending_unsaved_action.as_ref(),
+        Some(UnsavedPendingAction::ApplyMkvReplacement { .. })
+    ) {
+        app.shell.file_menu.pending_unsaved_action = None;
+    }
+    Err(replacement_error(app))
+}
+
+pub(crate) fn clear_cancelled_video_replacement(app: &mut EditorApp) {
+    if app.transport.pending_mkv_replacement.is_some()
+        && !matches!(
+            app.shell.file_menu.pending_unsaved_action.as_ref(),
+            Some(UnsavedPendingAction::ApplyMkvReplacement { .. })
+        )
+    {
+        app.transport.pending_mkv_replacement = None;
+    }
+}
+
+pub(crate) fn confirm_video_replacement_without_save(app: &mut EditorApp) -> Result<(), AppError> {
+    if matches!(
+        app.shell.file_menu.pending_unsaved_action.as_ref(),
+        Some(UnsavedPendingAction::ApplyMkvReplacement { .. })
+    ) {
+        app.shell.file_menu.pending_unsaved_action = None;
+        apply_confirmed_video_replacement(app)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn apply_confirmed_video_replacement(app: &mut EditorApp) -> Result<(), AppError> {
+    validate_pending_video_replacement(app)?;
+    let Some(pending) = app.transport.pending_mkv_replacement.take() else {
+        return Err(replacement_error(app));
+    };
+    let PendingVideoReplacement {
+        second,
+        path,
+        output,
+        warnings,
+        ..
+    } = *pending;
+    let install = if matches!(second, SecondReplacement::Replace(_)) {
+        MkvInstall::ReplaceBoth
+    } else {
+        MkvInstall::ReplaceMain
+    };
+    // Preserve the import dialog's existing warning/retry behavior after an intervening prompt.
+    app.shell.dialogs.open = Some(ActiveDialog::MkvImport);
+    app.last_open_dialog = app.shell.dialogs.open;
+    apply_mkv_output(app, &path, output, &warnings, false, install).map(|_| ())
+}
+
+fn apply_file_video_output(
+    app: &mut EditorApp,
+    path: PathBuf,
+    output: ImportOutput,
+    warnings: Vec<String>,
+    merge_is_edit: bool,
+) -> Result<(), AppError> {
+    let editing_second = crate::second_sub_bridge::edit_target_is_second(app);
+    if merge_is_edit && matches!(&output, ImportOutput::Merged(_)) {
+        // Valid Main drafts become part of the previous script state and are recovered by Undo.
+        // Never flush the independent Second edit box into either document here.
+        if !editing_second {
+            app.commit_pending_editbox_time_if_needed();
+        }
+        let _ = app.commit_pending_karaoke_if_dirty()?;
+        return apply_mkv_output(
+            app,
+            &path,
+            output,
+            &warnings,
+            false,
+            MkvInstall::UndoableMerge {
+                keep_active_second: true,
+            },
+        )
+        .map(|_| ());
+    }
+
+    let replaces_second = matches!(&output, ImportOutput::Separate(tracks) if tracks.len() >= 2);
+    let pending_time = app.shell.editbox.has_pending_time_edit();
+    let main = app.shell.doc.is_dirty()
+        || app.shell.doc.amended_text_line().is_some()
+        || (!editing_second && pending_time)
+        || app
+            .shell
+            .karaoke
+            .as_ref()
+            .is_some_and(ui_audio::KaraokeTimingController::is_dirty);
+    let second = replaces_second
+        && ((editing_second && pending_time)
+            || app
+                .second_sub
+                .as_ref()
+                .is_some_and(crate::second_sub_bridge::second_sub_has_unsaved_changes));
+    if main || second {
+        app.transport.pending_mkv_replacement = Some(Box::new(PendingVideoReplacement {
+            main_id: app.shell.doc.instance_id(),
+            second: if replaces_second {
+                SecondReplacement::Replace(second_instance_id(app))
+            } else {
+                SecondReplacement::Preserve
+            },
+            path,
+            output,
+            warnings,
+        }));
+        app.shell.file_menu.pending_unsaved_action =
+            Some(UnsavedPendingAction::ApplyMkvReplacement { main, second });
+        app.shell.dialogs.open = Some(ActiveDialog::UnsavedChangesPrompt);
+        app.last_open_dialog = app.shell.dialogs.open;
+        return Ok(());
+    }
+    let install = if replaces_second {
+        MkvInstall::ReplaceBoth
+    } else {
+        MkvInstall::ReplaceMain
+    };
+    apply_mkv_output(app, &path, output, &warnings, false, install).map(|_| ())
+}
+
 /// Applies extracted MKV subtitle script(s) and extraction warnings onto `EditorApp`.
 pub(crate) fn apply_imported_mkv_output(
     app: &mut EditorApp,
@@ -448,7 +624,24 @@ pub(crate) fn apply_mkv_selection_output(
     record_recent: bool,
     merge_is_edit: bool,
 ) -> Result<usize, AppError> {
-    let merge_is_edit = merge_is_edit && matches!(&out, ImportOutput::Merged(_));
+    let install = if merge_is_edit && matches!(&out, ImportOutput::Merged(_)) {
+        MkvInstall::UndoableMerge {
+            keep_active_second: false,
+        }
+    } else {
+        MkvInstall::ReplaceBoth
+    };
+    apply_mkv_output(app, mkv_path, out, warnings, record_recent, install)
+}
+
+fn apply_mkv_output(
+    app: &mut EditorApp,
+    mkv_path: &Path,
+    out: ImportOutput,
+    warnings: &[String],
+    record_recent: bool,
+    install: MkvInstall,
+) -> Result<usize, AppError> {
     // Defend the apply boundary as well: no partial document installation, even if a
     // caller supplies ready-made output without going through either host import route.
     if matches!(&out, ImportOutput::Separate(tracks) if tracks.len() > MAX_SEPARATE_TRACKS) {
@@ -495,7 +688,7 @@ pub(crate) fn apply_mkv_selection_output(
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("mkv_subtitles");
-    install_mkv_primary(app, primary_script, stem, merge_is_edit)?;
+    install_mkv_primary(app, primary_script, stem, install)?;
 
     if let Some((info, script)) = secondary_track {
         let label = mkv_path.with_file_name(format!("{stem}.track{}.ass", info.number));
@@ -549,9 +742,16 @@ fn install_mkv_primary(
     app: &mut EditorApp,
     primary_script: ass_core::ScriptFile,
     stem: &str,
-    merge_is_edit: bool,
+    install: MkvInstall,
 ) -> Result<(), AppError> {
-    if merge_is_edit {
+    let preserve_second_target = matches!(
+        install,
+        MkvInstall::ReplaceMain
+            | MkvInstall::UndoableMerge {
+                keep_active_second: true,
+            }
+    ) && crate::second_sub_bridge::edit_target_is_second(app);
+    if let MkvInstall::UndoableMerge { keep_active_second } = install {
         let description = app
             .shell
             .catalog
@@ -567,15 +767,22 @@ fn install_mkv_primary(
                 format!("{stem}.ass"),
             )
             .map_err(|e| AppError::Document(e.to_string()))?;
-        if crate::second_sub_bridge::edit_target_is_second(app) {
+        if !keep_active_second && crate::second_sub_bridge::edit_target_is_second(app) {
             app.set_second_subtitle_edit_target(second_sub::EditTarget::Main);
         }
         activate_mkv_history_side(app);
     } else {
-        app.clear_second_subtitle_state();
-        app.shell
-            .install_doc(DocumentController::new(primary_script));
-        app.on_new_subtitle_doc_loaded();
+        if install == MkvInstall::ReplaceMain {
+            // Cancel only the outgoing Main work, before losing its document identity.
+            app.on_main_mkv_history_side_changed();
+            app.shell.grid.filter.clear();
+            app.shell.grid.model.clear_filter();
+            app.shell.install_doc(DocumentController::new(primary_script));
+        } else {
+            app.clear_second_subtitle_state();
+            app.shell.install_doc(DocumentController::new(primary_script));
+            app.on_new_subtitle_doc_loaded();
+        }
         app.transport.invalidate();
         app.visual_drag.invalidate();
         app.shell.video.overlay.pending_events.clear();
@@ -588,7 +795,7 @@ fn install_mkv_primary(
         app.shell.script_name = format!("{stem}.ass");
         app.acquire_session_lock_inner(false);
     }
-    app.sync_ui_from_doc();
+    app.sync_ui_from_doc_refreshing_editbox(!preserve_second_target);
     app.shell.file_menu.autosave_dir = Some(app.autosave_cfg.autosave_dir.clone());
     Ok(())
 }
@@ -699,7 +906,7 @@ fn handle_mkv_scan_result(app: &mut EditorApp, res: MkvScanResult) {
             output,
             warnings,
         } => {
-            if let Err(err) = apply_imported_mkv_output(app, &path, output, &warnings, false) {
+            if let Err(err) = apply_file_video_output(app, path, output, warnings, false) {
                 app.notify_error(format!("MKV import failed: {err}"));
             }
         }
@@ -831,6 +1038,7 @@ fn poll_import_job(app: &mut EditorApp) {
             let path = job.path.clone();
             let record_recent = job.record_recent;
             let merge_is_edit = job.merge_is_edit;
+            let from_video = job.from_video;
             if let Some(mut done_job) = app.transport.mkv_import_job.take() {
                 retire_handle(app, done_job.handle.take());
             }
@@ -850,14 +1058,20 @@ fn poll_import_job(app: &mut EditorApp) {
             }
             match res {
                 Ok((out, warnings)) => {
-                    if let Err(err) = apply_mkv_selection_output(
-                        app,
-                        &path,
-                        out,
-                        &warnings,
-                        record_recent,
-                        merge_is_edit,
-                    ) {
+                    let result = if from_video {
+                        apply_file_video_output(app, path, out, warnings, merge_is_edit)
+                    } else {
+                        apply_mkv_selection_output(
+                            app,
+                            &path,
+                            out,
+                            &warnings,
+                            record_recent,
+                            merge_is_edit,
+                        )
+                        .map(|_| ())
+                    };
+                    if let Err(err) = result {
                         app.notify_error(format!("mkv/import: {err}"));
                     }
                     app.transport.invalidate();

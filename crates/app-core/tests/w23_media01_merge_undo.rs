@@ -582,6 +582,14 @@ impl FileVideoDocState {
         let sec = app.second_sub.as_ref().expect("Second was cleared");
         Self::capture(&sec.doc, sec.path.as_deref())
     }
+
+    fn assert_same_content_and_history(&self, prior: &Self) {
+        assert_eq!(self.script, prior.script);
+        assert_eq!(self.path, prior.path);
+        assert_eq!(self.dirty, prior.dirty);
+        assert_eq!(self.undo, prior.undo);
+        assert_ne!(self.instance, prior.instance, "revived stale document identity");
+    }
 }
 
 fn start_file_open_subtitles_from_video(
@@ -678,10 +686,10 @@ fn media01_video_menu_merges_with_independently_dirty_second_or_main() {
         assert_eq!(merged.undo, main.undo + 1);
         assert_eq!(FileVideoDocState::second(&app), second);
         app.execute_command("edit/undo").expect("undo explicit Main merge");
-        assert_eq!(FileVideoDocState::main(&app), main);
+        FileVideoDocState::main(&app).assert_same_content_and_history(&main);
         assert_eq!(FileVideoDocState::second(&app), second);
         app.execute_command("edit/redo").expect("redo explicit Main merge");
-        assert_eq!(FileVideoDocState::main(&app), merged);
+        FileVideoDocState::main(&app).assert_same_content_and_history(&merged);
         assert_eq!(FileVideoDocState::second(&app), second);
         assert_eq!(
             fs::read(dir.path().join("second.ass")).expect("original Second bytes"),
@@ -896,4 +904,69 @@ fn media01_video_menu_failed_or_stale_separate_cannot_discard_either_side() {
         assert_eq!(fs::read(dir.path().join("main.ass")).expect("Main file"), source_script());
         assert_eq!(fs::read(dir.path().join("second.ass")).expect("Second file"), source_script());
     }
+}
+
+#[test]
+fn media01_video_menu_save_main_before_single_track_keeps_dirty_second() {
+    let dir = tempdir().expect("fake case directory");
+    let source = dir.path().join("one.mkv");
+    fs::write(&source, synthetic_mkv(None)).expect("fake one-track MKV");
+    let mut app = fixture_for_video_menu(dir.path(), true, true);
+    let ctx = egui::Context::default();
+    let main = FileVideoDocState::main(&app);
+    let second = FileVideoDocState::second(&app);
+    app.set_second_subtitle_edit_target(second_sub::EditTarget::Second);
+    start_file_open_subtitles_from_video(&mut app, &ctx, Some(source));
+    settle_file_video(&mut app, &ctx);
+    assert_eq!(
+        app.shell.file_menu.pending_unsaved_action,
+        Some(ui_shell::file_menu_state::UnsavedPendingAction::ApplyMkvReplacement {
+            main: true,
+            second: false,
+        })
+    );
+    let harness = click_file_video_confirmation(app, "btn-save");
+    let app = harness.state();
+    let imported = FileVideoDocState::main(app);
+    assert_ne!(imported.instance, main.instance);
+    assert_eq!(imported.undo, 0);
+    assert_eq!(FileVideoDocState::second(app), second);
+    assert_eq!(
+        app.second_sub.as_ref().expect("Second is open").edit_target,
+        second_sub::EditTarget::Second
+    );
+    assert!(fs::read_to_string(dir.path().join("main.ass")).expect("Main file").contains("Unsaved Main"));
+    assert_eq!(fs::read(dir.path().join("second.ass")).expect("untouched Second file"), source_script());
+}
+
+#[test]
+fn media01_video_menu_separate_save_failure_does_not_apply_either_track() {
+    let dir = tempdir().expect("fake case directory");
+    let source = dir.path().join("separate.mkv");
+    fs::write(&source, mixed_ass_srt()).expect("fake two-track MKV");
+    let mut app = fixture_for_video_menu(dir.path(), true, true);
+    let invalid_parent = dir.path().join("not-a-directory");
+    fs::write(&invalid_parent, b"synthetic file").expect("create invalid parent");
+    app.second_sub.as_mut().expect("Second").path = Some(invalid_parent.join("blocked.ass"));
+    let main = FileVideoDocState::main(&app);
+    let second = FileVideoDocState::second(&app);
+    let ctx = egui::Context::default();
+    start_file_open_subtitles_from_video(&mut app, &ctx, Some(source));
+    settle_file_video(&mut app, &ctx);
+    choose_file_video_tracks(&mut app, &ctx, vec![1, 2], MultiTrackMode::SeparateScripts);
+    assert_eq!(
+        app.shell.file_menu.pending_unsaved_action,
+        Some(ui_shell::file_menu_state::UnsavedPendingAction::ApplyMkvReplacement {
+            main: true,
+            second: true,
+        })
+    );
+    let harness = click_file_video_confirmation(app, "btn-save");
+    let app = harness.state();
+    let after = FileVideoDocState::main(app);
+    assert_eq!(after.instance, main.instance, "do not apply any import on save error");
+    assert_eq!(after.script, main.script);
+    assert_eq!(after.path, main.path);
+    assert_eq!(FileVideoDocState::second(app), second);
+    assert_eq!(fs::read(dir.path().join("second.ass")).expect("old Second file"), source_script());
 }

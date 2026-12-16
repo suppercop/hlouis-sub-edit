@@ -54,7 +54,7 @@ pub enum UnsavedPendingAction {
     OpenSubtitles,
     OpenCharset,
     OpenAutosaved,
-    OpenFromVideo,
+    ApplyMkvReplacement { main: bool, second: bool },
     OpenRecent(PathBuf),
     Exit,
 }
@@ -653,13 +653,8 @@ impl AppShell {
                 true
             }
             "subtitle/open/video" => {
-                if any_dirty {
-                    self.file_menu.pending_unsaved_action =
-                        Some(UnsavedPendingAction::OpenFromVideo);
-                    self.dialogs.open = Some(ActiveDialog::UnsavedChangesPrompt);
-                } else {
-                    self.pending_commands.push("subtitle/open/video".to_owned());
-                }
+                // The host scans first; the actual import result determines what it replaces.
+                self.pending_commands.push("subtitle/open/video".to_owned());
                 true
             }
             "subtitle/open/recent" => {
@@ -705,8 +700,13 @@ impl AppShell {
 
     /// Renders `ActiveDialog::UnsavedChangesPrompt` with the dirty main and/or second subtitle name.
     pub(crate) fn show_unsaved_prompt_in_shell(&mut self, ui: &mut Ui) -> Option<DialogAction> {
-        let main_dirty = self.doc.is_dirty() || self.has_unsaved_draft();
-        let sec_dirty = self.file_menu.second_sub_dirty;
+        let (main_dirty, sec_dirty) = match self.file_menu.pending_unsaved_action.as_ref() {
+            Some(UnsavedPendingAction::ApplyMkvReplacement { main, second }) => (*main, *second),
+            _ => (
+                self.doc.is_dirty() || self.has_unsaved_draft(),
+                self.file_menu.second_sub_dirty,
+            ),
+        };
         let main_label = self
             .doc
             .path()
