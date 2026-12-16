@@ -927,6 +927,11 @@ fn show_original_display_choice(ui: &mut Ui, re: &mut ResampleExtraState, catalo
     ui.add_space(5.0);
 }
 
+fn resample_ycbcr_label<'a>(token: &'a str, none: &'static str) -> &'a str {
+    // Translate the display label, never the ASS token read or written by the model.
+    if token == "None" { none } else { token }
+}
+
 /// Renders Aegisub 3.5.1 Resample Resolution dialog (`Source Resolution`, `Destination Resolution`,
 /// `Aspect Ratio Handling` 4 radios incl. `Manual`, `Margin offset` + `Symmetrical`, and `Help`).
 #[allow(clippy::too_many_lines)]
@@ -940,6 +945,7 @@ pub(crate) fn show_resample_dialog(
     let re = &mut host.resample_extra;
     let d = &mut host.models.resample;
     let [src_ycbcr_cache, dst_ycbcr_cache] = &mut host.resample_ycbcr_caches;
+    let none = catalog.get("dlg-resample-ycbcr-none").unwrap_or("None");
 
     show_original_display_choice(ui, re, catalog);
 
@@ -1003,14 +1009,17 @@ pub(crate) fn show_resample_dialog(
                     } else {
                         re.source_ycbcr_matrix.as_str()
                     };
-                    let selected = src_ycbcr_cache.widget_text(ui, cur);
+                    let selected = src_ycbcr_cache.widget_text(ui, resample_ycbcr_label(cur, none));
                     let mut next_src: Option<&'static str> = None;
                     egui::ComboBox::from_id_salt("resample_src_ycbcr")
                         .width(96.0)
                         .selected_text(selected)
                         .show_ui(ui, |ui| {
                             for m in YCBCR_MATRICES {
-                                if ui.selectable_label(cur == m, m).clicked() {
+                                if ui
+                                    .selectable_label(cur == m, resample_ycbcr_label(m, none))
+                                    .clicked()
+                                {
                                     next_src = Some(m);
                                 }
                             }
@@ -1073,14 +1082,17 @@ pub(crate) fn show_resample_dialog(
                             .unwrap_or("YCbCr Matrix:"),
                     );
                     let cur = d.ycbcr_matrix.as_deref().unwrap_or("None");
-                    let selected = dst_ycbcr_cache.widget_text(ui, cur);
+                    let selected = dst_ycbcr_cache.widget_text(ui, resample_ycbcr_label(cur, none));
                     let mut next_dst: Option<&'static str> = None;
                     egui::ComboBox::from_id_salt("resample_dst_ycbcr")
                         .width(96.0)
                         .selected_text(selected)
                         .show_ui(ui, |ui| {
                             for m in YCBCR_MATRICES {
-                                if ui.selectable_label(cur == m, m).clicked() {
+                                if ui
+                                    .selectable_label(cur == m, resample_ycbcr_label(m, none))
+                                    .clicked()
+                                {
                                     next_dst = Some(m);
                                 }
                             }
