@@ -5750,7 +5750,7 @@ mod debounce_tests {
             .write(true)
             .open(&target)
             .expect("open fixture")
-            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_010_000))
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_hours(472_225))
             .expect("control mtime");
         app.open_file(&target)
             .expect("reload with controlled disk version");

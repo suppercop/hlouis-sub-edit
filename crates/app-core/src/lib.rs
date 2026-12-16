@@ -708,13 +708,18 @@ fn sync_folds_to_grid_if_extradata(shell: &mut ui_shell::AppShell) {
 }
 
 impl EditorApp {
+    fn new_hosted_shell(script: ScriptFile) -> AppShell {
+        let mut shell = AppShell::new(script);
+        shell.hosted_by_app_core = true;
+        shell
+    }
+
     /// Creates a new editor session initialized with `script` and built-in dummy video + synthetic
     /// WAV audio providers.
     #[allow(clippy::too_many_lines)]
     #[must_use]
     pub fn new(script: ScriptFile) -> Self {
-        let mut shell = AppShell::new(script);
-        shell.hosted_by_app_core = true;
+        let mut shell = Self::new_hosted_shell(script);
         let dummy_video = DummyVideoProvider::new(320, 180, 24_000, 120);
         shell.attach_video(
             dummy_video.timecodes().clone(),
@@ -841,8 +846,7 @@ impl EditorApp {
     /// synthetic PCM audio that is immediately detached).
     #[must_use]
     pub fn new_without_demo_media(script: ScriptFile) -> Self {
-        let mut shell = AppShell::new(script);
-        shell.hosted_by_app_core = true;
+        let mut shell = Self::new_hosted_shell(script);
         let fonts: Box<dyn FontProvider> = Box::new(BasicFontProvider::default());
         shell.available_fonts = fonts.available_fonts();
         let autosave_cfg = resolve_autosave_config(&shell.settings);
