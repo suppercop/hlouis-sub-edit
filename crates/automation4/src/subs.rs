@@ -4,6 +4,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use ass_core::model::DEFAULT_EVENT_FORMAT;
+use ass_core::serializer::inherit_opaque_event_columns;
 use ass_core::{
     AssEvent, AssStyle, AssTime, EventEntry, EventKind, KeyValueEntry, ScriptFile, StyleEntry,
 };
@@ -49,6 +51,12 @@ enum ParsedLuaLine {
     Event(AssEvent),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EventColumnMode {
+    Canonical,
+    PreserveOpaque,
+}
+
 /// Mutable subtitle buffer backing Aegisub's 1-indexed `subs` object during a macro run.
 #[derive(Debug, Clone)]
 pub struct SubsState {
@@ -56,6 +64,7 @@ pub struct SubsState {
     info: Vec<InfoRow>,
     styles: Vec<StyleRow>,
     baseline_event_count: usize,
+    event_columns: EventColumnMode,
     events: Option<Vec<EventSlot>>,
     edited_events: Vec<AssEvent>,
     info_deleted_or_reordered: bool,
@@ -97,15 +106,27 @@ impl SubsState {
             })
             .collect();
 
-        let baseline_event_count = script
-            .events_section()
-            .map_or(0, ass_core::model::EventsSection::event_count);
+        let event_section = script.events_section();
+        let baseline_event_count =
+            event_section.map_or(0, ass_core::model::EventsSection::event_count);
+        let event_columns = if event_section.is_some_and(|section| {
+            !section
+                .format
+                .iter()
+                .map(String::as_str)
+                .eq(DEFAULT_EVENT_FORMAT.iter().copied())
+        }) {
+            EventColumnMode::PreserveOpaque
+        } else {
+            EventColumnMode::Canonical
+        };
 
         Self {
             baseline: script,
             info,
             styles,
             baseline_event_count,
+            event_columns,
             events: None,
             edited_events: Vec::new(),
             info_deleted_or_reordered: false,
@@ -473,7 +494,12 @@ impl SubsState {
         let e_idx = s_idx - self.styles.len();
         if e_idx < self.events_len() {
             match parsed {
-                ParsedLuaLine::Event(ev) => {
+                ParsedLuaLine::Event(mut ev) => {
+                    if self.event_columns == EventColumnMode::PreserveOpaque
+                        && let Some(original) = self.event_at(e_idx)
+                    {
+                        inherit_opaque_event_columns(original, &mut ev);
+                    }
                     self.ensure_events_materialized();
                     if let Some(events) = &self.events
                         && let EventSlot::Edited(edit_idx) = events[e_idx]

@@ -1,5 +1,5 @@
 //! Opaque event columns must survive the editor's text-only command and the
-//! single-event writer used for a pending edit. Text is the final CSV field.
+//! single-event writer used for a pending edit, even with nonfinal text.
 use ass_core::serializer::write_event_line_into;
 use ass_core::{EditCommand, UndoHistory, parse_ass, serialize_ass, serialize_ass_bytes};
 
@@ -109,4 +109,179 @@ fn editing_effect_does_not_discard_shared_extras_or_mutate_the_original() {
 #[test]
 fn custom_fields_do_not_increase_the_size_of_ordinary_events() {
     assert_eq!(std::mem::size_of::<ass_core::AssEvent>(), 152);
+}
+
+#[test]
+fn nonfinal_text_comma_edits_keep_suffix_style_and_opaque_columns() {
+    let raw = "[Script Info]\nScriptType: v4.00+\n\n[Events]\n\
+Format: Layer, Start, End, Before, Effect, Text, Style, QAEventMetadata, Empty\n\
+Dialogue: 0,0:00:01.00,0:00:02.00,before-A,fx,QA custom, text A,Sign,keep-A,\n\
+Comment: 0,0:00:03.00,0:00:04.00,before-B,fx,QA B,Default,keep-B,\n";
+    let parsed = parse_ass(raw);
+    assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+    let mut script = parsed.value;
+    assert_eq!(serialize_ass(&script), raw, "untouched ASS bytes");
+    let first = script.events().next().expect("first row");
+    assert_eq!(first.text(), "QA custom, text A");
+    assert_eq!(first.style(), "Sign");
+    assert_eq!(first.start().as_cs(), 100);
+    let mut pending = String::new();
+    let format = &script.events_section().expect("event section").format;
+    write_event_line_into(
+        &mut pending,
+        first,
+        Some("CLOSEOUT F08, WITH COMMA"),
+        format,
+    );
+    assert_eq!(
+        pending,
+        "Dialogue: 0,0:00:01.00,0:00:02.00,before-A,fx,CLOSEOUT F08, WITH COMMA,Sign,keep-A,"
+    );
+
+    let mut undo = UndoHistory::default();
+    let edit = EditCommand::ModifyEventText {
+        index: 0,
+        before: "QA custom, text A".into(),
+        after: "CLOSEOUT F08, WITH COMMA".into(),
+    };
+    undo.execute(&mut script, edit).expect("edit");
+    let expected = raw.replace("QA custom, text A", "CLOSEOUT F08, WITH COMMA");
+    assert_eq!(serialize_ass_bytes(&script), expected.as_bytes());
+    let reopened = parse_ass(&expected);
+    assert!(reopened.warnings.is_empty(), "{:?}", reopened.warnings);
+    let mut rows = reopened.value.events();
+    let edited = rows.next().expect("edited row");
+    assert_eq!(edited.text(), "CLOSEOUT F08, WITH COMMA");
+    assert_eq!(edited.style(), "Sign");
+    assert_eq!(edited.start().as_cs(), 100);
+    assert_eq!(edited.end().as_cs(), 200);
+    let untouched = rows.next().expect("untouched row");
+    assert_eq!(untouched.text(), "QA B");
+    assert_eq!(untouched.style(), "Default");
+    assert!(undo.undo(&mut script).expect("undo"));
+    assert_eq!(serialize_ass(&script), raw);
+    assert!(undo.redo(&mut script).expect("redo"));
+    assert_eq!(serialize_ass(&script), expected);
+}
+
+#[test]
+fn malformed_nonfinal_text_row_is_reported_and_preserved_beside_edited_good_row() {
+    let raw = "[Events]\nFormat: Layer, Start, End, Text, Style, Opaque\n\
+Dialogue: 0,0:00:01.00,0:00:02.00,incomplete,Default\n\
+Dialogue: 0,0:00:02.00,0:00:03.00,good, with comma,Sign,keep-B\n";
+    let parsed = parse_ass(raw);
+    assert!(
+        parsed.warnings.iter().any(|warning| warning.line == 3
+            && warning.message.contains("fields")
+            && warning.message.contains("preserved verbatim")),
+        "{:?}",
+        parsed.warnings
+    );
+    let mut script = parsed.value;
+    assert_eq!(serialize_ass(&script), raw);
+    assert_eq!(
+        script.events().count(),
+        1,
+        "do not expose a guessed malformed event"
+    );
+    let ev = script
+        .ensure_events_section_mut()
+        .get_event_mut(0)
+        .expect("valid row");
+    assert_eq!(ev.text(), "good, with comma");
+    assert_eq!(ev.style(), "Sign");
+    ev.set_text("edited, with comma");
+    assert_eq!(
+        serialize_ass(&script),
+        raw.replace("good, with comma", "edited, with comma")
+    );
+}
+
+#[test]
+fn event_format_modes_reset_at_section_boundaries() {
+    use ass_core::model::Section;
+
+    let raw = concat!(
+        "[Script Info]\r\nScriptType: v4.00+\r\n",
+        "[Events]\r\nFormat: Text, Style, Private\r\n",
+        "Dialogue: opaque, with comma,Sign,keep-A\r\n",
+        "[Events]\r\nFormat: Text, tExT, Style\r\n",
+        "Dialogue: duplicate, second,Default\r\n",
+        "[Events]\r\n",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\r\n",
+        "Dialogue: 0,0:00:01.00,0:00:02.00,Default,Speaker,0,0,0,,canonical, with comma\r\n",
+        "Format: Text, tExT, Style\r\n",
+        "Comment: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,same section\r\n",
+        "[Events]\r\nFormat: Text, Style, Private\r\n",
+        "Dialogue: malformed,Default\r\n",
+    );
+    let parsed = parse_ass(raw);
+    let by_section: Vec<_> = parsed
+        .value
+        .sections
+        .iter()
+        .filter_map(|section| {
+            if let Section::Events(events) = section {
+                Some(events)
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(by_section.len(), 4);
+    assert_eq!(by_section[0].event_count(), 1);
+    let custom = by_section[0].get_event(0).expect("custom event");
+    assert_eq!(custom.text(), "opaque, with comma");
+    assert_eq!(custom.style(), "Sign");
+    assert_eq!(by_section[1].event_count(), 0);
+    assert_eq!(by_section[2].event_count(), 2);
+    let canonical = by_section[2].get_event(0).expect("canonical event");
+    assert_eq!(canonical.text(), "canonical, with comma");
+    assert!(!canonical.has_cached_raw_line());
+    assert_eq!(
+        by_section[2]
+            .get_event(1)
+            .expect("second canonical event")
+            .text(),
+        "same section"
+    );
+    assert_eq!(by_section[3].event_count(), 0);
+    assert_eq!(parsed.warnings.len(), 2, "{:?}", parsed.warnings);
+    assert!(parsed.warnings[0].message.contains("Multiple Text"));
+    assert!(parsed.warnings[1].message.contains("preserved verbatim"));
+    assert_eq!(serialize_ass_bytes(&parsed.value), raw.as_bytes());
+}
+
+#[test]
+fn canonical_bench_shape_with_bom_and_crlf_round_trips_exactly() {
+    let raw = concat!(
+        "\u{feff}[Script Info]\r\nTitle: Benchmark-style control\r\n",
+        "ScriptType: v4.00+\r\nPlayResX: 1920\r\nPlayResY: 1080\r\n",
+        "[Events]\r\n",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\r\n",
+        "Dialogue: 0,0:00:01.00,0:00:02.00,Default,Speaker,0,0,0,,Tiếng Việt, nguyên vẹn\r\n",
+        "Comment: 1,0:00:02.00,0:00:03.00,Default,,0,0,0,,original, comma\r\n",
+    );
+    let parsed = parse_ass(raw);
+    assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+    assert_eq!(parsed.value.events().count(), 2);
+    assert!(parsed.value.events().all(|row| !row.has_cached_raw_line()));
+    assert_eq!(serialize_ass_bytes(&parsed.value), raw.as_bytes());
+}
+
+#[test]
+fn duplicate_text_columns_are_warned_and_left_verbatim_instead_of_guessed() {
+    let raw =
+        "[Events]\r\nFormat: Text, tExT, Style\r\nDialogue: string, with comma,second,Default\r\n";
+    let parsed = parse_ass(raw);
+    assert!(
+        parsed
+            .warnings
+            .iter()
+            .any(|warning| warning.line == 2 && warning.message.contains("Text")),
+        "{:?}",
+        parsed.warnings
+    );
+    assert_eq!(parsed.value.events().count(), 0);
+    assert_eq!(serialize_ass(&parsed.value), raw);
 }
