@@ -386,6 +386,13 @@ struct LockedSaveDestination {
     observation: Option<SaveDestinationObservation>,
 }
 
+#[derive(Clone, Copy)]
+enum RecoveryErrorDisplay {
+    Normal,
+    AfterManualSave,
+    LogOnly,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct AudioInactiveKey {
     is_second: bool,
@@ -1589,7 +1596,7 @@ impl EditorApp {
         let path_changed = save_lock.path_changed;
         drop(save_lock);
         if path_changed || self.session_lock.is_none() {
-            self.acquire_session_lock_inner(false);
+            self.acquire_session_lock_after_manual_save(false);
         }
         Ok(())
     }
@@ -2393,6 +2400,40 @@ impl EditorApp {
     }
 
     pub(crate) fn acquire_session_lock_inner(&mut self, check_recovery: bool) {
+        self.acquire_session_lock_with_display(check_recovery, RecoveryErrorDisplay::Normal);
+    }
+
+    pub(crate) fn acquire_session_lock_after_manual_save(&mut self, check_recovery: bool) {
+        self.acquire_session_lock_with_display(
+            check_recovery,
+            RecoveryErrorDisplay::AfterManualSave,
+        );
+    }
+
+    pub(crate) fn notify_saved_recovery_warning(&mut self, reason: &str) {
+        let message = self.fmt_msg(
+            "warn-save-recovery-update-failed",
+            &[("reason", reason)],
+            &format!("File saved. Couldn't update autosave recovery information: {reason}"),
+        );
+        self.shell.status_message.clone_from(&message);
+        self.push_log_line(format!("WARN {message}"));
+        self.notice = Some(message);
+    }
+
+    fn report_recovery_failure(&mut self, display: RecoveryErrorDisplay, reason: String) {
+        match display {
+            RecoveryErrorDisplay::Normal => self.notify_error(reason),
+            RecoveryErrorDisplay::AfterManualSave => self.notify_saved_recovery_warning(&reason),
+            RecoveryErrorDisplay::LogOnly => self.push_log_line(format!("WARN {reason}")),
+        }
+    }
+
+    fn acquire_session_lock_with_display(
+        &mut self,
+        check_recovery: bool,
+        display: RecoveryErrorDisplay,
+    ) {
         self.release_session_lock();
         let fallback = Path::new(&self.shell.script_name)
             .file_stem()
@@ -2405,9 +2446,14 @@ impl EditorApp {
         ) {
             Ok(acquired) => acquired,
             Err(err) => {
-                self.notify_error(err.to_string());
+                self.report_recovery_failure(display, err.to_string());
                 if check_recovery {
-                    self.check_crash_recovery();
+                    // Preserve the post-save warning while logging failures from the scan.
+                    let scan_display = match display {
+                        RecoveryErrorDisplay::AfterManualSave => RecoveryErrorDisplay::LogOnly,
+                        other => other,
+                    };
+                    self.check_crash_recovery_with_display(scan_display);
                 }
                 return;
             }
@@ -2434,7 +2480,7 @@ impl EditorApp {
         }
         self.session_lock = Some(lock);
         if check_recovery && should_check_recovery {
-            self.check_crash_recovery();
+            self.check_crash_recovery_with_display(display);
         }
     }
 
@@ -2890,6 +2936,10 @@ impl EditorApp {
     /// `*-CRASH-RECOVERY.ass` panic dumps, `H02-01`) and opens the Crash Recovery dialog if
     /// any are found.
     pub fn check_crash_recovery(&mut self) -> usize {
+        self.check_crash_recovery_with_display(RecoveryErrorDisplay::Normal)
+    }
+
+    fn check_crash_recovery_with_display(&mut self, display: RecoveryErrorDisplay) -> usize {
         let stem = Path::new(&self.shell.script_name)
             .file_stem()
             .and_then(|s| s.to_str())
@@ -2899,7 +2949,7 @@ impl EditorApp {
             Ok(index) => index,
             Err(err) => {
                 self.sync_recovery_dialog_list();
-                self.notify_error(format!("Crash recovery scan failed: {err}"));
+                self.report_recovery_failure(display, format!("Crash recovery scan failed: {err}"));
                 return 0;
             }
         };
@@ -2918,7 +2968,7 @@ impl EditorApp {
                 }
             }
             Err(err) => {
-                self.notify_error(format!("Crash recovery scan failed: {err}"));
+                self.report_recovery_failure(display, format!("Crash recovery scan failed: {err}"));
             }
         }
         let mut seen: HashSet<PathBuf> = self
@@ -2935,11 +2985,14 @@ impl EditorApp {
                 }
             }
             Err(err) => {
-                self.notify_error(format!("Second subtitle crash recovery scan failed: {err}"));
+                self.report_recovery_failure(
+                    display,
+                    format!("Second subtitle crash recovery scan failed: {err}"),
+                );
             }
         }
 
-        self.append_orphan_recovery_candidates(&mut seen, &mut locks);
+        self.append_orphan_recovery_candidates(&mut seen, &mut locks, display);
         self.sync_recovery_dialog_list();
         self.shell.dialogs.recovery_status = None;
         if !self.recovery_candidates.is_empty() {
@@ -2952,6 +3005,7 @@ impl EditorApp {
         &mut self,
         seen: &mut HashSet<PathBuf>,
         locks: &mut autosave::RecoveryLockIndex,
+        display: RecoveryErrorDisplay,
     ) {
         let sentinel = recovery::SessionSentinel::new(&self.autosave_cfg.autosave_dir);
         let unclean_session = self
@@ -2987,7 +3041,9 @@ impl EditorApp {
                     }
                 }
             }
-            Err(err) => self.notify_error(format!("Crash recovery scan failed: {err}")),
+            Err(err) => {
+                self.report_recovery_failure(display, format!("Crash recovery scan failed: {err}"))
+            }
         }
     }
 

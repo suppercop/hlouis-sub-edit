@@ -55,12 +55,17 @@ fn w23_core01_manual_save_independent_of_unusable_autosave_directory() {
     );
 }
 
-
 #[test]
 fn w23_core01_successful_save_distinguishes_recovery_warning_in_both_locales() {
     for (locale, lead) in [
-        (Locale::En, "File saved. Couldn't update autosave recovery information:"),
-        (Locale::Vi, "Đã lưu tệp. Không cập nhật được thông tin lưu tự động để khôi phục:"),
+        (
+            Locale::En,
+            "File saved. Couldn't update autosave recovery information:",
+        ),
+        (
+            Locale::Vi,
+            "Đã lưu tệp. Không cập nhật được thông tin lưu tự động để khôi phục:",
+        ),
     ] {
         let temp = tempfile::tempdir().expect("CORE-01 fixture");
         let broken = temp.path().join("autosave-as-ordinary-file");
@@ -78,29 +83,54 @@ fn w23_core01_successful_save_distinguishes_recovery_warning_in_both_locales() {
         warning(&app);
         assert!(!app.shell.doc.is_dirty());
         app.notice = None;
-        app.shell.doc.amend_text(0, "edit", "saved main text").expect("edit");
+        app.shell
+            .doc
+            .amend_text(0, "edit", "saved main text")
+            .expect("edit");
         app.save().expect("named Save succeeds");
         warning(&app);
         assert!(!app.shell.doc.is_dirty());
-        assert!(fs::read_to_string(&dest).expect("saved bytes").contains("saved main text"));
+        assert!(
+            fs::read_to_string(&dest)
+                .expect("saved bytes")
+                .contains("saved main text")
+        );
 
         app.notice = None;
         let routed = temp.path().join("main-menu.ass");
         save_subtitle_any_format(&mut app, &routed, "UTF-8").expect("generic ASS save succeeds");
         warning(&app);
         assert!(!app.shell.doc.is_dirty());
-        assert!(fs::read_to_string(&routed).expect("generic file").contains("saved main text"));
+        assert!(
+            fs::read_to_string(&routed)
+                .expect("generic file")
+                .contains("saved main text")
+        );
 
         app.open_second_subtitle(&routed).expect("open Second");
         app.set_second_subtitle_mode(second_sub::SecondSubMode::Editable);
         app.notice = None;
         let second = temp.path().join("second.ass");
-        app.save_second_subtitle_as(&second).expect("Second Save As succeeds");
+        app.save_second_subtitle_as(&second)
+            .expect("Second Save As succeeds");
         warning(&app);
-        assert!(!app.second_sub.as_ref().expect("Second stays open").doc.is_dirty());
-        assert!(fs::read_to_string(&second).expect("Second bytes").contains("saved main text"));
+        assert!(
+            !app.second_sub
+                .as_ref()
+                .expect("Second stays open")
+                .doc
+                .is_dirty()
+        );
+        assert!(
+            fs::read_to_string(&second)
+                .expect("Second bytes")
+                .contains("saved main text")
+        );
 
-        assert_eq!(fs::read(&broken).expect("decoy unchanged"), b"preserve decoy");
+        assert_eq!(
+            fs::read(&broken).expect("decoy unchanged"),
+            b"preserve decoy"
+        );
     }
 }
 
@@ -117,7 +147,10 @@ fn w23_core01_recovery_notice_never_claims_an_unsuccessful_save() {
         app.begin_session_sentinel();
         assert!(app.notice.as_deref().is_some_and(|s| !s.contains(saved)));
         app.notice = None;
-        app.shell.doc.amend_text(0, "edit", "must stay dirty").expect("edit");
+        app.shell
+            .doc
+            .amend_text(0, "edit", "must stay dirty")
+            .expect("edit");
         let blocked = dir.join("blocked.ass");
         fs::create_dir(&blocked).expect("unwritable destination fixture");
         let err = app.save_as(&blocked).expect_err("real write failure");
@@ -128,7 +161,9 @@ fn w23_core01_recovery_notice_never_claims_an_unsuccessful_save() {
         let mut healthy = editor(&dir.join("working-autosave"));
         healthy.shell.set_locale(locale);
         healthy.notice = None;
-        healthy.save_as(&dir.join("working.ass")).expect("good Save As");
+        healthy
+            .save_as(&dir.join("working.ass"))
+            .expect("good Save As");
         assert!(!healthy.notice.as_deref().is_some_and(|s| s.contains(saved)));
     }
 }
@@ -158,7 +193,10 @@ fn w23_core01_manual_save_as_and_export_contend_on_canonical_destination() {
     let export_err =
         export.expect_err("Export must share the same lock, rather than writing around Save As");
     assert!(save_err.to_string().contains(busy), "{save_err}");
-    assert!(export_err.contains(busy), "{export_err}");
+    let export_busy = catalog
+        .get("export-destination-busy")
+        .expect("Export busy localized");
+    assert!(export_err.contains(export_busy), "{export_err}");
     assert_eq!(bytes, b"previous bytes");
 
     drop(guard);
@@ -240,7 +278,7 @@ fn w23_core01_export_rechecks_target_after_filters_even_if_size_and_mtime_are_un
     let err =
         result.expect_err("Export must not write over bytes changed while filters were running");
     let changed = catalog
-        .get("save-document-changed")
+        .get("export-destination-changed")
         .expect("changed localized");
     assert!(err.contains(changed), "{err}");
     assert_eq!(
@@ -553,7 +591,7 @@ fn temp_race(existing: bool) {
     assert!(
         err.contains(
             catalog
-                .get("save-document-changed")
+                .get("export-destination-changed")
                 .expect("localized conflict")
         ),
         "{err}"

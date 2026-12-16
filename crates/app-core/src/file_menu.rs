@@ -857,7 +857,7 @@ pub fn save_subtitle_any_format_for(
             if let Some(name) = dest.file_name().and_then(|s| s.to_str()) {
                 name.clone_into(&mut app.shell.script_name);
             }
-            app.acquire_session_lock_for_current_doc();
+            app.acquire_session_lock_after_manual_save(true);
         }
     } else if is_second
         && let Some(sec_fmt) = match fmt {

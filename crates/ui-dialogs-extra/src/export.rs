@@ -1819,6 +1819,22 @@ fn localized_export_error(catalog: Option<&Catalog>, key: &str, fallback: &str) 
         .to_owned()
 }
 
+fn export_destination_changed(catalog: Option<&Catalog>) -> String {
+    localized_export_error(
+        catalog,
+        "export-destination-changed",
+        "Export wasn't written because the destination changed. Choose a different file or export again.",
+    )
+}
+
+fn export_destination_busy(catalog: Option<&Catalog>) -> String {
+    localized_export_error(
+        catalog,
+        "export-destination-busy",
+        "Export wasn't written because another window is writing to this destination. Try again or choose a different file.",
+    )
+}
+
 fn export_file_error(dest: &Path, detail: &str, catalog: Option<&Catalog>) -> String {
     let path = dest.display().to_string();
     let mut msg = String::new();
@@ -1862,23 +1878,12 @@ fn write_export_under_lock(
     expected: &ExportWitness,
     catalog: Option<&Catalog>,
 ) -> Result<(), String> {
-    let changed = || {
-        localized_export_error(
-            catalog,
-            "save-document-changed",
-            "This file changed on disk. Choose a different file to preserve both versions.",
-        )
-    };
     if expected.path() != dest {
-        return Err(changed());
+        return Err(export_destination_changed(catalog));
     }
     expected.publish(bytes).map_err(|err| match err {
-        ExportPublishError::Busy => localized_export_error(
-            catalog,
-            "save-document-busy",
-            "Another window is saving this file. Try again in a moment.",
-        ),
-        ExportPublishError::Changed => changed(),
+        ExportPublishError::Busy => export_destination_busy(catalog),
+        ExportPublishError::Changed => export_destination_changed(catalog),
         ExportPublishError::Io(err) => export_file_error(dest, &err.to_string(), catalog),
     })
 }
@@ -1893,22 +1898,14 @@ fn write_export_under_lock(
     let Some(_guard) = SaveLockGuard::try_acquire_destination(dest)
         .map_err(|err| export_file_error(dest, &err.to_string(), catalog))?
     else {
-        return Err(localized_export_error(
-            catalog,
-            "save-document-busy",
-            "Another window is saving this file. Try again in a moment.",
-        ));
+        return Err(export_destination_busy(catalog));
     };
     // The lock is never held while evaluating export filters or waiting for the FPS picker.
     // Compare the picker-time version or absence and keep the lock through publication.
     if !DiskStamp::matches_overwrite_path(expected.as_ref(), dest)
         .map_err(|err| export_file_error(dest, &err.to_string(), catalog))?
     {
-        return Err(localized_export_error(
-            catalog,
-            "save-document-changed",
-            "This file changed on disk. Choose a different file to preserve both versions.",
-        ));
+        return Err(export_destination_changed(catalog));
     }
     // Export does not need a new disk stamp after durability and rename succeed.
     autosave::write_atomic(dest, bytes)
@@ -4411,7 +4408,7 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{\\k50}ha{\\k50}lo{\\k5
         );
         assert_eq!(calls.get(), 1, "filters run only once after consent");
         let changed = catalog
-            .get("save-document-changed")
+            .get("export-destination-changed")
             .expect("localized conflict");
         assert!(
             state
@@ -4435,18 +4432,24 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{\\k50}ha{\\k50}lo{\\k5
         );
     }
 
-
     #[test]
     fn w23_core01_export_busy_tells_the_user_how_to_retry_export_in_both_locales() {
         for (locale, wording) in [
-            (Locale::En, "Export wasn't written because another window is writing to this destination. Try again or choose a different file."),
-            (Locale::Vi, "Chưa xuất tệp vì cửa sổ khác đang ghi vào đích này. Hãy thử lại hoặc chọn tệp khác."),
+            (
+                Locale::En,
+                "Export wasn't written because another window is writing to this destination. Try again or choose a different file.",
+            ),
+            (
+                Locale::Vi,
+                "Chưa xuất tệp vì cửa sổ khác đang ghi vào đích này. Hãy thử lại hoặc chọn tệp khác.",
+            ),
         ] {
             let fixture = tempfile::tempdir().expect("Export busy fixture");
             let path = fixture.path().join("out.srt");
             fs::write(&path, b"original").expect("existing file");
             let catalog = Catalog::for_locale(locale);
-            let witness = capture_export_destination(&path, Some(&catalog)).expect("observe destination");
+            let witness =
+                capture_export_destination(&path, Some(&catalog)).expect("observe destination");
             let guard = autosave::SaveLockGuard::try_acquire_destination(&path)
                 .expect("reserve destination")
                 .expect("first writer holds lock");
@@ -4463,21 +4466,31 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{\\k50}ha{\\k50}lo{\\k5
     #[test]
     fn w23_core01_export_changed_never_tells_the_user_to_save_as_in_either_locale() {
         for (locale, wording) in [
-            (Locale::En, "Export wasn't written because the destination changed. Choose a different file or export again."),
-            (Locale::Vi, "Chưa xuất tệp vì đích đã thay đổi. Hãy chọn tệp khác hoặc xuất lại."),
+            (
+                Locale::En,
+                "Export wasn't written because the destination changed. Choose a different file or export again.",
+            ),
+            (
+                Locale::Vi,
+                "Chưa xuất tệp vì đích đã thay đổi. Hãy chọn tệp khác hoặc xuất lại.",
+            ),
         ] {
             let fixture = tempfile::tempdir().expect("Export conflict fixture");
             let path = fixture.path().join("out.srt");
             fs::write(&path, b"original").expect("existing file");
             let catalog = Catalog::for_locale(locale);
-            let witness = capture_export_destination(&path, Some(&catalog)).expect("observe destination");
+            let witness =
+                capture_export_destination(&path, Some(&catalog)).expect("observe destination");
             autosave::write_atomic(&path, b"newer version").expect("another writer published");
 
             let err = write_export_under_lock(&path, b"new bytes", &witness, Some(&catalog))
                 .expect_err("stale Export must not write");
             assert_eq!(err, wording);
             assert_eq!(catalog.get("export-destination-changed"), Some(wording));
-            assert_eq!(fs::read(&path).expect("newer version survives"), b"newer version");
+            assert_eq!(
+                fs::read(&path).expect("newer version survives"),
+                b"newer version"
+            );
         }
     }
 
@@ -4534,7 +4547,11 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{\\k50}ha{\\k50}lo{\\k5
                 .status_message
                 .as_deref()
                 .expect("localized conflict")
-                .contains(catalog.get("save-document-changed").expect("changed line"))
+                .contains(
+                    catalog
+                        .get("export-destination-changed")
+                        .expect("changed line")
+                )
         );
     }
 

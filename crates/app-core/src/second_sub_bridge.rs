@@ -740,6 +740,10 @@ pub(crate) fn discover_second_sub_recoveries_with(
 
 impl EditorApp {
     pub(crate) fn acquire_second_sub_session_lock(&mut self) {
+        self.acquire_second_sub_session_lock_with_context(false);
+    }
+
+    fn acquire_second_sub_session_lock_with_context(&mut self, after_manual_save: bool) {
         self.second_sub_session_lock = None;
         self.second_sub_lock_had_stale = false;
         let Some(sec_path) = self
@@ -757,6 +761,9 @@ impl EditorApp {
                 Err(err) => {
                     self.push_log_line(format!("ERROR second sub session lock: {err}"));
                     self.offer_second_recovery_after_lock_issue();
+                    if after_manual_save {
+                        self.notify_saved_recovery_warning(&err.to_string());
+                    }
                     return;
                 }
             };
@@ -1240,7 +1247,7 @@ impl EditorApp {
             sec.autosave_enqueued_commit = None;
         }
         if path_changed || self.second_sub_session_lock.is_none() {
-            self.acquire_second_sub_session_lock();
+            self.acquire_second_sub_session_lock_with_context(true);
         }
         save_per_file_prefs(self);
         update_second_sub_dirty_menu_flags(self);
