@@ -7,46 +7,26 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::{
-    AutosaveConfig, AutosaveError, classify_io_err, cmp_autosave_paths, has_ass_extension,
-    is_aegisub_timestamp, is_instance_tag, is_regular_entry, parse_autosave_order_key,
-};
+use crate::{AutosaveConfig, AutosaveError, classify_io_err, cmp_autosave_paths, is_regular_entry};
 
 const SECS_PER_DAY: u64 = 86_400;
 
-/// Returns `true` if `file_name` is an autosave `.ass` file (never a dotfile, session lock,
-/// guard file, autobackup `.ORIGINAL.`, crash-recovery dump, or unrelated file).
+/// Returns whether the whole name matches an emitted or supported legacy autosave identity.
 #[must_use]
 pub fn is_autosave_filename(file_name: &str) -> bool {
-    if file_name.starts_with('.') || !has_ass_extension(file_name) {
-        return false;
-    }
-    file_name.contains(".AUTOSAVE.")
-        || file_name
-            .get(file_name.len().saturating_sub(13)..)
-            .is_some_and(|tail| tail.eq_ignore_ascii_case(".AUTOSAVE.ass"))
+    parse_autosave_parts(file_name).is_some()
 }
 
-/// Returns `true` if `file_name` is an emergency panic dump matching `*-CRASH-RECOVERY.ass`.
+/// Returns whether the whole name matches an emitted panic-dump identity.
 #[must_use]
 pub fn is_crash_recovery_filename(file_name: &str) -> bool {
-    if file_name.starts_with('.') || !has_ass_extension(file_name) {
-        return false;
-    }
-    let Some(before_ext) = file_name.get(..file_name.len().saturating_sub(4)) else {
-        return false;
-    };
-    before_ext
-        .get(before_ext.len().saturating_sub(15)..)
-        .is_some_and(|tail| tail.eq_ignore_ascii_case("-CRASH-RECOVERY"))
-        && before_ext.len() > 15
+    parse_crash_recovery_parts(file_name).is_some()
 }
 
-/// Returns `true` if `file_name` is either a regular `.AUTOSAVE.` file or a panic
-/// `*-CRASH-RECOVERY.ass` emergency dump.
+/// Returns whether the whole name is a genuine autosave or panic-dump identity.
 #[must_use]
 pub fn is_autosave_or_crash_recovery_filename(file_name: &str) -> bool {
-    is_autosave_filename(file_name) || is_crash_recovery_filename(file_name)
+    parse_autosave_or_recovery_parts(file_name).is_some()
 }
 
 /// Deletes `.AUTOSAVE.*.ass` (and Aegisub `.<ts>.AUTOSAVE.ass`) files in `autosave_dir` whose
@@ -291,27 +271,41 @@ pub fn format_autosave_timestamp(unix_secs: u64) -> String {
     format_autosave_timestamp_with_offset(unix_secs, 0)
 }
 
-/// Parses an Aegisub `YYYY-MM-DD-HH-MM-SS` timestamp into Unix seconds (UTC).
-fn parse_aegisub_timestamp_secs(tag: &str) -> Option<u64> {
-    let mut parts = tag.split('-');
-    let year: i64 = parts.next()?.parse().ok()?;
-    let month: u32 = parts.next()?.parse().ok()?;
-    let day: u32 = parts.next()?.parse().ok()?;
-    let hour: u64 = parts.next()?.parse().ok()?;
-    let minute: u64 = parts.next()?.parse().ok()?;
-    let second: u64 = parts.next()?.parse().ok()?;
-    if parts.next().is_some()
-        || !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || hour > 23
-        || minute > 59
-        || second > 59
-    {
+/// Validate the full Aegisub autosave timestamp; the writer emits YYYY-MM-DD-HH-MM-SS.
+fn parse_aegisub_timestamp_secs(tag: &str) -> Option<i64> {
+    if tag.len() != 19 || !tag.is_ascii() {
+        return None;
+    }
+    let digits = tag.as_bytes();
+    if ![4, 7, 10, 13, 16].into_iter().all(|i| digits[i] == b'-') {
+        return None;
+    }
+    let (month, day, hour, minute, second) = (
+        &tag[5..7],
+        &tag[8..10],
+        &tag[11..13],
+        &tag[14..16],
+        &tag[17..],
+    );
+    let year = decimal::<u32>(&tag[..4])?;
+    let month = decimal::<u32>(month)?;
+    let day = decimal::<u32>(day)?;
+    let hour = decimal::<i64>(hour)?;
+    let minute = decimal::<i64>(minute)?;
+    let second = decimal::<i64>(second)?;
+    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => 28 + u32::from(leap),
+        _ => return None,
+    };
+    if year == 0 || !(1..=days_in_month).contains(&day) || hour > 23 || minute > 59 || second > 59 {
         return None;
     }
 
-    // Howard Hinnant's days-from-civil algorithm.
-    let y = year - i64::from(month <= 2);
+    // Howard Hinnant's days-from-civil algorithm; fixed-width four-digit year.
+    let y = i64::from(year) - i64::from(month <= 2);
     let era = y.div_euclid(400);
     let yoe = y.rem_euclid(400).cast_unsigned();
     let m = u64::from(month);
@@ -320,63 +314,86 @@ fn parse_aegisub_timestamp_secs(tag: &str) -> Option<u64> {
     let doy = (153 * mp + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe.cast_signed() - 719_468;
-    if days < 0 {
-        return None;
-    }
-    let secs = days
-        .cast_unsigned()
-        .checked_mul(SECS_PER_DAY)?
-        .checked_add(hour * 3_600 + minute * 60 + second)?;
-    Some(secs)
+    Some(days * SECS_PER_DAY.cast_signed() + hour * 3_600 + minute * 60 + second)
 }
 
-fn split_instance_tag(raw_stem: &str) -> (&str, Option<u32>) {
+/// Unsigned decimal syntax with no sign, Unicode digits, or overflow.
+fn decimal<T: std::str::FromStr>(digits: &str) -> Option<T> {
+    if !digits.as_bytes().first()?.is_ascii_digit() {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+fn strip_snapshot_suffix<'a>(name: &'a str, suffix: &str) -> Option<&'a str> {
+    let (body, tail) = name.split_at_checked(name.len().checked_sub(suffix.len())?)?;
+    (!body.is_empty() && !body.starts_with('.') && tail.eq_ignore_ascii_case(suffix))
+        .then_some(body)
+}
+
+pub(super) fn split_instance_tag(raw_stem: &str) -> Option<(&str, Option<u32>)> {
     if let Some((prefix, suffix)) = raw_stem.rsplit_once('.')
-        && let Some(tag) = suffix.strip_prefix('p')
-        && is_instance_tag(tag)
+        && let Some(tag) = suffix
+            .strip_prefix('p')
+            .or_else(|| suffix.strip_prefix('P'))
+        && tag.contains('-')
+        && tag.bytes().all(|b| b.is_ascii_digit() || b == b'-')
     {
-        let pid = tag
-            .split_once('-')
-            .and_then(|(pid_s, _)| pid_s.parse::<u32>().ok());
-        (prefix, pid)
-    } else {
-        (raw_stem, None)
+        let (pid, seq) = tag.split_once('-')?;
+        let pid = decimal::<u32>(pid)?;
+        decimal::<u64>(seq)?;
+        return (pid != 0 && !prefix.is_empty()).then_some((prefix, Some(pid)));
     }
+    Some((raw_stem, None))
 }
 
-/// Splits `<stem_with_instance>` into `(raw_stem, stem_key, optional_instance_pid)` and optional
-/// Aegisub/hlouis timestamp seconds from `file_name`.
-fn parse_autosave_parts(file_name: &str) -> Option<(&str, &str, Option<u32>, Option<u64>)> {
-    if !is_autosave_filename(file_name) {
+/// Exact emitted name with a 13-digit epoch and either historical 4-digit or current 8-digit
+/// sequence padding. Also keep the documented, sequence-less legacy import spelling.
+pub(super) fn modern_autosave_parts(file_name: &str) -> Option<(&str, u64, Option<u64>)> {
+    let body = strip_snapshot_suffix(file_name, ".ass")?;
+    let (prefix, timestamp) = body.rsplit_once('.')?;
+    let (raw_stem, marker) = prefix.rsplit_once('.')?;
+    if raw_stem.is_empty() || !marker.eq_ignore_ascii_case("AUTOSAVE") {
         return None;
     }
-
-    let (raw_stem, ts_secs) = if file_name.len() > 13 {
-        let suffix_start = file_name.len() - 13;
-        if file_name.is_char_boundary(suffix_start)
-            && file_name[suffix_start..].eq_ignore_ascii_case(".AUTOSAVE.ass")
+    if let Some((millis, seq)) = timestamp.split_once('-') {
+        // HLouisSub has always padded its epoch to 13; older versions used :04
+        // for the sequence, while current versions use :08. Larger values are unpadded.
+        if millis.len() < 13
+            || (millis.len() > 13 && millis.starts_with('0'))
+            || seq.len() < 4
+            || (!matches!(seq.len(), 4 | 8) && seq.starts_with('0'))
         {
-            let before = &file_name[..suffix_start];
-            let (stem, ts_tag) = before.rsplit_once('.')?;
-            if !is_aegisub_timestamp(ts_tag) || stem.is_empty() {
-                return None;
-            }
-            (stem, parse_aegisub_timestamp_secs(ts_tag))
-        } else {
-            let (raw_stem, _) = file_name.rsplit_once(".AUTOSAVE.")?;
-            if raw_stem.is_empty() {
-                return None;
-            }
-            (
-                raw_stem,
-                parse_autosave_order_key(file_name).map(|(ms, _)| ms / 1_000),
-            )
+            return None;
         }
-    } else {
+        return Some((raw_stem, decimal(millis)?, Some(decimal(seq)?)));
+    }
+    if timestamp.len() < 10 {
         return None;
-    };
+    }
+    Some((raw_stem, decimal(timestamp)?, None))
+}
 
-    let (stem_key, instance_pid) = split_instance_tag(raw_stem);
+/// Splits an actual autosave into its raw stem, document key, instance PID and timestamp.
+pub(super) fn parse_autosave_parts(
+    file_name: &str,
+) -> Option<(&str, &str, Option<u32>, Option<u64>)> {
+    let (raw_stem, ts_secs) = if let Some((raw, millis, seq)) = modern_autosave_parts(file_name) {
+        (raw, seq.map(|_| millis / 1_000))
+    } else {
+        let before = strip_snapshot_suffix(file_name, ".AUTOSAVE.ass")?;
+        let (stem, ts_tag) = before.rsplit_once('.')?;
+        if stem.is_empty() {
+            return None;
+        }
+        // Keep valid timestamps from a misconfigured pre-epoch clock; the UI
+        // falls back to file modification time just as it did before.
+        (
+            stem,
+            u64::try_from(parse_aegisub_timestamp_secs(ts_tag)?).ok(),
+        )
+    };
+    let (stem_key, instance_pid) = split_instance_tag(raw_stem)?;
     Some((raw_stem, stem_key, instance_pid, ts_secs))
 }
 
@@ -384,22 +401,24 @@ fn parse_autosave_parts(file_name: &str) -> Option<(&str, &str, Option<u32>, Opt
 pub fn parse_crash_recovery_parts(
     file_name: &str,
 ) -> Option<(&str, &str, Option<u32>, Option<u64>)> {
-    if !is_crash_recovery_filename(file_name) {
+    // The first shipped panic writer used <stem>-<unix-ms>, and newer versions
+    // add .p<pid>-<seq> to that same stem. Neither emitted an undated suffix.
+    let before_crash = strip_snapshot_suffix(file_name, "-CRASH-RECOVERY.ass")?;
+    let (raw_stem, digits) = before_crash.rsplit_once('-')?;
+    if raw_stem.is_empty() {
         return None;
     }
-    let before_ext = file_name.get(..file_name.len() - 4)?;
-    let before_crash = before_ext.get(..before_ext.len() - 15)?;
-    let (raw_stem, ts_secs) = if let Some((stem_part, digits)) = before_crash.rsplit_once('-')
-        && !stem_part.is_empty()
-        && digits.len() >= 10
-        && digits.bytes().all(|b| b.is_ascii_digit())
-    {
-        let ts = digits.parse::<u64>().ok().map(|ms| ms / 1_000);
-        (stem_part, ts)
+    // Both panic writers emit 0 when the clock precedes the Unix epoch.
+    // Keep that exact sentinel recoverable and let callers use the file mtime.
+    let ts_secs = if digits == "0" {
+        None
     } else {
-        (before_crash, None)
+        if digits.len() < 10 {
+            return None;
+        }
+        Some(decimal::<u64>(digits)? / 1_000)
     };
-    let (stem_key, instance_pid) = split_instance_tag(raw_stem);
+    let (stem_key, instance_pid) = split_instance_tag(raw_stem)?;
     Some((raw_stem, stem_key, instance_pid, ts_secs))
 }
 
@@ -863,15 +882,15 @@ mod tests {
     #[test]
     fn cleanup_untitled_autosaves_removes_only_transient_untitled_entries() {
         let dir = temp_policy_dir("cleanup_untitled");
-        let u1 = dir.join("untitled.AUTOSAVE.1700000001000-1.ass");
+        let u1 = dir.join("untitled.AUTOSAVE.1700000001000-0001.ass");
         let u2 = dir.join(format!(
-            "untitled.p{}-1.AUTOSAVE.1700000002000-1.ass",
+            "untitled.p{}-1.AUTOSAVE.1700000002000-0001.ass",
             std::process::id()
         ));
-        let u_sec = dir.join("untitled.second.AUTOSAVE.1700000003000-1.ass");
+        let u_sec = dir.join("untitled.second.AUTOSAVE.1700000003000-0001.ass");
         let u_legacy = dir.join("untitled.2026-12-02-19-47-52.AUTOSAVE.ass");
-        let named = dir.join("ep01.0123456789abcdef.AUTOSAVE.1700000004000-1.ass");
-        let saved_untitled = dir.join("untitled.fedcba9876543210.AUTOSAVE.1700000005000-1.ass");
+        let named = dir.join("ep01.0123456789abcdef.AUTOSAVE.1700000004000-0001.ass");
+        let saved_untitled = dir.join("untitled.fedcba9876543210.AUTOSAVE.1700000005000-0001.ass");
 
         for p in [&u1, &u2, &u_sec, &u_legacy, &named, &saved_untitled] {
             write_atomic(p, b"[Script Info]\n").expect("write");
@@ -898,29 +917,29 @@ mod tests {
         let sec_stem =
             crate::namespaced_second_sub_stem(Some(Path::new("demo.second.cut.ass")), "u");
         assert!(!is_second_sub_autosave_filename(&format!(
-            "{pri_stem}.AUTOSAVE.1700000001000-1.ass"
+            "{pri_stem}.AUTOSAVE.1700000001000-0001.ass"
         )));
         assert!(!is_second_sub_autosave_filename(&format!(
-            "{pri_stem}.p4321-0.AUTOSAVE.1700000001000-1.ass"
+            "{pri_stem}.p4321-0.AUTOSAVE.1700000001000-0001.ass"
         )));
         assert!(!is_second_sub_autosave_filename(
-            "demo.second.0123456789abcdef.AUTOSAVE.1700000001000-1.ass"
+            "demo.second.0123456789abcdef.AUTOSAVE.1700000001000-0001.ass"
         ));
         assert!(!is_second_sub_autosave_filename(
             "demo.second.cut-1700000001000-CRASH-RECOVERY.ass"
         ));
 
         assert!(is_second_sub_autosave_filename(&format!(
-            "{sec_stem}.AUTOSAVE.1700000001000-1.ass"
+            "{sec_stem}.AUTOSAVE.1700000001000-0001.ass"
         )));
         assert!(is_second_sub_autosave_filename(&format!(
-            "{sec_stem}.p4321-0.AUTOSAVE.1700000001000-1.ass"
+            "{sec_stem}.p4321-0.AUTOSAVE.1700000001000-0001.ass"
         )));
         assert!(is_second_sub_autosave_filename(
-            "second_sub.second.p4321-0.AUTOSAVE.1700000001000-1.ass"
+            "second_sub.second.p4321-0.AUTOSAVE.1700000001000-0001.ass"
         ));
         assert!(is_second_sub_autosave_filename(
-            "untitled.second.AUTOSAVE.1700000001000-1.ass"
+            "untitled.second.AUTOSAVE.1700000001000-0001.ass"
         ));
         assert!(is_second_sub_autosave_filename(
             "second_sub.second-1700000001000-CRASH-RECOVERY.ass"
@@ -934,25 +953,25 @@ mod tests {
         let my_pid = std::process::id();
 
         let other_stale = dir.join(format!(
-            "{}.AUTOSAVE.1700000001000-1.ass",
+            "{}.AUTOSAVE.1700000001000-0001.ass",
             crate::untitled_instance_stem_for_pid(false, other_pid, 0)
         ));
         let other_sec = dir.join(format!(
-            "{}.AUTOSAVE.1700000002000-1.ass",
+            "{}.AUTOSAVE.1700000002000-0001.ass",
             crate::untitled_instance_stem_for_pid(true, other_pid, 1)
         ));
         let stale_other_lock = dir.join(format!("untitled.p{other_pid}-0.session.lock"));
-        let pri_live_or_stale = dir.join("untitled.AUTOSAVE.1700000003000-1.ass");
-        let sec_pidless = dir.join("second_sub.second.AUTOSAVE.1700000003000-2.ass");
+        let pri_live_or_stale = dir.join("untitled.AUTOSAVE.1700000003000-0001.ass");
+        let sec_pidless = dir.join("second_sub.second.AUTOSAVE.1700000003000-0002.ass");
         let pri_lock = dir.join("untitled.session.lock");
         let crash_dump = dir.join("untitled-1700000004000-CRASH-RECOVERY.ass");
 
         let mine_pri = dir.join(format!(
-            "{}.AUTOSAVE.1700000005000-1.ass",
+            "{}.AUTOSAVE.1700000005000-0001.ass",
             crate::untitled_instance_stem_for_pid(false, my_pid, 0)
         ));
         let mine_sec = dir.join(format!(
-            "{}.AUTOSAVE.1700000005000-2.ass",
+            "{}.AUTOSAVE.1700000005000-0002.ass",
             crate::untitled_instance_stem_for_pid(true, my_pid, 1)
         ));
 

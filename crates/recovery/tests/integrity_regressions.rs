@@ -10,22 +10,26 @@ use tempfile::tempdir;
 #[test]
 fn list_recoverable_skips_dirs_empty_and_corrupt_and_accepts_uppercase_ass() {
     let dir = tempdir().expect("tmp");
-    std::fs::create_dir(dir.path().join("subdir.ass")).expect("subdir");
-    std::fs::write(dir.path().join("empty.ass"), b"").expect("empty");
+    std::fs::create_dir(dir.path().join("subdir.AUTOSAVE.1700000000000-0001.ass")).expect("subdir");
     std::fs::write(
-        dir.path().join("corrupt.ass"),
+        dir.path().join("empty.AUTOSAVE.1700000000000-0001.ass"),
+        b"",
+    )
+    .expect("empty");
+    std::fs::write(
+        dir.path().join("corrupt.AUTOSAVE.1700000000000-0001.ass"),
         [0xEF, 0xBB, 0xBF, 0xFF, 0xFE],
     )
     .expect("corrupt");
     std::fs::write(
-        dir.path().join("UPPER.ASS"),
+        dir.path().join("UPPER.AUTOSAVE.1700000000000-1.ASS"),
         b"[Script Info]\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Hi\n",
     )
     .expect("upper");
 
     let list = list_recoverable_scripts(dir.path()).expect("list");
     assert_eq!(list.len(), 1);
-    assert_eq!(list[0].display_name, "UPPER.ASS");
+    assert_eq!(list[0].display_name, "UPPER.AUTOSAVE.1700000000000-1.ASS");
     assert_eq!(list[0].event_line_count, 1);
 
     // atomic_save_with_fsync uses unique temp files and cleans up on real errors.
@@ -38,10 +42,18 @@ fn list_recoverable_skips_dirs_empty_and_corrupt_and_accepts_uppercase_ass() {
 fn scan_recoverable_reports_warnings_and_filters_hidden_and_tmp_files() {
     let dir = tempdir().expect("tmp");
     let valid_ass = b"[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Ok\n";
-    std::fs::write(dir.path().join("good.ass"), valid_ass).expect("good");
-    std::fs::write(dir.path().join("empty.ass"), b"").expect("empty");
     std::fs::write(
-        dir.path().join("corrupt.ass"),
+        dir.path().join("good.AUTOSAVE.1700000000000-0001.ass"),
+        valid_ass,
+    )
+    .expect("good");
+    std::fs::write(
+        dir.path().join("empty.AUTOSAVE.1700000000000-0001.ass"),
+        b"",
+    )
+    .expect("empty");
+    std::fs::write(
+        dir.path().join("corrupt.AUTOSAVE.1700000000000-0001.ass"),
         [0xEF, 0xBB, 0xBF, 0xFF, 0xFE],
     )
     .expect("corrupt");
@@ -52,20 +64,23 @@ fn scan_recoverable_reports_warnings_and_filters_hidden_and_tmp_files() {
 
     let report = scan_recoverable_scripts(dir.path()).expect("scan");
     assert_eq!(report.entries.len(), 1);
-    assert_eq!(report.entries[0].display_name, "good.ass");
+    assert_eq!(
+        report.entries[0].display_name,
+        "good.AUTOSAVE.1700000000000-0001.ass"
+    );
     assert_eq!(report.entries[0].event_line_count, 1);
     assert_eq!(report.warnings.len(), 2);
     assert!(
         report
             .warnings
             .iter()
-            .any(|w| w.contains("empty") && w.contains("empty.ass"))
+            .any(|w| w.contains("empty") && w.contains("empty.AUTOSAVE.1700000000000-0001.ass"))
     );
     assert!(
         report
             .warnings
             .iter()
-            .any(|w| w.contains("corrupt") && w.contains("corrupt.ass"))
+            .any(|w| w.contains("corrupt") && w.contains("corrupt.AUTOSAVE.1700000000000-0001.ass"))
     );
 }
 
@@ -82,7 +97,9 @@ fn fast_event_count_matches_ass_core_across_sections_and_utf16() {
         ; pure semicolon comment\n\
         [Aegisub Extradata]\nDialogue: ignored-outside-events\n";
 
-    let utf8_path = dir.path().join("complex_utf8.ass");
+    let utf8_path = dir
+        .path()
+        .join("complex_utf8.AUTOSAVE.1700000000000-0001.ass");
     std::fs::write(&utf8_path, complex_ass.as_bytes()).expect("write utf8");
 
     // Also test UTF-16LE with BOM
@@ -90,7 +107,9 @@ fn fast_event_count_matches_ass_core_across_sections_and_utf16() {
     for unit in complex_ass.encode_utf16() {
         utf16le.extend_from_slice(&unit.to_le_bytes());
     }
-    let utf16_path = dir.path().join("complex_utf16.ass");
+    let utf16_path = dir
+        .path()
+        .join("complex_utf16.AUTOSAVE.1700000000000-0001.ass");
     std::fs::write(&utf16_path, &utf16le).expect("write utf16");
 
     let expected_utf8 = ass_core::parse_ass_bytes(complex_ass.as_bytes())
@@ -226,11 +245,18 @@ fn sentinel_concurrent_claim_cleanup_discard_all_and_timestamp_formatting() {
     assert_eq!(cleaned, 2);
     assert!(dir.path().join("keep.ass").exists());
 
-    // Discard all entries
+    // Discard all genuine snapshots, but never the ordinary ASS beside them.
+    let snapshot = dir.path().join("discard.AUTOSAVE.1700000000000-0001.ass");
+    std::fs::write(&snapshot, valid_ass).expect("genuine snapshot");
     let entries = list_recoverable_scripts(dir.path()).expect("list");
     assert_eq!(entries.len(), 1);
     let errs = discard_all_entries(&entries);
     assert!(errs.is_empty());
+    assert!(!snapshot.exists());
+    assert_eq!(
+        std::fs::read(dir.path().join("keep.ass")).expect("ordinary ASS kept"),
+        valid_ass,
+    );
     assert!(
         list_recoverable_scripts(dir.path())
             .expect("list2")
@@ -316,4 +342,38 @@ fn w23_core12_no_marker_fast_path_still_checks_snapshot_pid() {
     let list = list_recoverable_scripts(dir.path()).expect("list");
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].display_name, "plain.AUTOSAVE.1700000000123.ass");
+}
+
+#[test]
+fn core13_standalone_recovery_scan_and_filter_reject_ordinary_aliases() {
+    let dir = tempdir().expect("isolated fixture");
+    let valid = b"[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Keep\n";
+    let snapshot = dir.path().join("owner.AUTOSAVE.1700000000100-0001.ass");
+    std::fs::write(&snapshot, valid).expect("write real snapshot");
+    for name in [
+        "owner.AUTOSAVE.notes.ass",
+        "mixed.aUtOsAvE.notes.ASS",
+        "dead-label-CRASH-RECOVERY.ass",
+        "regular.ass",
+    ] {
+        std::fs::write(dir.path().join(name), valid).expect("write decoy");
+    }
+
+    for entries in [
+        list_recoverable_scripts(dir.path()).expect("default recovery scan"),
+        recovery::scan_recoverable_scripts_filtered(dir.path(), |_| true)
+            .expect("permissive caller cannot weaken identity check")
+            .entries,
+    ] {
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].autosave_path, snapshot);
+    }
+
+    let entries = list_recoverable_scripts(dir.path()).expect("list for discard");
+    assert!(discard_all_entries(&entries).is_empty());
+    assert!(!snapshot.exists());
+    assert_eq!(
+        std::fs::read(dir.path().join("owner.AUTOSAVE.notes.ass")).expect("decoy survives"),
+        valid,
+    );
 }

@@ -2756,7 +2756,7 @@ impl EditorApp {
         locks: &mut autosave::RecoveryLockIndex,
     ) -> autosave::SnapshotOwner {
         let Some(name) = cand.path.file_name().and_then(|n| n.to_str()) else {
-            return autosave::SnapshotOwner::Unknown;
+            return autosave::SnapshotOwner::NotSnapshot;
         };
         let own = if autosave::is_second_sub_autosave_filename(name) {
             self.second_sub_session_lock.as_ref()
@@ -2966,6 +2966,22 @@ impl EditorApp {
         }
     }
 
+    /// Validate a queued or manually constructed candidate again at the file-open boundary.
+    fn require_recovery_snapshot(&self, path: &Path) -> Result<(), AppError> {
+        if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(autosave::is_autosave_or_crash_recovery_filename)
+        {
+            return Ok(());
+        }
+        Err(AppError::Autosave(self.fmt_msg(
+            "err-recovery-invalid-snapshot",
+            &[],
+            "This file is not a recognized autosave or crash-recovery snapshot. Use Open Subtitles to open a regular subtitle file.",
+        )))
+    }
+
     /// Opens the crash-recovery candidate at `index` directly into memory (`D-04`) so the
     /// temporary autosave path never replaces the user's real `current_path` and recovery starts
     /// marked dirty for explicit Save / Save As.
@@ -2975,6 +2991,7 @@ impl EditorApp {
             .get(index)
             .map(|c| c.path.clone())
             .ok_or_else(|| AppError::Autosave("invalid recovery candidate index".to_owned()))?;
+        self.require_recovery_snapshot(&path)?;
         let is_second = path
             .file_name()
             .and_then(|s| s.to_str())
@@ -8603,7 +8620,9 @@ fn orphan_recovery_snapshot_is_eligible(
                     && (stem.eq_ignore_ascii_case("untitled.second")
                         || stem.eq_ignore_ascii_case("second_sub.second")))
         }
-        autosave::SnapshotOwner::Own | autosave::SnapshotOwner::OtherLive => false,
+        autosave::SnapshotOwner::Own
+        | autosave::SnapshotOwner::OtherLive
+        | autosave::SnapshotOwner::NotSnapshot => false,
     }
 }
 
@@ -9553,7 +9572,7 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
     fn w14_open_autosave_selected_recovers_untitled_dirty_without_recent_pollution() {
         let dir = tempfile::tempdir().expect("tempdir");
         let orig_path = dir.path().join("original.ass");
-        let autosave_path = dir.path().join("original.1234.AUTOSAVE.ass");
+        let autosave_path = dir.path().join("original.AUTOSAVE.1700000000000-0001.ass");
         let ass_content = "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,Recovered line\n";
         fs::write(&orig_path, ass_content).expect("write orig");
         fs::write(&autosave_path, ass_content).expect("write autosave");
@@ -10001,8 +10020,8 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
     #[test]
     fn w14_recovery_selected_idx_orphan_second_sub_and_discard_error() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let cand0_p = dir.path().join("alpha.101.AUTOSAVE.ass");
-        let cand1_p = dir.path().join("beta.202.AUTOSAVE.ass");
+        let cand0_p = dir.path().join("alpha.AUTOSAVE.1700000000100-0001.ass");
+        let cand1_p = dir.path().join("beta.AUTOSAVE.1700000000200-0001.ass");
         let sec_orphan = dir
             .path()
             .join("gamma.second.2026-01-01-00-00-01.AUTOSAVE.ass");
@@ -10446,7 +10465,7 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
         app.open_file(&main).unwrap();
         app.open_second_subtitle(&second).unwrap();
         app.ensure_autosave_worker().unwrap();
-        let snapshot = a.join("old.AUTOSAVE.20261215-110000.ass");
+        let snapshot = a.join("old.2026-12-15-11-00-00.AUTOSAVE.ass");
         fs::write(&snapshot, &sample).unwrap();
         let main_marker = format!(
             "{}.session.lock",
@@ -10587,7 +10606,7 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
         let b = root.path().join("B used before");
         let mut app = w23_autosave_directory_test_app(root.path());
         let stale = b.join(".hlouis_session.lock");
-        let snap = b.join("previous.AUTOSAVE.20261215-110000.ass");
+        let snap = b.join("previous.2026-12-15-11-00-00.AUTOSAVE.ass");
         fs::create_dir(&b).unwrap();
         fs::write(&stale, "previous session marker").unwrap();
         fs::write(&snap, b"snapshot sentinel bytes").unwrap();
@@ -11251,8 +11270,8 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
         std::fs::write(&stale_lock, "pid=999999999\nstart_time=1\nts=1\n").expect("stale");
         let named_auto = dir
             .path()
-            .join("ep01.0123456789abcdef.AUTOSAVE.1700000001000-1.ass");
-        let crash_dump = dir.path().join("ep02-CRASH-RECOVERY.ass");
+            .join("ep01.0123456789abcdef.AUTOSAVE.1700000001000-0001.ass");
+        let crash_dump = dir.path().join("ep02-1700000000000-CRASH-RECOVERY.ass");
         let sample_ass = "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,Recovered!\n";
         std::fs::write(&named_auto, sample_ass).expect("write named autosave");
         std::fs::write(&crash_dump, sample_ass).expect("write crash dump");
@@ -11274,9 +11293,9 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
         // H02-03: clean shutdown removes only current PID's untitled snapshots, preserving sibling PID.
         let other_pid_auto = dir
             .path()
-            .join("untitled.p999999-0.AUTOSAVE.1700000002000-1.ass");
+            .join("untitled.p999999-0.AUTOSAVE.1700000002000-0001.ass");
         let own_pid_auto = dir.path().join(format!(
-            "untitled.p{}-0.AUTOSAVE.1700000003000-1.ass",
+            "untitled.p{}-0.AUTOSAVE.1700000003000-0001.ass",
             std::process::id()
         ));
         std::fs::write(&other_pid_auto, sample_ass).expect("write sibling");

@@ -20,12 +20,14 @@ pub enum SnapshotOwner {
     Unclaimed,
     OtherLive,
     Unknown,
+    /// The path does not have an app-generated snapshot identity.
+    NotSnapshot,
 }
 
 impl SnapshotOwner {
     #[must_use]
     pub const fn may_recover(self) -> bool {
-        !matches!(self, Self::OtherLive)
+        !matches!(self, Self::OtherLive | Self::NotSnapshot)
     }
 
     #[must_use]
@@ -177,20 +179,8 @@ impl SessionLock {
 }
 
 fn snapshot_parts(name: &str) -> Option<(&str, &str, Option<u32>)> {
-    if let Some((raw, base, pid, _)) = policy::parse_autosave_or_recovery_parts(name) {
-        return Some((raw, base, pid));
-    }
-    // The standalone recovery API also lists plain .ass files (legacy backups).
-    // Do not reinterpret a malformed generated name as a plain backup.
-    if policy::is_autosave_or_crash_recovery_filename(name) || !super::has_ass_extension(name) {
-        return None;
-    }
-    let raw = &name[..name.len() - 4];
-    let stem = raw
-        .rsplit_once('_')
-        .filter(|(_, date)| date.len() == 8 && date.bytes().all(|c| c.is_ascii_digit()))
-        .map_or(raw, |(stem, _)| stem);
-    (!stem.is_empty()).then_some((stem, stem, None))
+    let (raw, base, pid, _) = policy::parse_autosave_or_recovery_parts(name)?;
+    Some((raw, base, pid))
 }
 
 fn marker_path(dir: &Path, stem: &str) -> PathBuf {
@@ -257,26 +247,32 @@ impl RecoveryLockIndex {
     /// Read-only offer policy. Without lock markers, only PID-tagged snapshots may belong
     /// to another active process; retain the full classifier for them and partial listings.
     pub fn may_offer_name(&mut self, name: &str, own: Option<&SessionLock>) -> bool {
-        (!self.has_markers && !self.incomplete && !name.contains(".p"))
-            || self.snapshot_owner(name, own).may_recover()
+        let Some((raw, base, pid)) = snapshot_parts(name) else {
+            return false;
+        };
+        (!self.has_markers && !self.incomplete && pid.is_none())
+            || self
+                .snapshot_owner_parts(name, raw, base, pid, own)
+                .may_recover()
     }
 
     /// Classify a single raw stem. A held secondary marker is not ownership of
     /// the primary or another secondary, even within the same process.
     pub fn snapshot_owner(&mut self, name: &str, own: Option<&SessionLock>) -> SnapshotOwner {
         let Some((raw, base, pid)) = snapshot_parts(name) else {
-            return SnapshotOwner::Unknown;
+            return SnapshotOwner::NotSnapshot;
         };
-        if (raw != base
-            && (pid.is_none()
-                || raw
-                    .rsplit_once(".p")
-                    .and_then(|(_, tag)| tag.split_once('-'))
-                    .is_none_or(|(_, seq)| seq.parse::<u64>().is_err())))
-            || pid == Some(0)
-        {
-            return SnapshotOwner::Unknown;
-        }
+        self.snapshot_owner_parts(name, raw, base, pid, own)
+    }
+
+    fn snapshot_owner_parts(
+        &mut self,
+        name: &str,
+        raw: &str,
+        base: &str,
+        pid: Option<u32>,
+        own: Option<&SessionLock>,
+    ) -> SnapshotOwner {
         let marker = self.marker(raw);
         // Confirmed foreign activity wins over quarantine; a malformed/unreadable
         // marker permits reads only. A quarantine note survives claims and restarts.

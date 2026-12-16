@@ -23,7 +23,7 @@ fn assert_budget(doc: &DocumentController, what: &str) {
 #[test]
 fn w20_recovered_main_document_keeps_applied_undo_budget() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let path = dir.path().join("w20.20260101-000000.AUTOSAVE.ass");
+    let path = dir.path().join("w20.2026-01-01-00-00-00.AUTOSAVE.ass");
     let mut app = app_with_budget(ScriptFile::new_default());
     app.recover_from_path_bytes(&path, RAW.as_bytes(), false);
     assert!(app.shell.doc.is_dirty(), "recovered doc stays dirty");
@@ -33,7 +33,9 @@ fn w20_recovered_main_document_keeps_applied_undo_budget() {
 #[test]
 fn w20_recovered_second_subtitle_keeps_applied_undo_budget() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let path = dir.path().join("w20.second.20260101-000000.AUTOSAVE.ass");
+    let path = dir
+        .path()
+        .join("w20.second.2026-01-01-00-00-00.AUTOSAVE.ass");
     let mut app = app_with_budget(ScriptFile::new_default());
     app.recover_from_path_bytes(&path, RAW.as_bytes(), true);
     let sec = app.second_sub.as_ref().expect("recovered second subtitle");
