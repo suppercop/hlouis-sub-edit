@@ -2347,4 +2347,58 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Hello {\\fnRoboto\\b1}Tiếng 
         assert!(!zip_dest.exists());
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn file_new09_fonts_collector_error_localizes_all_six_variants_in_vi() {
+        let cat_vi = collector_catalog(true);
+        let invalid_path = PathBuf::from("fonts/bad_font_leaf/.");
+        let variants = [
+            FontsCollectorError::ScriptNotSaved,
+            FontsCollectorError::MissingDestination,
+            FontsCollectorError::InvalidFontPath {
+                path: invalid_path.clone(),
+            },
+            FontsCollectorError::ZipLimitExceeded {
+                entry: "GiantFont.ttf".to_owned(),
+            },
+            FontsCollectorError::Cancelled,
+        ];
+        for err in &variants {
+            let vi = err.localized_message(true);
+            assert_ne!(
+                vi,
+                err.to_string(),
+                "Vietnamese localized_message must not leak raw English Display for {err:?}"
+            );
+        }
+        assert_eq!(
+            FontsCollectorError::ScriptNotSaved.localized_message(true),
+            cat_vi
+                .get("err-fonts-script-unsaved")
+                .expect("err-fonts-script-unsaved in vi.ftl")
+        );
+        assert_eq!(
+            FontsCollectorError::MissingDestination.localized_message(true),
+            cat_vi
+                .get("err-fonts-missing-dest")
+                .expect("err-fonts-missing-dest in vi.ftl")
+        );
+        assert!(
+            FontsCollectorError::InvalidFontPath { path: invalid_path }
+                .localized_message(true)
+                .contains("bad_font_leaf")
+        );
+        let zip_vi = FontsCollectorError::ZipLimitExceeded {
+            entry: "GiantFont.ttf".to_owned(),
+        }
+        .localized_message(true);
+        assert!(zip_vi.contains("GiantFont.ttf"), "{zip_vi}");
+        assert!(zip_vi.contains("4 GiB"), "{zip_vi}");
+        assert_eq!(
+            FontsCollectorError::Cancelled.localized_message(true),
+            cat_vi
+                .get("status-fonts-collector-cancelled")
+                .expect("status-fonts-collector-cancelled in vi.ftl")
+        );
+    }
 }

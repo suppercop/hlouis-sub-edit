@@ -2130,4 +2130,52 @@ mod tests {
             "Tier-3 MKV elevation edges must not paint the removed 24 dp accent stripe"
         );
     }
+
+    #[test]
+    fn mkv_import_mode_toggle_clears_stale_grid_conflict_warning() {
+        let mkv = build_synthetic_mkv_with_68_sub_tracks();
+        let tracks = list_tracks(Cursor::new(&mkv)).expect("list_tracks");
+        let mut picker = TrackPickerModel::from_tracks(&tracks);
+        if !picker.is_selected(2) {
+            picker.toggle_select(2);
+        }
+        let mut st = MkvImportDialogState::from_picker(picker);
+        let cat = Catalog::for_locale(Locale::En);
+        st.record_import_result(
+            Err(&mkv_import::ImportError::IncompatibleAssGrid {
+                first: 1,
+                second: 2,
+                key: "PlayResX",
+            }),
+            &cat,
+        );
+        assert!(st.status_warning.is_some());
+
+        let separate_lbl = cat
+            .get("mkv-import-separate")
+            .unwrap_or("Open selected tracks separately")
+            .to_owned();
+        let state_rc = Rc::new(RefCell::new(st));
+        let ui_state = Rc::clone(&state_rc);
+        let cat_ui = cat.clone();
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(820.0, 540.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                let mut g = ui_state.borrow_mut();
+                let _ = show_mkv_import_dialog(ui, &mut g, &cat_ui);
+            });
+        harness.run();
+
+        harness.get_by_label(&separate_lbl).click();
+        harness.run();
+
+        let final_state = state_rc.borrow();
+        assert_eq!(final_state.multi_mode, MultiTrackMode::SeparateScripts);
+        assert!(
+            final_state.status_warning.is_none(),
+            "toggling Merge -> Separate must clear stale grid-conflict warning: {:?}",
+            final_state.status_warning
+        );
+    }
 }

@@ -1646,4 +1646,107 @@ mod tests {
             .contains("Ghost")
         );
     }
+
+    #[test]
+    fn file_new08_fonts_check_external_report_tracks_locale_and_start_clears_stale_log() {
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        struct MissProv;
+        impl FontAvailability for MissProv {
+            fn has_font(&self, _family: &str) -> bool {
+                false
+            }
+        }
+
+        let mut script = ScriptFile::new_default();
+        let mut st_def = AssStyle::default();
+        st_def.set_name("Default");
+        st_def.set_fontname("MissingHostFont");
+        script.ensure_styles_section_mut().insert_style(0, st_def);
+        script
+            .ensure_events_section_mut()
+            .push_event(AssEvent::dialogue(
+                AssTime::from_cs(0),
+                AssTime::from_cs(200),
+                "Sample",
+            ));
+
+        let cat_en = Catalog::for_locale(Locale::En);
+        let cat_vi = Catalog::for_locale(Locale::Vi);
+
+        let mut host_tmp = FontsCheckState::default();
+        host_tmp.run_check_localized(&script, &MissProv, &cat_en);
+        // Simulate host `poll_fonts_collector` populating `report` + `log_lines` with `report_locale: None`.
+        let seeded_state = FontsCheckState {
+            report: host_tmp.report.clone(),
+            log_lines: host_tmp.log_lines.clone(),
+            report_locale: None,
+            defer_start_check_to_host: true,
+            ..FontsCheckState::default()
+        };
+        assert!(
+            seeded_state
+                .log_lines
+                .iter()
+                .any(|l| l.text.contains("Missing font:")),
+            "expected seeded English font log"
+        );
+
+        let shared = Rc::new(RefCell::new((
+            seeded_state,
+            cat_en.clone(),
+            FontsCheckAction::None,
+        )));
+        let ui_shared = Rc::clone(&shared);
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+        let mut fonts_set = false;
+        let mut h = Harness::builder()
+            .with_size(Vec2::new(560.0, 520.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !fonts_set {
+                    ui.ctx().set_fonts(fonts.clone());
+                    fonts_set = true;
+                }
+                let mut g = ui_shared.borrow_mut();
+                let cat = g.1.clone();
+                let act = show_fonts_check(ui, &mut g.0, &script, None, &cat);
+                if act != FontsCheckAction::None {
+                    g.2 = act;
+                }
+            });
+        h.run();
+
+        // Switching EN -> VI must re-translate even when host initially left `report_locale == None`.
+        shared.borrow_mut().1 = cat_vi.clone();
+        h.run();
+        assert!(
+            shared
+                .borrow()
+                .0
+                .log_lines
+                .iter()
+                .any(|l| l.text.contains("Thiếu phông:")),
+            "expected Vietnamese font log after EN->VI switch, got: {:?}",
+            shared.borrow().0.log_lines
+        );
+
+        // Clicking Start! in deferred host mode must clear stale previous-run log lines immediately.
+        let start_lbl = cat_vi
+            .get("dlg-fc-start")
+            .or_else(|| cat_vi.get("btn-start"))
+            .unwrap_or("Start!")
+            .to_owned();
+        h.get_by_label(&start_lbl).click();
+        h.run();
+        assert_eq!(shared.borrow().2, FontsCheckAction::Start);
+        assert!(
+            shared.borrow().0.log_lines.is_empty(),
+            "Start! must clear stale previous-run log_lines: {:?}",
+            shared.borrow().0.log_lines
+        );
+    }
 }

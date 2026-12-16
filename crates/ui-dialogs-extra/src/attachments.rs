@@ -2224,4 +2224,82 @@ mod tests {
             })
         );
     }
+
+    #[test]
+    fn file_new08_attachments_status_retranslates_on_locale_switch_and_clears_on_close() {
+        let mut script = ScriptFile::new_default();
+        attach_bytes(&mut script, AttachmentKind::Graphic, "sample.png", b"PNG");
+
+        let cat_en = Catalog::for_locale(Locale::En);
+        let cat_vi = Catalog::for_locale(Locale::Vi);
+        let shared = Rc::new(RefCell::new((
+            AttachmentsDialogState::default(),
+            cat_en.clone(),
+            AttachmentsAction::None,
+        )));
+        let ui_shared = Rc::clone(&shared);
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+        let mut fonts_set = false;
+        let mut h = Harness::builder()
+            .with_size(Vec2::new(620.0, 380.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !fonts_set {
+                    ui.ctx().set_fonts(fonts.clone());
+                    fonts_set = true;
+                }
+                let mut g = ui_shared.borrow_mut();
+                let cat = g.1.clone();
+                let act = show_attachments_manager(ui, &mut g.0, &script, &cat);
+                if act != AttachmentsAction::None {
+                    g.2 = act;
+                }
+            });
+        h.run();
+
+        h.get_by_label("sample.png").click();
+        h.run();
+        h.get_by_label("Delete").click();
+        h.run();
+
+        let en_msg = shared
+            .borrow()
+            .0
+            .status_message
+            .clone()
+            .expect("delete status in EN");
+        assert!(en_msg.contains("sample.png"), "{en_msg}");
+
+        // Switch UI catalog EN -> VI while dialog remains open: status must re-translate cleanly.
+        shared.borrow_mut().1 = cat_vi.clone();
+        h.run();
+        let vi_msg = shared
+            .borrow()
+            .0
+            .status_message
+            .clone()
+            .expect("delete status in VI");
+        assert_ne!(
+            vi_msg, en_msg,
+            "AttachmentsDialogState.status_message stayed frozen in old locale: {vi_msg}"
+        );
+        let mut expected_vi = String::new();
+        assert!(cat_vi.format_into(
+            "status-deleted-attachment",
+            &[("name", "sample.png")],
+            &mut expected_vi,
+        ));
+        assert_eq!(vi_msg, expected_vi);
+
+        // Closing Attachments clears stale feedback for subsequent open.
+        let close_lbl = cat_vi.get("btn-close").unwrap_or("Close").to_owned();
+        h.get_by_label(&close_lbl).click();
+        h.run();
+        assert_eq!(shared.borrow().2, AttachmentsAction::Close);
+        assert!(
+            shared.borrow().0.status_message.is_none(),
+            "closing Attachments left stale status: {:?}",
+            shared.borrow().0.status_message
+        );
+    }
 }

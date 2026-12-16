@@ -4996,4 +4996,122 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{\\k50}ha{\\k50}lo{\\k5
             "NTSC VFR [200ms, 400ms) must export exact frames {{5}}{{6}}, got: {ntsc_sub}"
         );
     }
+
+    #[test]
+    fn ass09_microdvd_vfr_end_timestamp_avoids_ambiguous_frame_boundary() {
+        // Under ASS-09's exact-boundary fix (`ass_end_time_to_frame(120ms, 25fps) == 2`),
+        // exporting frame 3 at `25.0` fps must place `end` strictly inside frame 3's midpoint
+        // (`140ms` = 14 cs) instead of emitting the ambiguous `120ms` (`12` cs) boundary.
+        let vfr_tc = Timecodes::from_vfr_ms(vec![0, 40, 80, 180, 280]).expect("vfr");
+        let vfr_script = ass_core::parse_ass(
+            "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+             Dialogue: 0,0:00:00.08,0:00:00.28,Default,,0,0,0,,VFR Line\n",
+        )
+        .value;
+        let mapped = apply_microdvd_vfr_timestamps(&vfr_script, &vfr_tc, 25.0);
+        let mapped_ev = mapped.events().next().expect("ev");
+        assert_eq!(mapped_ev.start().as_cs(), 8);
+        assert_eq!(
+            mapped_ev.end().as_ms(),
+            140,
+            "VFR MicroDVD end frame 3 @ 25fps must sit at midpoint 140ms (14 cs), not ambiguous boundary 120ms"
+        );
+        let microdvd_out =
+            serialize_in_format(&mapped, ExportFormat::MicroDvd, 25.0).expect("microdvd serialize");
+        assert!(
+            microdvd_out.contains("{2}{3}VFR Line"),
+            "expected {{2}}{{3}}VFR Line, got: {microdvd_out}"
+        );
+    }
+
+    #[test]
+    fn file_new08_09_export_status_retranslates_and_webvtt_note_is_localized() {
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dest = dir.path().join("localized_cue.vtt");
+        let script = encoding_fixture("Vi\u{1ec7}t Nam", false);
+        let cat_en = Catalog::for_locale(Locale::En);
+        let cat_vi = Catalog::for_locale(Locale::Vi);
+
+        let mut init_state = ExportDialogState {
+            text_encoding: "Windows-1252".to_owned(),
+            headless_no_rfd: true,
+            ..ExportDialogState::default()
+        };
+        let act = complete_export_to_path(
+            &mut init_state,
+            &script,
+            None,
+            &cat_en,
+            &mut ExportFilterRunners::default(),
+            dest.clone(),
+        );
+        assert!(matches!(act, ExportDialogAction::Exported { lines: 1, .. }));
+        let en_status = init_state.status_message.clone().expect("EN export status");
+        assert!(
+            en_status.contains("Exported") && en_status.contains("UTF-8"),
+            "{en_status}"
+        );
+
+        let shared = Rc::new(RefCell::new((init_state, cat_en, ExportDialogAction::None)));
+        let ui_shared = Rc::clone(&shared);
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+        let mut fonts_set = false;
+        let mut h = Harness::builder()
+            .with_size(Vec2::new(620.0, 480.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !fonts_set {
+                    ui.ctx().set_fonts(fonts.clone());
+                    fonts_set = true;
+                }
+                let mut g = ui_shared.borrow_mut();
+                let cat = g.1.clone();
+                let a = show_export_dialog_with_runners(
+                    ui,
+                    &mut g.0,
+                    &script,
+                    None,
+                    &cat,
+                    ExportFilterRunners::default(),
+                );
+                if a != ExportDialogAction::None {
+                    g.2 = a;
+                }
+            });
+        h.run();
+
+        // Switch EN -> VI: exported status and WebVTT UTF-8 note must retranslate cleanly.
+        shared.borrow_mut().1 = cat_vi.clone();
+        h.run();
+        let vi_status = shared
+            .borrow()
+            .0
+            .status_message
+            .clone()
+            .expect("VI export status");
+        assert!(
+            !vi_status.contains("Exported") && !vi_status.contains(" (WebVTT: UTF-8)"),
+            "ExportDialogState.status_message leaked stale English or hardcoded WebVTT note in VI: {vi_status}"
+        );
+        assert!(vi_status.contains("UTF-8"), "{vi_status}");
+        assert!(
+            vi_status.contains(&dest.display().to_string()),
+            "{vi_status}"
+        );
+
+        let cancel_lbl = cat_vi.get("btn-cancel").unwrap_or("Cancel").to_owned();
+        h.get_by_label(&cancel_lbl).click();
+        h.run();
+        assert_eq!(shared.borrow().2, ExportDialogAction::Close);
+        assert!(
+            shared.borrow().0.status_message.is_none(),
+            "closing Export left stale status: {:?}",
+            shared.borrow().0.status_message
+        );
+    }
 }

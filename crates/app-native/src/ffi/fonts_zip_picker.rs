@@ -156,4 +156,31 @@ mod tests {
         assert_eq!(path_picker_options(other | FOS_OVERWRITEPROMPT), other);
         assert_eq!(path_picker_options(other), other);
     }
+
+    #[test]
+    fn item_b_com_apartment_tolerates_preexisting_mta_thread() {
+        use windows::Win32::Foundation::{S_FALSE, S_OK};
+        use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+
+        let entered_on_mta = std::thread::spawn(|| {
+            // SAFETY: Fresh worker thread with no prior COM apartment; balanced below if OK/S_FALSE.
+            let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            assert!(
+                hr == S_OK || hr == S_FALSE,
+                "expected MTA COM init on test worker thread, got {hr:?}"
+            );
+            let guard = DialogApartment::enter();
+            let ok = guard.is_ok();
+            drop(guard);
+            // SAFETY: Balances this thread's own COINIT_MULTITHREADED initialization cleanly.
+            unsafe { CoUninitialize() };
+            ok
+        })
+        .join()
+        .expect("MTA COM worker thread join");
+        assert!(
+            entered_on_mta,
+            "COM dialog apartment guard must tolerate RPC_E_CHANGED_MODE without failing"
+        );
+    }
 }
