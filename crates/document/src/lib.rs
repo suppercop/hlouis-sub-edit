@@ -1648,6 +1648,10 @@ impl DocumentController {
     /// identity. Some non-ASS opens carry a host path without a backing ASS document path; capture
     /// the two independently so undo restores the path that the editor actually used.
     ///
+    /// Import-aware hosts must step history with [`Self::undo_with_backing_change`] and
+    /// [`Self::redo_with_backing_change`] so script-swap steps restore the inactive backing and
+    /// document identity instead of leaving them unswapped.
+    ///
     /// # Errors
     /// Returns a document error if settling a previous edit fails or the two histories disagree.
     pub fn replace_script_as_import(
@@ -1791,77 +1795,70 @@ impl DocumentController {
         }
     }
 
-    // Only the ORDER branch reaches this after stock ASS history crossed the empty marker.
-    // Both cursors have already moved once. Any rejected, verified no-op is reversed before
-    // touching document content, identity, revisions, or listeners.
     #[cold]
     #[inline(never)]
     fn finish_import_history_step(
         &mut self,
-        desc: UndoDescription,
+        index: usize,
         redo: bool,
-    ) -> Result<Option<UndoDescription>, DocumentError> {
-        let cursor = self.desc_cursor;
-        let index = cursor
-            .checked_sub(usize::from(redo))
-            .ok_or(DocumentError::MissingImportedScriptBacking)?;
-        let charge = self
+    ) -> Result<Option<(UndoDescription, bool)>, DocumentError> {
+        let marker = CommitType::EVERYTHING.union(CommitType::SCRIPT_SWAP);
+        if self.desc_cursor.checked_sub(usize::from(!redo)) != Some(index)
+            || self
+                .descs
+                .get(index)
+                .is_none_or(|entry| entry.commit_type != marker)
+        {
+            return Err(DocumentError::MissingImportedScriptBacking);
+        }
+        let Some(mut history) = self.take_script_backings() else {
+            return Err(DocumentError::MissingImportedScriptBacking);
+        };
+        let Some(inactive) = history
+            .base
+            .checked_add(index)
+            .and_then(|key| history.entries.get_mut(&key))
+        else {
+            self.set_script_backings(history);
+            return Err(DocumentError::MissingImportedScriptBacking);
+        };
+        if !self
             .undo
-            .crossed_empty_batch_charge(cursor, redo)
-            .ok_or(DocumentError::MissingImportedScriptBacking)?;
-        if charge == 0 {
-            // A plain empty command cannot be an import marker. Reverse that
-            // verified no-op through the ordinary path; never adopt its backing.
-            let reversed = if redo {
-                self.undo.undo(&mut self.script)?
-            } else {
-                self.undo.redo(&mut self.script)?
-            };
-            if reversed {
-                self.desc_cursor = index + usize::from(!redo);
-            }
+            .step_accounted_noop(self.desc_cursor, redo, inactive.accounted_script_bytes)
+        {
+            // No cursor or script has moved on a mismatch.
+            self.set_script_backings(history);
             return Err(DocumentError::MissingImportedScriptBacking);
         }
 
-        if let Some(mut history) = self.take_script_backings() {
-            if let Some(inactive) = history
-                .base
-                .checked_add(index)
-                .and_then(|key| history.entries.get_mut(&key))
-                .filter(|entry| {
-                    UndoHistory::accounted_noop_charge(entry.accounted_script_bytes) == charge
-                })
-            {
-                self.swap_script_backing(&mut history.active_identity, history.base, inactive);
-                self.set_script_backings(history);
-                self.clamp_selection();
-                self.commit_id = self.commit_id.wrapping_add(1);
-                self.non_text_revision = self.non_text_revision.wrapping_add(1);
-                self.fonts_revision = self.fonts_revision.wrapping_add(1);
-                self.dirty = self.saved_undo_depth != Some(self.undo.undo_len());
-                self.autosave_dirty = self.dirty;
-                self.notify(CommitType::EVERYTHING, false);
-                return Ok(Some(desc));
-            }
-            self.set_script_backings(history);
-        }
+        self.desc_cursor = index + usize::from(redo);
+        let desc = self.descs[index].desc.clone();
+        self.swap_script_backing(&mut history.active_identity, history.base, inactive);
+        self.set_script_backings(history);
+        self.clamp_selection();
+        self.commit_id = self.commit_id.wrapping_add(1);
+        self.non_text_revision = self.non_text_revision.wrapping_add(1);
+        self.fonts_revision = self.fonts_revision.wrapping_add(1);
+        self.dirty = self.saved_undo_depth != Some(self.undo.undo_len());
+        self.autosave_dirty = self.dirty;
+        // A complete replacement always has the public EVERYTHING flags, not the private tag.
+        self.notify(CommitType::EVERYTHING, false);
+        Ok(Some((desc, true)))
+    }
 
-        if self
-            .undo
-            .rewind_crossed_accounted_noop(cursor, redo, charge)
-        {
-            self.desc_cursor = index + usize::from(!redo);
-        }
-        Err(DocumentError::MissingImportedScriptBacking)
+    fn entry_is_script_swap(&self, index: usize) -> bool {
+        self.descs
+            .get(index)
+            .is_some_and(|entry| entry.commit_type.contains(CommitType::SCRIPT_SWAP))
     }
 
     /// Undoes the most recent edit (flushing any active amend first) and returns its description.
     ///
     /// # Errors
-    /// Returns [`DocumentError::Ass`] if reverting fails or [`DocumentError::MissingImportedScriptBacking`] if this import cannot be restored.
+    /// Returns [`DocumentError::Ass`] if reverting fails.
     pub fn undo(&mut self) -> Result<Option<UndoDescription>, DocumentError> {
         self.settle_amend()?;
-        if !self.undo.undo_hot(&mut self.script)? {
+        if !self.undo.undo(&mut self.script)? {
             return Ok(None);
         }
         let (desc, commit_type) = if self.desc_cursor > 0 {
@@ -1872,9 +1869,6 @@ impl DocumentController {
             (UndoDescription::EMPTY, CommitType::EVERYTHING)
         };
         if commit_type.contains(CommitType::ORDER) {
-            if commit_type.contains(CommitType::SCRIPT_SWAP) {
-                return self.finish_import_history_step(desc, false);
-            }
             self.clamp_selection();
         }
         self.commit_id = self.commit_id.wrapping_add(1);
@@ -1891,10 +1885,10 @@ impl DocumentController {
     /// Redoes the most recently undone edit and returns its description.
     ///
     /// # Errors
-    /// Returns [`DocumentError::Ass`] if re-applying fails or [`DocumentError::MissingImportedScriptBacking`] if this import cannot be restored.
+    /// Returns [`DocumentError::Ass`] if re-applying fails.
     pub fn redo(&mut self) -> Result<Option<UndoDescription>, DocumentError> {
         self.settle_amend()?;
-        if !self.undo.redo_hot(&mut self.script)? {
+        if !self.undo.redo(&mut self.script)? {
             return Ok(None);
         }
         let (desc, commit_type) = if self.desc_cursor < self.descs.len() {
@@ -1905,9 +1899,6 @@ impl DocumentController {
             (UndoDescription::EMPTY, CommitType::EVERYTHING)
         };
         if commit_type.contains(CommitType::ORDER) {
-            if commit_type.contains(CommitType::SCRIPT_SWAP) {
-                return self.finish_import_history_step(desc, true);
-            }
             self.clamp_selection();
         }
         self.commit_id = self.commit_id.wrapping_add(1);
@@ -1924,25 +1915,37 @@ impl DocumentController {
     /// Host hook for restoring the backing identity of an undoable import.
     ///
     /// # Errors
-    /// Returns the same error as Self::undo.
+    /// Returns the same error as [`Self::undo`], or
+    /// [`DocumentError::MissingImportedScriptBacking`] if an import step cannot be restored.
     pub fn undo_with_backing_change(
         &mut self,
     ) -> Result<Option<(UndoDescription, bool)>, DocumentError> {
-        let before = self.instance_id;
-        let result = self.undo()?;
-        Ok(result.map(|desc| (desc, self.instance_id != before)))
+        if self.cold.is_some() {
+            self.settle_amend()?;
+            let swap_index = self.desc_cursor.checked_sub(1);
+            if let Some(index) = swap_index.filter(|&i| self.entry_is_script_swap(i)) {
+                return self.finish_import_history_step(index, false);
+            }
+        }
+        Ok(self.undo()?.map(|desc| (desc, false)))
     }
 
     /// Host hook for restoring the backing identity of an undoable import.
     ///
     /// # Errors
-    /// Returns the same error as Self::redo.
+    /// Returns the same error as [`Self::redo`], or
+    /// [`DocumentError::MissingImportedScriptBacking`] if an import step cannot be restored.
     pub fn redo_with_backing_change(
         &mut self,
     ) -> Result<Option<(UndoDescription, bool)>, DocumentError> {
-        let before = self.instance_id;
-        let result = self.redo()?;
-        Ok(result.map(|desc| (desc, self.instance_id != before)))
+        if self.cold.is_some() {
+            self.settle_amend()?;
+            let index = self.desc_cursor;
+            if self.entry_is_script_swap(index) {
+                return self.finish_import_history_step(index, true);
+            }
+        }
+        Ok(self.redo()?.map(|desc| (desc, false)))
     }
 
     /// Saves the document to its current path using [`autosave::write_atomic`].
@@ -3457,6 +3460,18 @@ mod sparse_backing_tests {
         });
         doc.desc_cursor = doc.descs.len();
         assert_eq!(
+            doc.undo_with_backing_change()
+                .expect("empty-batch backing-aware undo")
+                .map(|(desc, changed)| (String::from(desc), changed)),
+            Some(("ordinary empty batch".to_owned(), false))
+        );
+        assert_eq!(
+            doc.redo_with_backing_change()
+                .expect("empty-batch backing-aware redo")
+                .map(|(desc, changed)| (String::from(desc), changed)),
+            Some(("ordinary empty batch".to_owned(), false))
+        );
+        assert_eq!(
             doc.undo().expect("empty-batch undo").as_deref(),
             Some("ordinary empty batch")
         );
@@ -3490,25 +3505,45 @@ mod sparse_backing_tests {
         doc.replace_script_as_import(labelled_script('B'), "import B", "A", None, "B".into())
             .expect("import B");
         assert_eq!(seen.load(Ordering::Relaxed), CommitType::EVERYTHING.bits());
-        doc.undo().expect("undo B");
+        let (undo_desc, undo_changed) = doc
+            .undo_with_backing_change()
+            .expect("undo B")
+            .expect("step");
+        assert_eq!(undo_desc, "import B");
+        assert!(undo_changed);
         assert_eq!(seen.load(Ordering::Relaxed), CommitType::EVERYTHING.bits());
-        doc.redo().expect("redo B");
+        let (redo_desc, redo_changed) = doc
+            .redo_with_backing_change()
+            .expect("redo B")
+            .expect("step");
+        assert_eq!(redo_desc, "import B");
+        assert!(redo_changed);
         assert_eq!(seen.load(Ordering::Relaxed), CommitType::EVERYTHING.bits());
     }
 
     #[test]
     fn sparse_import_missing_backing_does_not_advance_either_cursor() {
+        struct CountCalls(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+        impl DocumentListener for CountCalls {
+            fn on_document_changed(&mut self, _event: ChangeNotification) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         let mut doc = DocumentController::new(labelled_script('A'));
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        doc.add_listener(Box::new(CountCalls(calls.clone())));
         doc.replace_script_as_import(labelled_script('B'), "import B", "A", None, "B".into())
             .expect("import B");
+        let calls_before = calls.load(Ordering::Relaxed);
         let before = doc.commit_id;
         let backing = doc
             .take_script_backings()
             .expect("retain backing for repair");
         assert!(matches!(
-            doc.undo(),
+            doc.undo_with_backing_change(),
             Err(DocumentError::MissingImportedScriptBacking)
         ));
+        assert_eq!(calls.load(Ordering::Relaxed), calls_before);
         assert_eq!(doc.desc_cursor, 1);
         assert_eq!(doc.undo.undo_len(), 1);
         assert_eq!(doc.commit_id, before);
@@ -3517,7 +3552,12 @@ mod sparse_backing_tests {
             "B".repeat(4096)
         );
         doc.set_script_backings(backing);
-        doc.undo().expect("recover after returning backing");
+        assert!(
+            doc.undo_with_backing_change()
+                .expect("recover after returning backing")
+                .expect("step")
+                .1
+        );
         assert_eq!(
             doc.script().events().next().expect("A").text(),
             "A".repeat(4096)
@@ -3529,13 +3569,18 @@ mod sparse_backing_tests {
         let mut doc = DocumentController::new(labelled_script('A'));
         doc.replace_script_as_import(labelled_script('B'), "import B", "A", None, "B".into())
             .expect("import B");
-        doc.undo().expect("valid undo");
+        assert!(
+            doc.undo_with_backing_change()
+                .expect("valid undo")
+                .expect("step")
+                .1
+        );
         let before = doc.commit_id;
         let backing = doc
             .take_script_backings()
             .expect("retain backing for repair");
         assert!(matches!(
-            doc.redo(),
+            doc.redo_with_backing_change(),
             Err(DocumentError::MissingImportedScriptBacking)
         ));
         assert_eq!(
@@ -3549,7 +3594,12 @@ mod sparse_backing_tests {
         );
 
         doc.set_script_backings(backing);
-        doc.redo().expect("valid redo");
+        assert!(
+            doc.redo_with_backing_change()
+                .expect("valid redo")
+                .expect("step")
+                .1
+        );
         // A plain empty batch at the same cursor is not the accounted import marker.
         doc.undo = UndoHistory::default();
         doc.undo
@@ -3558,7 +3608,7 @@ mod sparse_backing_tests {
         let used = doc.undo.used_bytes();
         let before = doc.commit_id;
         assert!(matches!(
-            doc.undo(),
+            doc.undo_with_backing_change(),
             Err(DocumentError::MissingImportedScriptBacking)
         ));
         assert_eq!(
@@ -3608,7 +3658,11 @@ mod sparse_backing_tests {
                 .expect("inactive backing");
             let reservation = entry.accounted_script_bytes;
             entry.accounted_script_bytes += 1;
-            let result = if redo { doc.redo() } else { doc.undo() };
+            let result = if redo {
+                doc.redo_with_backing_change()
+            } else {
+                doc.undo_with_backing_change()
+            };
             assert!(matches!(
                 result,
                 Err(DocumentError::MissingImportedScriptBacking)
@@ -3627,12 +3681,14 @@ mod sparse_backing_tests {
                 .get_mut(&0)
                 .expect("inactive backing")
                 .accounted_script_bytes = reservation;
-            assert_eq!(
-                if redo { doc.redo() } else { doc.undo() }
-                    .expect("retry with correct charge")
-                    .as_deref(),
-                Some("import B")
-            );
+            let retry = if redo {
+                doc.redo_with_backing_change()
+            } else {
+                doc.undo_with_backing_change()
+            };
+            let (desc, changed) = retry.expect("retry with correct charge").expect("step");
+            assert_eq!(desc, "import B");
+            assert!(changed);
         }
     }
 
@@ -3651,12 +3707,22 @@ mod sparse_backing_tests {
             Some("pending flush error")
         );
         assert!(doc.take_last_flush_error().is_none());
-        doc.undo().expect("undo import");
+        assert!(
+            doc.undo_with_backing_change()
+                .expect("undo import")
+                .expect("step")
+                .1
+        );
         assert_eq!(
             doc.script().events().next().expect("A").text(),
             "A".repeat(4096)
         );
-        doc.redo().expect("redo import");
+        assert!(
+            doc.redo_with_backing_change()
+                .expect("redo import")
+                .expect("step")
+                .1
+        );
         assert_eq!(
             doc.script().events().next().expect("B").text(),
             "B".repeat(4096)
@@ -3704,7 +3770,12 @@ mod sparse_backing_tests {
                 .1
         );
         assert_eq!(doc.imported_script_identity(), Some(("C", None)));
-        doc.undo().expect("undo C again");
+        assert!(
+            doc.undo_with_backing_change()
+                .expect("undo C again")
+                .expect("step")
+                .1
+        );
         doc.commit(
             "ordinary edit",
             EditCommand::ModifyEventText {
@@ -3737,5 +3808,79 @@ mod sparse_backing_tests {
                 .1
         );
         assert_eq!(doc.imported_script_identity(), Some(("B", None)));
+    }
+
+    #[test]
+    fn active_amend_before_import_undo_or_redo_settles_amend_first() {
+        let mut doc = DocumentController::new(labelled_script('A'));
+        doc.replace_script_as_import(labelled_script('B'), "import B", "A", None, "B".into())
+            .expect("import B");
+        assert_eq!(doc.desc_cursor, 1);
+
+        // An active amend on the imported script must flush into its own text step first,
+        // so the first Ctrl+Z undoes only the typed text and leaves the imported script active.
+        doc.amend_text(0, "typing after import", "typed on B")
+            .expect("start amend on imported script");
+        assert_eq!(doc.desc_cursor, 1);
+        let (desc, changed) = doc
+            .undo_with_backing_change()
+            .expect("undo settled amend")
+            .expect("step");
+        assert_eq!(desc, "typing after import");
+        assert!(!changed);
+        assert_eq!(doc.imported_script_identity(), Some(("B", None)));
+        assert_eq!(
+            doc.script().events().next().expect("B").text(),
+            "B".repeat(4096)
+        );
+        assert_eq!(
+            (doc.desc_cursor, doc.undo.undo_len(), doc.undo.redo_len()),
+            (1, 1, 1)
+        );
+
+        // A no-op amend settles without pushing a step, so undo crosses the import step.
+        doc.amend_text(0, "noop amend", &"B".repeat(4096))
+            .expect("start no-op amend");
+        let (desc, changed) = doc
+            .undo_with_backing_change()
+            .expect("undo import after no-op amend")
+            .expect("step");
+        assert_eq!(desc, "import B");
+        assert!(changed);
+        assert_eq!(doc.imported_script_identity(), Some(("A", None)));
+        assert_eq!(
+            doc.script().events().next().expect("A").text(),
+            "A".repeat(4096)
+        );
+        assert_eq!(
+            (doc.desc_cursor, doc.undo.undo_len(), doc.undo.redo_len()),
+            (0, 0, 2)
+        );
+
+        // Typing while undone before an import step settles and truncates the redo import branch.
+        doc.amend_text(0, "typing while undone", "branched A")
+            .expect("amend before redo");
+        assert!(
+            doc.redo_with_backing_change()
+                .expect("redo after amend settles")
+                .is_none()
+        );
+        assert_eq!(doc.imported_script_identity(), Some(("A", None)));
+        assert!(
+            doc.script_backings()
+                .expect("import map")
+                .entries
+                .is_empty()
+        );
+        let (desc, changed) = doc
+            .undo_with_backing_change()
+            .expect("undo branched text")
+            .expect("step");
+        assert_eq!(desc, "typing while undone");
+        assert!(!changed);
+        assert_eq!(
+            doc.script().events().next().expect("A").text(),
+            "A".repeat(4096)
+        );
     }
 }
