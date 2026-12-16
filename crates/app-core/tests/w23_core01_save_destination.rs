@@ -117,6 +117,7 @@ fn w23_core01_non_ass_write_error_is_localized_as_manual_save() {
     assert!(dest.is_dir());
 }
 
+#[cfg(not(windows))]
 #[test]
 fn w23_core01_export_rechecks_target_after_filters_even_if_size_and_mtime_are_unchanged() {
     let temp = tempfile::tempdir().expect("CORE-01 fixture");
@@ -375,4 +376,139 @@ fn w23_core01_new_and_named_save_do_not_depend_on_a_non_directory_ancestor() {
         fs::read(&obstacle).expect("obstacle original"),
         b"leave this file intact"
     );
+}
+
+
+#[cfg(windows)]
+#[test]
+fn w23_core01_export_rejects_later_publication_from_another_profile() {
+    temp_race(false);
+    temp_race(true);
+}
+
+#[cfg(windows)]
+fn temp_race(existing: bool) {
+    let fixture = tempfile::tempdir().expect("CORE-01 cross-process Export fixture");
+    let root = fixture.path();
+    let dest = root.join("episode.ass");
+    let reference = root.join("winner.ass");
+    ui_dialogs_extra::export_script_to_path(&script(), &Default::default(), &reference)
+        .expect("serialize expected winner");
+    let winner = fs::read(reference).expect("expected winner bytes");
+    let original_modified = if existing {
+        let mut original = winner.clone();
+        let last = original.last_mut().expect("nonempty fixture");
+        *last ^= 1;
+        fs::write(&dest, original).expect("same-size original");
+        Some(fs::metadata(&dest).expect("stat original").modified().expect("mtime"))
+    } else {
+        None
+    };
+
+    let mut state = ExportDialogState::default();
+    state.automation_filters.push(ExportAutomationFilterEntry {
+        id: "winner".to_owned(),
+        name: "Independent publication".to_owned(),
+        description: String::new(),
+        priority: 1,
+        enabled: true,
+    });
+    let catalog = Catalog::for_locale(Locale::En);
+    let mut losing = script();
+    losing
+        .events_section_mut()
+        .expect("fixture events")
+        .events_mut()
+        .next()
+        .expect("one losing line")
+        .set_text("Do not overwrite the winner");
+    let mut publish = |id: &str, _: &mut ScriptFile| -> Result<(), String> {
+        assert_eq!(id, "winner");
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", "w23_core01_export_winner_child", "--nocapture"])
+            .env("HLOUIS_CORE01_EXPORT_WINNER_PATH", &dest)
+            .env("APPDATA", root.join("winner-profile").join("roaming"))
+            .env("LOCALAPPDATA", root.join("winner-profile").join("local"))
+            .env("TEMP", root)
+            .env("TMP", root)
+            .output()
+            .expect("independent process publishes while A is filtering");
+        assert!(
+            output.status.success(),
+            "winner must publish before A attempts its late lock: {} / {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if let Some(time) = original_modified {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&dest)
+                .expect("winner exists")
+                .set_modified(time)
+                .expect("restore mtime without changing winner identity");
+            let meta = fs::metadata(&dest).expect("stat winner");
+            assert_eq!(meta.len(), winner.len() as u64);
+            assert_eq!(meta.modified().expect("winner mtime"), time);
+        }
+        Ok(())
+    };
+    let err = state
+        .execute_export_with_runners(
+            &losing,
+            &dest,
+            None,
+            &catalog,
+            ExportFilterRunners {
+                run_automation_filter: Some(&mut publish),
+                ..Default::default()
+            },
+        )
+        .expect_err("A must not silently replace B");
+    assert!(
+        err.contains(catalog.get("save-document-changed").expect("localized conflict")),
+        "{err}"
+    );
+    assert_eq!(fs::read(&dest).expect("winner survives"), winner);
+}
+
+#[cfg(windows)]
+#[test]
+fn w23_core01_export_winner_child() {
+    let Some(path) = std::env::var_os("HLOUIS_CORE01_EXPORT_WINNER_PATH") else {
+        return;
+    };
+    ui_dialogs_extra::export_script_to_path(&script(), &Default::default(), Path::new(&path))
+        .expect("winner Export first");
+}
+
+#[test]
+fn w23_core01_manual_save_still_checks_bytes_at_equal_size_and_mtime() {
+    let fixture = tempfile::tempdir().expect("CORE-01 independent Save fixture");
+    let root = fixture.path();
+    let path = root.join("script.ass");
+    let bytes = ass_core::serialize_ass_bytes(&script());
+    fs::write(&path, &bytes).expect("create named source");
+    let modified = fs::metadata(&path).expect("stat source").modified().expect("mtime");
+    let mut app = editor(&root.join("autosave"));
+    app.open_file(&path).expect("capture loaded Save version");
+    app.flush_pending_post_open();
+    app.shell.doc.amend_text(0, "edit", "retained Save draft").expect("dirty doc");
+
+    let mut external = bytes;
+    let text = b"CORE-01 fixture";
+    let start = external.windows(text.len()).position(|part| part == text).expect("fixture text");
+    external[start] = b'S';
+    fs::write(&path, &external).expect("in-place outside write");
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .expect("external version")
+        .set_modified(modified)
+        .expect("unchanged mtime");
+
+    let err = app.save().expect_err("manual Save keeps its byte witness");
+    let changed = app.shell.catalog.get("save-document-changed").expect("localized conflict");
+    assert!(err.to_string().contains(changed), "{err}");
+    assert!(app.shell.doc.is_dirty());
+    assert_eq!(fs::read(path).expect("external version survives"), external);
 }

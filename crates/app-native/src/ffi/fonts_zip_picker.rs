@@ -1,4 +1,4 @@
-//! The Windows Fonts Collector ZIP-name picker: it selects a path, never replaces a file.
+//! Windows path-only save pickers. Their callers own overwrite and publication policy.
 
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt as _;
@@ -12,7 +12,7 @@ use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
     FILEOPENDIALOGOPTIONS, FOS_OVERWRITEPROMPT, FileSaveDialog, IFileSaveDialog, SIGDN_FILESYSPATH,
 };
-use windows::core::{Error, HRESULT, PCWSTR, PWSTR, Result, w};
+use windows::core::{Error, HRESULT, PCWSTR, PWSTR, Result};
 
 struct DialogApartment;
 
@@ -51,9 +51,9 @@ fn wide_nul(value: &str) -> Result<Vec<u16>> {
     Ok(value.encode_utf16().chain([0]).collect())
 }
 
-fn zip_picker_options(defaults: FILEOPENDIALOGOPTIONS) -> FILEOPENDIALOGOPTIONS {
-    // Fonts Collector publishes a numbered sibling rather than taking permission to overwrite.
-    // Leave all other native options alone; ordinary Save As/Export still go through rfd.
+fn path_picker_options(defaults: FILEOPENDIALOGOPTIONS) -> FILEOPENDIALOGOPTIONS {
+    // Fonts publishes a numbered sibling; Export obtains separate app consent.
+    // Leave all other native options alone. Ordinary Save still uses its original picker.
     defaults & !FOS_OVERWRITEPROMPT
 }
 
@@ -63,27 +63,60 @@ pub(crate) fn pick_fonts_zip_destination(
     suggested_name: &str,
     filter_label: &str,
 ) -> Result<Option<PathBuf>> {
+    pick_save_path_only(owner, title, Some(suggested_name), &[(filter_label, &["zip"])])
+}
+
+pub(crate) fn pick_save_path_only(
+    owner: isize,
+    title: &str,
+    suggested_name: Option<&str>,
+    filters: &[(&str, &[&str])],
+) -> Result<Option<PathBuf>> {
     let _apartment = DialogApartment::enter()?;
     let title = wide_nul(title)?;
-    let filename = wide_nul(suggested_name)?;
-    let label = wide_nul(filter_label)?;
+    let filename = suggested_name.map(wide_nul).transpose()?;
+    let default_extension = filters
+        .first()
+        .and_then(|(_, extensions)| extensions.first())
+        .map(|ext| wide_nul(ext))
+        .transpose()?;
+    let filter_storage: Vec<(Vec<u16>, Vec<u16>)> = filters
+        .iter()
+        .map(|(label, extensions)| {
+            let pattern = extensions
+                .iter()
+                .map(|extension| format!("*.{extension}"))
+                .collect::<Vec<_>>()
+                .join(";");
+            Ok((wide_nul(label)?, wide_nul(&pattern)?))
+        })
+        .collect::<Result<_>>()?;
+    let specs: Vec<_> = filter_storage
+        .iter()
+        .map(|(label, pattern)| COMDLG_FILTERSPEC {
+            pszName: PCWSTR(label.as_ptr()),
+            pszSpec: PCWSTR(pattern.as_ptr()),
+        })
+        .collect();
+
     // SAFETY: COM STA is live on this thread; FileSaveDialog is a registered class, and we do
     // not aggregate it into another COM object.
     let dialog: IFileSaveDialog =
         unsafe { CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)? };
-
-    let filters = [COMDLG_FILTERSPEC {
-        pszName: PCWSTR(label.as_ptr()),
-        pszSpec: w!("*.zip"),
-    }];
     // SAFETY: All pointers point to live, NUL-terminated UTF-16 strings. The filter storage
     // and dialog stay alive until after Show. Retain the native defaults except the Replace prompt.
     unsafe {
-        dialog.SetOptions(zip_picker_options(dialog.GetOptions()?))?;
+        dialog.SetOptions(path_picker_options(dialog.GetOptions()?))?;
         dialog.SetTitle(PCWSTR(title.as_ptr()))?;
-        dialog.SetFileTypes(&filters)?;
-        dialog.SetDefaultExtension(w!("zip"))?;
-        dialog.SetFileName(PCWSTR(filename.as_ptr()))?;
+        if !specs.is_empty() {
+            dialog.SetFileTypes(&specs)?;
+        }
+        if let Some(extension) = &default_extension {
+            dialog.SetDefaultExtension(PCWSTR(extension.as_ptr()))?;
+        }
+        if let Some(name) = &filename {
+            dialog.SetFileName(PCWSTR(name.as_ptr()))?;
+        }
     }
 
     let owner = (owner != 0).then_some(HWND(owner as *mut std::ffi::c_void));
@@ -115,7 +148,7 @@ mod tests {
     #[test]
     fn ass05_zip_picker_clears_only_the_replace_prompt() {
         let other = FOS_NOCHANGEDIR | FOS_NOREADONLYRETURN | FOS_PATHMUSTEXIST;
-        assert_eq!(zip_picker_options(other | FOS_OVERWRITEPROMPT), other);
-        assert_eq!(zip_picker_options(other), other);
+        assert_eq!(path_picker_options(other | FOS_OVERWRITEPROMPT), other);
+        assert_eq!(path_picker_options(other), other);
     }
 }

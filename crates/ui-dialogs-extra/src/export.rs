@@ -6,7 +6,11 @@ use ass_core::{
     AssEvent, AssTime, EventEntry, EventKind, EventsSection, KeyValueEntry, KeyValueSection,
     ScriptFile, Section, StyleEntry,
 };
+#[cfg(windows)]
+use autosave::{ExportDestination, ExportPublishError};
+#[cfg(not(windows))]
 use autosave::SaveLockGuard;
+#[cfg(not(windows))]
 use document::DiskStamp;
 use egui::{
     Align, Color32, CornerRadius, Galley, Key, Modifiers, Role, ScrollArea, Sense, Shape,
@@ -28,6 +32,11 @@ use subtitle_formats::{
     write_subtitle_text,
 };
 use ui_theme::GalleyEpoch;
+
+#[cfg(windows)]
+type ExportWitness = ExportDestination;
+#[cfg(not(windows))]
+type ExportWitness = Option<DiskStamp>;
 
 /// Output subtitle format for Export.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1469,8 +1478,7 @@ pub fn export_script_to_path_with_timecodes_and_encoding(
     dest: &Path,
     encoding: &str,
 ) -> Result<ExportSummary, String> {
-    let expected_dest = DiskStamp::capture_for_overwrite(dest)
-        .map_err(|err| export_file_error(dest, &err.to_string(), None))?;
+    let expected_dest = capture_export_destination(dest, None)?;
     let (transformed, summary) = try_build_exported_script_with_timecodes(script, opts, timecodes)?;
     let bytes = serialize_bytes_in_format(
         &transformed,
@@ -1478,7 +1486,7 @@ pub fn export_script_to_path_with_timecodes_and_encoding(
         opts.framerate.output_fps,
         encoding,
     )?;
-    write_export_under_lock(dest, &bytes, expected_dest.as_ref(), None)?;
+    write_export_under_lock(dest, &bytes, &expected_dest, None)?;
     Ok(summary)
 }
 
@@ -1517,7 +1525,7 @@ pub const EXPORT_MICRODVD_FPS_CHOICES: [(&str, Option<f64>); 12] = [
 #[derive(Debug, Clone)]
 pub struct PendingMicroDvdExport {
     pub dest: PathBuf,
-    expected_dest: Option<DiskStamp>,
+    expected_dest: ExportWitness,
     pub transformed: ScriptFile,
     pub summary: ExportSummary,
     pub encoding_label: String,
@@ -1536,6 +1544,9 @@ pub struct ExportDialogState {
     pub status_message: Option<String>,
     /// Pending `MicroDVD` (`.sub`) export awaiting FPS selection modal.
     pub pending_microdvd: Option<PendingMicroDvdExport>,
+    /// Windows path-only picker result awaiting the single app-owned overwrite confirmation.
+    #[cfg(windows)]
+    pub pending_overwrite: Option<ExportDestination>,
     /// When `true` (headless/tests), disables spawning native `rfd` save dialogs.
     pub headless_no_rfd: bool,
     /// Unified interleaved order across built-in and Automation 4 export filters (`H10B-02`).
@@ -1569,6 +1580,8 @@ impl Default for ExportDialogState {
             options: ExportOptions::default(),
             status_message: None,
             pending_microdvd: None,
+            #[cfg(windows)]
+            pending_overwrite: None,
             headless_no_rfd: false,
             pipeline_order: Vec::new(),
         }
@@ -1755,7 +1768,7 @@ impl ExportDialogState {
                 fps,
                 encoding_label: &self.text_encoding,
                 dest,
-                expected_dest: expected_dest.as_ref(),
+                expected_dest: &expected_dest,
             },
             catalog,
         )?;
@@ -1821,22 +1834,58 @@ fn export_file_error(dest: &Path, detail: &str, catalog: Option<&Catalog>) -> St
     msg
 }
 
+fn capture_export_destination(
+    dest: &Path,
+    catalog: Option<&Catalog>,
+) -> Result<ExportWitness, String> {
+    #[cfg(windows)]
+    let observed = ExportDestination::capture(dest);
+    #[cfg(not(windows))]
+    let observed = DiskStamp::capture_for_overwrite(dest);
+    observed.map_err(|err| export_file_error(dest, &err.to_string(), catalog))
+}
+
 fn observe_export_destination(
     status: &mut Option<String>,
     dest: &Path,
     catalog: &Catalog,
-) -> Result<Option<DiskStamp>, String> {
-    DiskStamp::capture_for_overwrite(dest).map_err(|err| {
-        let msg = export_file_error(dest, &err.to_string(), Some(catalog));
+) -> Result<ExportWitness, String> {
+    capture_export_destination(dest, Some(catalog)).inspect_err(|msg| {
         *status = Some(msg.clone());
-        msg
     })
 }
 
+#[cfg(windows)]
 fn write_export_under_lock(
     dest: &Path,
     bytes: &[u8],
-    expected: Option<&DiskStamp>,
+    expected: &ExportWitness,
+    catalog: Option<&Catalog>,
+) -> Result<(), String> {
+    let changed = || localized_export_error(
+        catalog,
+        "save-document-changed",
+        "This file changed on disk. Choose a different file to preserve both versions.",
+    );
+    if expected.path() != dest {
+        return Err(changed());
+    }
+    expected.publish(bytes).map_err(|err| match err {
+        ExportPublishError::Busy => localized_export_error(
+            catalog,
+            "save-document-busy",
+            "Another window is saving this file. Try again in a moment.",
+        ),
+        ExportPublishError::Changed => changed(),
+        ExportPublishError::Io(err) => export_file_error(dest, &err.to_string(), catalog),
+    })
+}
+
+#[cfg(not(windows))]
+fn write_export_under_lock(
+    dest: &Path,
+    bytes: &[u8],
+    expected: &ExportWitness,
     catalog: Option<&Catalog>,
 ) -> Result<(), String> {
     let Some(_guard) = SaveLockGuard::try_acquire_destination(dest)
@@ -1850,7 +1899,7 @@ fn write_export_under_lock(
     };
     // The lock is never held while evaluating export filters or waiting for the FPS picker.
     // Compare the picker-time version or absence and keep the lock through publication.
-    if !DiskStamp::matches_overwrite_path(expected, dest)
+    if !DiskStamp::matches_overwrite_path(expected.as_ref(), dest)
         .map_err(|err| export_file_error(dest, &err.to_string(), catalog))?
     {
         return Err(localized_export_error(
@@ -1870,7 +1919,7 @@ struct ExportWriteTarget<'a> {
     fps: f64,
     encoding_label: &'a str,
     dest: &'a Path,
-    expected_dest: Option<&'a DiskStamp>,
+    expected_dest: &'a ExportWitness,
 }
 
 fn write_exported_bytes_result(
@@ -1968,7 +2017,7 @@ pub fn confirm_pending_microdvd_export(
             fps: chosen_fps,
             encoding_label: &pending.encoding_label,
             dest: &pending.dest,
-            expected_dest: pending.expected_dest.as_ref(),
+            expected_dest: &pending.expected_dest,
         },
         catalog,
     )
@@ -1988,6 +2037,18 @@ pub fn complete_export_to_path(
     else {
         return ExportDialogAction::None;
     };
+    complete_export_to_observed_path(state, script, timecodes, catalog, runners, dest, expected_dest)
+}
+
+fn complete_export_to_observed_path(
+    state: &mut ExportDialogState,
+    script: &ScriptFile,
+    timecodes: Option<&Timecodes>,
+    catalog: &Catalog,
+    runners: &mut ExportFilterRunners<'_>,
+    dest: PathBuf,
+    expected_dest: ExportWitness,
+) -> ExportDialogAction {
     let fmt = format_from_path(&dest, state.options.format);
     state.options.format = fmt;
     state.sync_pipeline_order();
@@ -2023,7 +2084,7 @@ pub fn complete_export_to_path(
                     fps: state.options.framerate.output_fps,
                     encoding_label: &state.text_encoding,
                     dest: &dest,
-                    expected_dest: expected_dest.as_ref(),
+                    expected_dest: &expected_dest,
                 },
                 catalog,
             )
@@ -2032,6 +2093,80 @@ pub fn complete_export_to_path(
             state.status_message = Some(err);
             ExportDialogAction::None
         }
+    }
+}
+
+#[cfg(windows)]
+fn queue_windows_export_destination(
+    state: &mut ExportDialogState,
+    script: &ScriptFile,
+    timecodes: Option<&Timecodes>,
+    catalog: &Catalog,
+    runners: &mut ExportFilterRunners<'_>,
+    dest: PathBuf,
+) -> ExportDialogAction {
+    let Ok(witness) = observe_export_destination(&mut state.status_message, &dest, catalog) else {
+        return ExportDialogAction::None;
+    };
+    if witness.existed() {
+        state.pending_overwrite = Some(witness);
+        return ExportDialogAction::None;
+    }
+    complete_export_to_observed_path(state, script, timecodes, catalog, runners, dest, witness)
+}
+
+#[cfg(windows)]
+fn respond_to_export_overwrite(
+    state: &mut ExportDialogState,
+    script: &ScriptFile,
+    timecodes: Option<&Timecodes>,
+    catalog: &Catalog,
+    runners: &mut ExportFilterRunners<'_>,
+    accepted: bool,
+) -> ExportDialogAction {
+    let Some(witness) = state.pending_overwrite.take().filter(|_| accepted) else {
+        return ExportDialogAction::None;
+    };
+    let dest = witness.path().to_path_buf();
+    complete_export_to_observed_path(state, script, timecodes, catalog, runners, dest, witness)
+}
+
+/// Selects an Export path using the host hook; Windows asks only after observing the target.
+pub fn pick_export_path(
+    hook: &dyn crate::NativeFileDialogHook,
+    state: &mut ExportDialogState,
+    script: &ScriptFile,
+    timecodes: Option<&Timecodes>,
+    catalog: &Catalog,
+    runners: &mut ExportFilterRunners<'_>,
+    filters: &[(&str, &[&str])],
+) -> ExportDialogAction {
+    let title = catalog
+        .get("dlg-pick-export-subtitles")
+        .unwrap_or("Export Subtitles");
+    #[cfg(windows)]
+    {
+        match hook.pick_export_destination(title, None, filters) {
+            Ok(Some(dest)) => {
+                queue_windows_export_destination(state, script, timecodes, catalog, runners, dest)
+            }
+            Ok(None) => ExportDialogAction::None,
+            Err(detail) => {
+                let mut msg = String::new();
+                if !catalog.format_into("dlg-export-picker-failed", &[("error", &detail)], &mut msg) {
+                    msg = format!("Could not select an export file: {detail}");
+                }
+                state.status_message = Some(msg);
+                ExportDialogAction::None
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        hook.save_file(title, None, filters)
+            .map_or(ExportDialogAction::None, |dest| {
+                complete_export_to_path(state, script, timecodes, catalog, runners, dest)
+            })
     }
 }
 
@@ -2048,9 +2183,6 @@ fn trigger_native_export(
     let Some(hook) = crate::native_file_dialog_hook() else {
         return ExportDialogAction::RequestSavePath;
     };
-    let title = catalog
-        .get("dlg-pick-export-subtitles")
-        .unwrap_or("Export Subtitles");
     let all_label = catalog
         .get("dlg-pick-all-supported-formats")
         .unwrap_or("All Supported Formats");
@@ -2097,10 +2229,7 @@ fn trigger_native_export(
     for (lbl, exts) in &fmt_exts {
         filters.push((lbl, exts.as_slice()));
     }
-    if let Some(dest) = hook.save_file(title, None, &filters) {
-        return complete_export_to_path(state, script, timecodes, catalog, runners, dest);
-    }
-    ExportDialogAction::None
+    pick_export_path(hook.as_ref(), state, script, timecodes, catalog, runners, &filters)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3037,6 +3166,48 @@ fn handle_microdvd_footer_and_keys(
     }
 }
 
+#[cfg(windows)]
+fn show_export_overwrite_modal(
+    ui: &Ui,
+    state: &mut ExportDialogState,
+    script: &ScriptFile,
+    timecodes: Option<&Timecodes>,
+    catalog: &Catalog,
+    runners: &mut ExportFilterRunners<'_>,
+) -> ExportDialogAction {
+    let Some(witness) = state.pending_overwrite.as_ref() else {
+        return ExportDialogAction::None;
+    };
+    let path = witness.path().display().to_string();
+    let title = catalog.get("dlg-export-overwrite-title").unwrap_or("Replace export file?");
+    let mut message = String::new();
+    if !catalog.format_into("dlg-export-overwrite-body", &[("path", &path)], &mut message) {
+        message = format!("A file already exists at {path}. Replace it?");
+    }
+    let modal = egui::Modal::new(egui::Id::new("hlouis_export_overwrite_confirm")).show(
+        ui.ctx(),
+        |ui| {
+            ui.set_max_width(420.0);
+            ui.heading(title);
+            ui.label(message);
+            ui.horizontal(|ui| {
+                let cancel = ui.button(catalog.get("btn-cancel").unwrap_or("Cancel")).clicked();
+                let replace = ui
+                    .button(catalog.get("dlg-export-overwrite-replace").unwrap_or("Replace"))
+                    .clicked();
+                (cancel, replace)
+            })
+            .inner
+        },
+    );
+    let (cancel, replace) = modal.inner;
+    if replace || cancel || modal.should_close() {
+        respond_to_export_overwrite(state, script, timecodes, catalog, runners, replace)
+    } else {
+        ExportDialogAction::None
+    }
+}
+
 /// Renders the Aegisub 3.5.1 Export Subtitles dialog into `ui`.
 ///
 /// Layout keeps its top-left fixed and grows to the right when Transform Framerate is ticked,
@@ -3070,6 +3241,8 @@ pub fn show_export_dialog_with_runners(
 ) -> ExportDialogAction {
     let mut action = ExportDialogAction::None;
     let has_submodal = state.pending_microdvd.is_some();
+    #[cfg(windows)]
+    let has_submodal = has_submodal || state.pending_overwrite.is_some();
     let (esc_or_enter, esc_pressed, enter_pressed) = if has_submodal || !ui.is_enabled() {
         (false, false, false)
     } else {
@@ -3247,6 +3420,11 @@ pub fn show_export_dialog_with_runners(
             });
         });
     });
+
+    #[cfg(windows)]
+    if state.pending_overwrite.is_some() {
+        return show_export_overwrite_modal(ui, state, script, timecodes, catalog, &mut runners);
+    }
 
     if state.pending_microdvd.is_some() {
         let sub_act = show_microdvd_export_modal(ui, state, timecodes, catalog);
@@ -4089,6 +4267,90 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{\\k50}ha{\\k50}lo{\\k5
         assert_eq!(summary.output_events, actual_events);
     }
 
+
+    #[cfg(windows)]
+    #[test]
+    fn w23_core01_windows_export_uses_one_consent_after_observing_target() {
+        struct PathOnlyPicker(PathBuf);
+        impl crate::NativeFileDialogHook for PathOnlyPicker {
+            fn pick_files(&self, _: &str, _: &[(&str, &[&str])]) -> Vec<PathBuf> {
+                panic!("Export must use its separate picker");
+            }
+            fn save_file(
+                &self,
+                _: &str,
+                _: Option<&str>,
+                _: &[(&str, &[&str])],
+            ) -> Option<PathBuf> {
+                panic!("Windows Export must not request the native overwrite prompt");
+            }
+            fn pick_export_destination(
+                &self,
+                _: &str,
+                _: Option<&str>,
+                _: &[(&str, &[&str])],
+            ) -> Result<Option<PathBuf>, String> {
+                Ok(Some(self.0.clone()))
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("Export consent fixture");
+        let path = dir.path().join("existing.ass");
+        let picker = PathOnlyPicker(path.clone());
+        let catalog = Catalog::for_locale(Locale::Vi);
+        assert!(catalog.get("dlg-export-overwrite-title").is_some());
+        assert!(catalog.get("dlg-export-overwrite-replace").is_some());
+        let mut prompt = String::new();
+        assert!(catalog.format_into(
+            "dlg-export-overwrite-body",
+            &[("path", "existing.ass")],
+            &mut prompt,
+        ));
+        assert!(prompt.contains("existing.ass"));
+        let mut state = ExportDialogState::default();
+        let mut script = ScriptFile::new_default();
+        script.ensure_events_section_mut().push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(100),
+            "exported fixture",
+        ));
+        let mut runners = ExportFilterRunners::default();
+        fs::write(&path, b"original!").expect("existing file");
+
+        assert_eq!(pick_export_path(&picker, &mut state, &script, None, &catalog, &mut runners, &[]),
+                   ExportDialogAction::None);
+        assert!(state.pending_overwrite.is_some());
+        assert_eq!(fs::read(&path).expect("no write before consent"), b"original!");
+        assert_eq!(
+            respond_to_export_overwrite(&mut state, &script, None, &catalog, &mut runners, false),
+            ExportDialogAction::None,
+        );
+        assert!(state.pending_overwrite.is_none());
+        assert_eq!(fs::read(&path).expect("cancel leaves file unchanged"), b"original!");
+
+        assert_eq!(pick_export_path(&picker, &mut state, &script, None, &catalog, &mut runners, &[]),
+                   ExportDialogAction::None);
+        autosave::write_atomic(&path, b"published").expect("other app publishes during consent");
+        assert_eq!(
+            respond_to_export_overwrite(&mut state, &script, None, &catalog, &mut runners, true),
+            ExportDialogAction::None,
+        );
+        assert!(state.pending_overwrite.is_none());
+        assert_eq!(fs::read(&path).expect("other app publication survives"), b"published");
+        let changed = catalog.get("save-document-changed").expect("localized conflict");
+        assert!(state.status_message.as_deref().is_some_and(|message| message.contains(changed)));
+
+        // This time the same observed version remains until the sole Replace button.
+        assert_eq!(pick_export_path(&picker, &mut state, &script, None, &catalog, &mut runners, &[]),
+                   ExportDialogAction::None);
+        assert!(matches!(
+            respond_to_export_overwrite(&mut state, &script, None, &catalog, &mut runners, true),
+            ExportDialogAction::Exported { lines: 1, .. }
+        ));
+        assert!(state.pending_overwrite.is_none());
+        assert!(fs::read_to_string(&path).expect("new subtitles").contains("exported fixture"));
+    }
+
     #[test]
     fn w23_core01_pending_microdvd_export_preserves_changed_destination() {
         let fixture = tempfile::tempdir().expect("export fixture");
@@ -4121,6 +4383,10 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{\\k50}ha{\\k50}lo{\\k5
         );
         assert!(state.pending_microdvd.is_some());
 
+        #[cfg(windows)]
+        autosave::write_atomic(&dest, b"version B")
+            .expect("another app publishes while FPS dialog is open");
+        #[cfg(not(windows))]
         fs::write(&dest, b"version B").expect("another writer while FPS dialog is open");
         fs::OpenOptions::new()
             .write(true)

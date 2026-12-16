@@ -20,6 +20,10 @@ use std::borrow::Cow;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod ffi;
+#[cfg(windows)]
+mod export_destination;
+#[cfg(windows)]
+pub use export_destination::{ExportDestination, ExportPublishError};
 mod policy;
 mod recovery_owner;
 
@@ -654,6 +658,27 @@ fn write_atomic_inner(
     durability_sync: bool,
     want_metadata: bool,
 ) -> Result<Option<fs::Metadata>, AutosaveError> {
+    write_atomic_inner_with_guard(
+        dest,
+        bytes,
+        check_existing_dest,
+        durability_sync,
+        want_metadata,
+        || Ok(()),
+    )
+}
+
+fn write_atomic_inner_with_guard<G, E>(
+    dest: &Path,
+    bytes: &[u8],
+    check_existing_dest: bool,
+    durability_sync: bool,
+    want_metadata: bool,
+    reserve_for_publish: impl FnOnce() -> Result<G, E>,
+) -> Result<Option<fs::Metadata>, E>
+where
+    E: From<AutosaveError>,
+{
     let parent = match dest.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -676,7 +701,8 @@ fn write_atomic_inner(
                             ErrorKind::IsADirectory,
                             "target path is a directory",
                         ),
-                    });
+                    }
+                    .into());
                 }
                 if meta.permissions().readonly() {
                     return Err(AutosaveError::ReadOnlyTarget {
@@ -685,7 +711,8 @@ fn write_atomic_inner(
                             ErrorKind::PermissionDenied,
                             "target is read-only",
                         ),
-                    });
+                    }
+                    .into());
                 }
             }
         }
@@ -712,6 +739,7 @@ fn write_atomic_inner(
     let _ = write!(temp_name, ".tmp-{pid}-{seq}");
     let temp_path = parent.join(&temp_name);
 
+    let mut owns_temp = false;
     let write_res = (|| -> Result<(), std::io::Error> {
         let mut f = match OpenOptions::new()
             .write(true)
@@ -728,6 +756,7 @@ fn write_atomic_inner(
             }
             Err(e) => return Err(e),
         };
+        owns_temp = true;
         f.write_all(bytes)?;
         if durability_sync {
             #[cfg(unix)]
@@ -740,15 +769,25 @@ fn write_atomic_inner(
     })();
 
     if let Err(err) = write_res {
-        // Best-effort cleanup of temp file before returning the primary write error.
-        let _ = fs::remove_file(&temp_path);
-        return Err(classify_io_err(temp_path, err));
+        if owns_temp {
+            let _ = fs::remove_file(&temp_path);
+        }
+        return Err(classify_io_err(temp_path, err).into());
     }
 
+    // Only Export takes a late destination reservation here. Save's caller keeps its existing guard.
+    let _publish_guard = match reserve_for_publish() {
+        Ok(guard) => guard,
+        Err(err) => {
+            let _ = fs::remove_file(&temp_path);
+            return Err(err);
+        }
+    };
+
     if let Err(err) = rename_with_retry(&temp_path, dest) {
-        // Best-effort cleanup of temp file before returning the primary rename error.
+        // Best-effort cleanup of our temp file before returning the primary rename error.
         let _ = fs::remove_file(&temp_path);
-        return Err(classify_io_err(dest.to_path_buf(), err));
+        return Err(classify_io_err(dest.to_path_buf(), err).into());
     }
 
     // Sync parent directory entry so the atomic rename survives power loss on POSIX filesystems.

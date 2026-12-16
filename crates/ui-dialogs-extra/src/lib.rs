@@ -38,6 +38,20 @@ pub trait NativeFileDialogHook: Send + Sync {
         suggested_name: Option<&str>,
         filters: &[(&str, &[&str])],
     ) -> Option<PathBuf>;
+
+    /// Chooses a Windows Export path without granting overwrite permission.
+    ///
+    /// # Errors
+    /// Returns an error if the host cannot present a path-only picker.
+    #[cfg(windows)]
+    fn pick_export_destination(
+        &self,
+        _title: &str,
+        _suggested_name: Option<&str>,
+        _filters: &[(&str, &[&str])],
+    ) -> Result<Option<PathBuf>, String> {
+        Err("The host does not support the path-only Export picker.".to_owned())
+    }
 }
 
 static NATIVE_FILE_DIALOG_HOOK: RwLock<Option<Arc<dyn NativeFileDialogHook>>> = RwLock::new(None);
@@ -101,7 +115,7 @@ pub use export::{
     build_exported_script_with_timecodes, clean_tags_in_place, clean_tags_text,
     complete_export_to_path, encode_ass_for_save, encode_export_text, export_script_to_path,
     export_script_to_path_with_timecodes, export_script_to_string,
-    export_script_to_string_with_timecodes, fix_styles_in_place, show_export_dialog,
+    export_script_to_string_with_timecodes, fix_styles_in_place, pick_export_path, show_export_dialog,
     show_export_dialog_with_runners, try_encode_export_text,
     try_export_script_to_string_with_timecodes,
 };

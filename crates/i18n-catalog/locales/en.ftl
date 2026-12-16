@@ -2430,3 +2430,8 @@ status-tpp-none = Timing Post-Processor: no lines changed.
 status-uncertain-encoding = Uncertain encoding ({ $encoding }); please confirm encoding.
 status-ycbcr-set = Set YCbCr Matrix to { $matrix }
 tb-main-second-sub-suffix = [Second Subtitles]
+
+dlg-export-overwrite-title = Replace export file?
+dlg-export-overwrite-body = A file already exists at { $path }. Replace it?
+dlg-export-overwrite-replace = Replace
+dlg-export-picker-failed = Could not select an export file: { $error }

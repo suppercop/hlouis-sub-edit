@@ -8,7 +8,7 @@
 #[cfg(windows)]
 mod fonts_zip_picker;
 #[cfg(windows)]
-pub(crate) use fonts_zip_picker::pick_fonts_zip_destination;
+pub(crate) use fonts_zip_picker::{pick_fonts_zip_destination, pick_save_path_only};
 
 /// Snapshot of a display monitor's Windows HDR & luminance configuration.
 #[derive(Debug, Clone, Copy, PartialEq)]

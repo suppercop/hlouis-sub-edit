@@ -7,12 +7,33 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Globalization::GetACP;
 use windows_sys::Win32::Storage::FileSystem::{
-    REPLACEFILE_IGNORE_ACL_ERRORS, REPLACEFILE_IGNORE_MERGE_ERRORS, ReplaceFileW,
+    FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx, REPLACEFILE_IGNORE_ACL_ERRORS,
+    REPLACEFILE_IGNORE_MERGE_ERRORS, ReplaceFileW,
 };
 use windows_sys::Win32::System::Threading::{
     GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+
+/// Returns the unique volume and full 128-bit file ID for an already opened target.
+pub(crate) fn export_file_identity(file: &std::fs::File) -> io::Result<(u64, [u8; 16])> {
+    let mut info = FILE_ID_INFO::default();
+    let size = u32::try_from(std::mem::size_of::<FILE_ID_INFO>()).map_err(io::Error::other)?;
+    // SAFETY: the file handle stays owned by the caller and info is writable for the stated size.
+    if unsafe {
+        GetFileInformationByHandleEx(file.as_raw_handle(), FileIdInfo, (&raw mut info).cast(), size)
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if info.VolumeSerialNumber == 0 || info.FileId.Identifier == [0; 16] {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "destination file identity is unavailable",
+        ));
+    }
+    Ok((info.VolumeSerialNumber, info.FileId.Identifier))
+}
 
 /// Read the Windows creation time only while the specified process is live.
 pub(crate) fn live_start_time(pid: u32) -> io::Result<Option<u64>> {
