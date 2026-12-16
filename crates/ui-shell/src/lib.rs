@@ -6991,6 +6991,7 @@ fn is_app_core_owned_command(cmd_id: &str) -> bool {
             | "keyframe/save"
             | "mkv/cancel_reading"
             | "mkv/import"
+            | "mkv/replace_confirmed"
             | "mkv/request_preview"
             | "playback/speed_sync"
             | "subtitle/find/next"
