@@ -1567,6 +1567,105 @@ impl UndoHistory {
         Ok(true)
     }
 
+    /// Crosses only the accounted empty-batch marker for an external script swap.
+    ///
+    /// The caller must first prove the inactive backing exists. A mismatched cursor, entry, or
+    /// byte reservation leaves the history and its accounting untouched.
+    #[doc(hidden)]
+    #[must_use]
+    #[cold]
+    #[inline(never)]
+    pub fn step_accounted_noop(
+        &mut self,
+        expected_cursor: usize,
+        redo: bool,
+        script_bytes: usize,
+    ) -> bool {
+        if self.cursor != expected_cursor {
+            return false;
+        }
+        let index = if redo {
+            self.cursor
+        } else if let Some(index) = self.cursor.checked_sub(1) {
+            index
+        } else {
+            return false;
+        };
+        let expected_bytes = script_bytes.saturating_add(std::mem::size_of::<HistoryEntry>());
+        let Some(HistoryEntry {
+            cmd: EditCommand::Batch(commands),
+            bytes,
+            text_prefix_flags: 0,
+        }) = self.entries.get(index)
+        else {
+            return false;
+        };
+        if !commands.is_empty()
+            || commands.capacity() != 0
+            || *bytes != expected_bytes
+            || self.used_bytes < expected_bytes
+        {
+            return false;
+        }
+        self.coalescing_open = false;
+        self.cursor = index + usize::from(redo);
+        true
+    }
+
+    /// Undo for the document's ordinary history path; keep the body in sync with [Self::undo].
+    #[doc(hidden)]
+    #[inline]
+    pub fn undo_hot(&mut self, script: &mut ScriptFile) -> Result<bool, AssError> {
+        self.coalescing_open = false;
+        if self.cursor == 0 {
+            return Ok(false);
+        }
+        let entry = &self.entries[self.cursor - 1];
+        match &entry.cmd {
+            EditCommand::ModifyEventText { index, before, .. } => {
+                apply_modify_event_text_fast(
+                    script,
+                    *index,
+                    before,
+                    entry.text_prefix_flags & ENTRY_BEFORE_EXTRADATA,
+                )?;
+            }
+            EditCommand::ModifyEventTime(ch) => {
+                apply_single_time_change(script, *ch, false)?;
+            }
+            cmd => cmd.revert(script)?,
+        }
+        self.cursor -= 1;
+        Ok(true)
+    }
+
+    /// Redo for the document's ordinary history path; keep the body in sync with [Self::redo].
+    #[doc(hidden)]
+    #[inline]
+    pub fn redo_hot(&mut self, script: &mut ScriptFile) -> Result<bool, AssError> {
+        self.coalescing_open = false;
+        if self.cursor >= self.entries.len() {
+            return Ok(false);
+        }
+        let entry = &self.entries[self.cursor];
+        match &entry.cmd {
+            EditCommand::ModifyEventText { index, after, .. } => {
+                apply_modify_event_text_fast(
+                    script,
+                    *index,
+                    after,
+                    entry.text_prefix_flags & ENTRY_AFTER_EXTRADATA,
+                )?;
+            }
+            EditCommand::ModifyEventTime(ch) => {
+                apply_single_time_change(script, *ch, true)?;
+            }
+            cmd => cmd.apply(script)?,
+        }
+        self.cursor += 1;
+        Ok(true)
+    }
+
     #[inline]
     fn clear_redo(&mut self) {
         while self.entries.len() > self.cursor {
@@ -1595,6 +1694,52 @@ mod tests {
     use crate::model::{AssEvent, AssStyle, EventEntry};
     use crate::time::AssTime;
     use std::time::Instant;
+
+    #[test]
+    fn accounted_noop_step_rejects_the_wrong_cursor_reservation_and_command() {
+        let mut history = UndoHistory::default();
+        let mut script = ScriptFile::new_default();
+        let bytes = script_storage_bytes(&script);
+        history.push_accounted_noop(bytes);
+        let used = history.used_bytes();
+        assert!(!history.step_accounted_noop(0, false, bytes));
+        assert!(!history.step_accounted_noop(1, false, bytes + 1));
+        assert_eq!(
+            (history.undo_len(), history.redo_len(), history.used_bytes()),
+            (1, 0, used)
+        );
+        assert!(history.step_accounted_noop(1, false, bytes));
+        assert_eq!(
+            (history.undo_len(), history.redo_len(), history.used_bytes()),
+            (0, 1, used)
+        );
+        assert!(history.step_accounted_noop(0, true, bytes));
+        assert_eq!(
+            (history.undo_len(), history.redo_len(), history.used_bytes()),
+            (1, 0, used)
+        );
+
+        for command in [
+            EditCommand::Batch(Vec::new()),
+            EditCommand::Batch(Vec::with_capacity(1)),
+        ] {
+            history
+                .execute(&mut script, command)
+                .expect("ordinary empty batch");
+            let allocated = history.used_bytes();
+            assert!(!history.step_accounted_noop(2, false, 0));
+            assert_eq!(
+                (history.undo_len(), history.redo_len(), history.used_bytes()),
+                (2, 0, allocated)
+            );
+            assert!(history.undo(&mut script).expect("ordinary undo"));
+            assert!(!history.step_accounted_noop(1, true, 0));
+            assert_eq!(
+                (history.undo_len(), history.redo_len(), history.used_bytes()),
+                (1, 1, allocated)
+            );
+        }
+    }
 
     #[test]
     fn coalesces_consecutive_text_edits_and_supports_undo_redo() {
