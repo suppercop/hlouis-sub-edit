@@ -2,7 +2,10 @@
 //! and a bounded memory budget.
 
 use crate::AssError;
-use crate::model::{AssEvent, AssStyle, EventEntry, RawSection, ScriptFile, Section};
+use crate::model::{
+    AssEvent, AssStyle, EventEntry, KeyValueEntry, LineEnding, RawSection, ScriptFile, Section,
+    StyleEntry,
+};
 use crate::time::AssTime;
 use std::collections::VecDeque;
 
@@ -1110,12 +1113,99 @@ fn style_heap_bytes(st: &AssStyle) -> usize {
         + st.raw_line.as_ref().map_or(0, String::capacity)
 }
 
+fn script_storage_bytes(script: &ScriptFile) -> usize {
+    fn strings(values: &[String]) -> usize {
+        std::mem::size_of_val(values) + values.iter().map(String::capacity).sum::<usize>()
+    }
+    fn styles(entries: &[StyleEntry]) -> usize {
+        std::mem::size_of_val(entries)
+            + entries
+                .iter()
+                .map(|entry| match entry {
+                    StyleEntry::Style(style) => {
+                        std::mem::size_of::<AssStyle>() + style_heap_bytes(style)
+                    }
+                    StyleEntry::Comment(line) | StyleEntry::Raw(line) => line.capacity(),
+                    StyleEntry::Blank => 0,
+                })
+                .sum::<usize>()
+    }
+    fn events(entries: &[EventEntry]) -> usize {
+        std::mem::size_of_val(entries)
+            + entries
+                .iter()
+                .map(|entry| match entry {
+                    EventEntry::Event(event) => event_heap_bytes(event),
+                    EventEntry::Comment(line) | EventEntry::Raw(line) => line.capacity(),
+                    EventEntry::Blank => 0,
+                })
+                .sum::<usize>()
+    }
+    // The snapshot is held in memory, not serialized. Count raw attachment lines and the
+    // retained style/event allocations as well as text, otherwise the undo cap undercharges it.
+    std::mem::size_of::<ScriptFile>()
+        + script.sections.capacity() * std::mem::size_of::<Section>()
+        + script.line_endings.as_ref().map_or(0, |terms| {
+            terms.capacity() * std::mem::size_of::<LineEnding>()
+        })
+        + script
+            .sections
+            .iter()
+            .map(|section| match section {
+                Section::Preamble(lines) => strings(lines),
+                Section::ScriptInfo(sec) | Section::AegisubGarbage(sec) => {
+                    sec.header.capacity()
+                        + sec.entries.capacity() * std::mem::size_of::<KeyValueEntry>()
+                        + sec
+                            .entries
+                            .iter()
+                            .map(|entry| match entry {
+                                KeyValueEntry::KeyValue {
+                                    key,
+                                    separator,
+                                    value,
+                                } => key.capacity() + separator.capacity() + value.capacity(),
+                                KeyValueEntry::Comment(line) | KeyValueEntry::Raw(line) => {
+                                    line.capacity()
+                                }
+                                KeyValueEntry::Blank => 0,
+                            })
+                            .sum::<usize>()
+                }
+                Section::Styles(sec) => {
+                    sec.header.capacity()
+                        + strings(&sec.format)
+                        + sec.raw_format_line.as_ref().map_or(0, String::capacity)
+                        + styles(&sec.pre_format_entries)
+                        + styles(&sec.entries)
+                }
+                Section::Events(sec) => {
+                    sec.header.capacity()
+                        + strings(&sec.format)
+                        + sec.raw_format_line.as_ref().map_or(0, String::capacity)
+                        + events(sec.pre_format_entries())
+                        + events(sec.entries())
+                        + sec.event_count() * std::mem::size_of::<u32>()
+                }
+                Section::Fonts(sec) | Section::Graphics(sec) | Section::Unknown(sec) => {
+                    raw_section_heap_bytes(Some(sec))
+                }
+            })
+            .sum::<usize>()
+}
+
 const ENTRY_BEFORE_EXTRADATA: u8 = 1 << 0;
 const ENTRY_AFTER_EXTRADATA: u8 = 1 << 1;
 
 #[derive(Debug, Clone)]
+enum HistoryCommand {
+    Edit(EditCommand),
+    SwapScript(Box<ScriptFile>),
+}
+
+#[derive(Debug, Clone)]
 struct HistoryEntry {
-    cmd: EditCommand,
+    cmd: HistoryCommand,
     bytes: usize,
     text_prefix_flags: u8,
 }
@@ -1248,7 +1338,7 @@ impl UndoHistory {
                 (self.entries.get(self.cursor - 1), &cmd),
                 (
                     Some(HistoryEntry {
-                        cmd: EditCommand::ModifyEventText { index: prev_i, .. },
+                        cmd: HistoryCommand::Edit(EditCommand::ModifyEventText { index: prev_i, .. }),
                         ..
                     }),
                     EditCommand::ModifyEventText { index: new_i, .. }
@@ -1259,15 +1349,16 @@ impl UndoHistory {
                 after: new_after, ..
             } = cmd
                 && let Some(last) = self.entries.get_mut(self.cursor - 1)
+                && let HistoryCommand::Edit(last_cmd) = &mut last.cmd
                 && let EditCommand::ModifyEventText {
                     after: prev_after, ..
-                } = &mut last.cmd
+                } = &mut *last_cmd
             {
                 let old_bytes = last.bytes;
                 *prev_after = new_after;
                 last.text_prefix_flags = (last.text_prefix_flags & ENTRY_BEFORE_EXTRADATA)
                     | (prefix_flags & ENTRY_AFTER_EXTRADATA);
-                let new_bytes = last.cmd.approx_bytes();
+                let new_bytes = last_cmd.approx_bytes();
                 last.bytes = new_bytes;
                 self.used_bytes = self
                     .used_bytes
@@ -1282,7 +1373,7 @@ impl UndoHistory {
 
         self.coalescing_open = is_text;
         self.entries.push_back(HistoryEntry {
-            cmd,
+            cmd: HistoryCommand::Edit(cmd),
             bytes,
             text_prefix_flags: prefix_flags,
         });
@@ -1311,8 +1402,9 @@ impl UndoHistory {
         if self.coalescing_open
             && self.cursor > 0
             && let Some(last) = self.entries.get_mut(self.cursor - 1)
+            && let HistoryCommand::Edit(last_cmd) = &mut last.cmd
         {
-            match (&mut last.cmd, &cmd) {
+            match (&mut *last_cmd, &cmd) {
                 (
                     EditCommand::ModifyEvent { index: prev_i, .. },
                     EditCommand::ModifyEvent { index: new_i, .. },
@@ -1322,11 +1414,11 @@ impl UndoHistory {
                     } = cmd
                         && let EditCommand::ModifyEvent {
                             after: prev_after, ..
-                        } = &mut last.cmd
+                        } = &mut *last_cmd
                     {
                         let old_bytes = last.bytes;
                         *prev_after = new_after;
-                        let new_bytes = last.cmd.approx_bytes();
+                        let new_bytes = last_cmd.approx_bytes();
                         last.bytes = new_bytes;
                         self.used_bytes = self
                             .used_bytes
@@ -1353,7 +1445,7 @@ impl UndoHistory {
                         }) =>
                 {
                     if let EditCommand::Batch(new_cmds) = cmd
-                        && let EditCommand::Batch(prev_cmds) = &mut last.cmd
+                        && let EditCommand::Batch(prev_cmds) = &mut *last_cmd
                     {
                         let old_bytes = last.bytes;
                         for (prev_c, new_c) in prev_cmds.iter_mut().zip(new_cmds) {
@@ -1369,7 +1461,7 @@ impl UndoHistory {
                                 *prev_after = new_after;
                             }
                         }
-                        let new_bytes = last.cmd.approx_bytes();
+                        let new_bytes = last_cmd.approx_bytes();
                         last.bytes = new_bytes;
                         self.used_bytes = self
                             .used_bytes
@@ -1390,7 +1482,7 @@ impl UndoHistory {
         self.coalescing_open =
             matches!(cmd, EditCommand::ModifyEvent { .. } | EditCommand::Batch(_));
         self.entries.push_back(HistoryEntry {
-            cmd,
+            cmd: HistoryCommand::Edit(cmd),
             bytes,
             text_prefix_flags: 0,
         });
@@ -1400,6 +1492,27 @@ impl UndoHistory {
             self.evict_oldest_if_over_budget();
         }
         Ok(false)
+    }
+
+    /// Replaces the complete script as one edit without duplicating its events or attachments.
+    /// The budget reserves the larger side because either side may be stored after undo/redo.
+    pub fn replace_script(&mut self, script: &mut ScriptFile, incoming: ScriptFile) {
+        self.coalescing_open = false;
+        self.clear_redo();
+        let bytes = script_storage_bytes(script)
+            .max(script_storage_bytes(&incoming))
+            .saturating_add(std::mem::size_of::<HistoryEntry>());
+        let previous = std::mem::replace(script, incoming);
+        self.entries.push_back(HistoryEntry {
+            cmd: HistoryCommand::SwapScript(Box::new(previous)),
+            bytes,
+            text_prefix_flags: 0,
+        });
+        self.cursor = self.entries.len();
+        self.used_bytes = self.used_bytes.saturating_add(bytes);
+        if self.used_bytes > self.max_bytes {
+            self.evict_oldest_if_over_budget();
+        }
     }
 
     /// Undoes the most recent command, returning `true` if a step was undone.
@@ -1412,9 +1525,10 @@ impl UndoHistory {
         if self.cursor == 0 {
             return Ok(false);
         }
-        let entry = &self.entries[self.cursor - 1];
-        match &entry.cmd {
-            EditCommand::ModifyEventText { index, before, .. } => {
+        let entry = &mut self.entries[self.cursor - 1];
+        match &mut entry.cmd {
+            HistoryCommand::SwapScript(other) => std::mem::swap(script, other.as_mut()),
+            HistoryCommand::Edit(EditCommand::ModifyEventText { index, before, .. }) => {
                 apply_modify_event_text_fast(
                     script,
                     *index,
@@ -1422,10 +1536,10 @@ impl UndoHistory {
                     entry.text_prefix_flags & ENTRY_BEFORE_EXTRADATA,
                 )?;
             }
-            EditCommand::ModifyEventTime(ch) => {
+            HistoryCommand::Edit(EditCommand::ModifyEventTime(ch)) => {
                 apply_single_time_change(script, *ch, false)?;
             }
-            cmd => cmd.revert(script)?,
+            HistoryCommand::Edit(cmd) => cmd.revert(script)?,
         }
         self.cursor -= 1;
         Ok(true)
@@ -1441,9 +1555,10 @@ impl UndoHistory {
         if self.cursor >= self.entries.len() {
             return Ok(false);
         }
-        let entry = &self.entries[self.cursor];
-        match &entry.cmd {
-            EditCommand::ModifyEventText { index, after, .. } => {
+        let entry = &mut self.entries[self.cursor];
+        match &mut entry.cmd {
+            HistoryCommand::SwapScript(other) => std::mem::swap(script, other.as_mut()),
+            HistoryCommand::Edit(EditCommand::ModifyEventText { index, after, .. }) => {
                 apply_modify_event_text_fast(
                     script,
                     *index,
@@ -1451,10 +1566,10 @@ impl UndoHistory {
                     entry.text_prefix_flags & ENTRY_AFTER_EXTRADATA,
                 )?;
             }
-            EditCommand::ModifyEventTime(ch) => {
+            HistoryCommand::Edit(EditCommand::ModifyEventTime(ch)) => {
                 apply_single_time_change(script, *ch, true)?;
             }
-            cmd => cmd.apply(script)?,
+            HistoryCommand::Edit(cmd) => cmd.apply(script)?,
         }
         self.cursor += 1;
         Ok(true)

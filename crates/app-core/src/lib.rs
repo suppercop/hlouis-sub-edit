@@ -3681,6 +3681,7 @@ impl EditorApp {
                 )
             };
         mkv_host::validate_mkv_separate_selection(self, &selected, mode)?;
+        let merge_is_edit = mkv_host::merge_selection_is_edit(&selected, mode);
         let file = File::open(&mkv_path)?;
         let (out, warnings) = match import_tracks_with_warnings_cancellable(
             BufReader::new(file),
@@ -3703,7 +3704,14 @@ impl EditorApp {
             }
         };
         let record_recent = self.mkv_picker_records_recent;
-        mkv_host::apply_imported_mkv_output(self, &mkv_path, out, &warnings, record_recent)
+        mkv_host::apply_mkv_selection_output(
+            self,
+            &mkv_path,
+            out,
+            &warnings,
+            record_recent,
+            merge_is_edit,
+        )
     }
 
     /// Loads a `.wav` file via `hound` and attaches it to the audio panel.
@@ -4514,12 +4522,15 @@ impl EditorApp {
                     }
                     return Ok(());
                 }
-                if let Some(desc) = self
+                if let Some((desc, backing_changed)) = self
                     .shell
                     .doc
-                    .undo()
+                    .undo_with_backing_change()
                     .map_err(|e| AppError::Document(e.to_string()))?
                 {
+                    if backing_changed {
+                        mkv_host::activate_mkv_history_side(self);
+                    }
                     let _ = self
                         .shell
                         .editbox
@@ -4566,12 +4577,15 @@ impl EditorApp {
                     }
                     return Ok(());
                 }
-                if let Some(desc) = self
+                if let Some((desc, backing_changed)) = self
                     .shell
                     .doc
-                    .redo()
+                    .redo_with_backing_change()
                     .map_err(|e| AppError::Document(e.to_string()))?
                 {
+                    if backing_changed {
+                        mkv_host::activate_mkv_history_side(self);
+                    }
                     let _ = self
                         .shell
                         .editbox

@@ -60,6 +60,7 @@ pub(crate) struct MkvImportJob {
     pub doc_instance_id: u64,
     pub path: PathBuf,
     record_recent: bool,
+    merge_is_edit: bool,
     pub cancel: Arc<AtomicBool>,
     pub progress_bits: Arc<AtomicU32>,
     pub rx: mpsc::Receiver<Result<(ImportOutput, Vec<String>), ImportError>>,
@@ -293,6 +294,16 @@ pub(crate) fn validate_mkv_separate_selection(
     Ok(())
 }
 
+/// Only a user-selected multi-track merge is an edit. Both ordinary single-track Open and
+/// explicit separate-track opening otherwise produce new documents, even if extraction uses
+/// the same Merged output representation.
+pub(crate) fn merge_selection_is_edit(selected: &[u64], mode: MultiTrackMode) -> bool {
+    mode == MultiTrackMode::MergeSeparateStyles
+        && selected
+            .first()
+            .is_some_and(|first| selected[1..].iter().any(|n| n != first))
+}
+
 /// Starts a non-blocking cancellable MKV track import worker for `mkv/import` (`#50` & `#53`).
 pub fn start_mkv_import_job(app: &mut EditorApp) -> Result<(), AppError> {
     let mkv_path = app
@@ -315,6 +326,7 @@ pub fn start_mkv_import_job(app: &mut EditorApp) -> Result<(), AppError> {
     }
 
     validate_mkv_separate_selection(app, &selected, mode)?;
+    let merge_is_edit = merge_selection_is_edit(&selected, mode);
 
     if let Some(mut old) = app.transport.mkv_import_job.take() {
         old.cancel.store(true, Ordering::Relaxed);
@@ -366,6 +378,7 @@ pub fn start_mkv_import_job(app: &mut EditorApp) -> Result<(), AppError> {
         doc_instance_id,
         path: mkv_path,
         record_recent: app.mkv_picker_records_recent,
+        merge_is_edit,
         cancel,
         progress_bits,
         rx,
@@ -424,6 +437,18 @@ pub(crate) fn apply_imported_mkv_output(
     warnings: &[String],
     record_recent: bool,
 ) -> Result<usize, AppError> {
+    apply_mkv_selection_output(app, mkv_path, out, warnings, record_recent, false)
+}
+
+pub(crate) fn apply_mkv_selection_output(
+    app: &mut EditorApp,
+    mkv_path: &Path,
+    out: ImportOutput,
+    warnings: &[String],
+    record_recent: bool,
+    merge_is_edit: bool,
+) -> Result<usize, AppError> {
+    let merge_is_edit = merge_is_edit && matches!(&out, ImportOutput::Merged(_));
     // Defend the apply boundary as well: no partial document installation, even if a
     // caller supplies ready-made output without going through either host import route.
     if matches!(&out, ImportOutput::Separate(tracks) if tracks.len() > MAX_SEPARATE_TRACKS) {
@@ -465,26 +490,48 @@ pub(crate) fn apply_imported_mkv_output(
     app.shell
         .editbox
         .rollback_font_dialog_on(&mut app.shell.doc);
-    app.clear_second_subtitle_state();
     let imported_lines = primary_script.events().count();
-    app.shell
-        .install_doc(DocumentController::new(primary_script));
-    app.on_new_subtitle_doc_loaded();
-    app.transport.invalidate();
-    app.visual_drag.invalidate();
-    app.shell.video.overlay.pending_events.clear();
-    app.spell_sync.reset_keys();
-    app.close_confirmed = false;
-    app.stage1_tracker.reset_lines();
-    app.pending_reconcile = None;
-    app.pending_post_open = None;
-    app.current_path = None;
     let stem = mkv_path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("mkv_subtitles");
-    app.shell.script_name = format!("{stem}.ass");
-    app.acquire_session_lock_inner(false);
+    if merge_is_edit {
+        let description = app
+            .shell
+            .catalog
+            .get("mkv-import-merge")
+            .unwrap_or("Merge selected tracks into one script");
+        app.shell
+            .doc
+            .replace_script_as_import(
+                primary_script,
+                description,
+                &app.shell.script_name,
+                app.current_path.as_deref(),
+                format!("{stem}.ass"),
+            )
+            .map_err(|e| AppError::Document(e.to_string()))?;
+        if crate::second_sub_bridge::edit_target_is_second(app) {
+            app.set_second_subtitle_edit_target(second_sub::EditTarget::Main);
+        }
+        activate_mkv_history_side(app);
+    } else {
+        app.clear_second_subtitle_state();
+        app.shell
+            .install_doc(DocumentController::new(primary_script));
+        app.on_new_subtitle_doc_loaded();
+        app.transport.invalidate();
+        app.visual_drag.invalidate();
+        app.shell.video.overlay.pending_events.clear();
+        app.spell_sync.reset_keys();
+        app.close_confirmed = false;
+        app.stage1_tracker.reset_lines();
+        app.pending_reconcile = None;
+        app.pending_post_open = None;
+        app.current_path = None;
+        app.shell.script_name = format!("{stem}.ass");
+        app.acquire_session_lock_inner(false);
+    }
     app.sync_ui_from_doc();
     app.shell.file_menu.autosave_dir = Some(app.autosave_cfg.autosave_dir.clone());
 
@@ -534,6 +581,26 @@ pub(crate) fn apply_imported_mkv_output(
     }
 
     Ok(imported_lines)
+}
+
+/// Updates the host after the active side of an undoable import changes. The document and its
+/// earlier history stay installed; only the current disk/GUI identity and stale jobs change.
+pub(crate) fn activate_mkv_history_side(app: &mut EditorApp) {
+    let Some((title, path)) = app.shell.doc.imported_script_identity() else {
+        debug_assert!(false, "an MKV history swap must have a file identity");
+        return;
+    };
+    title.clone_into(&mut app.shell.script_name);
+    app.current_path = path.map(Path::to_path_buf);
+    app.on_new_subtitle_doc_loaded();
+    app.transport.invalidate();
+    app.visual_drag.invalidate();
+    app.shell.video.overlay.pending_events.clear();
+    app.spell_sync.reset_keys();
+    app.close_confirmed = false;
+    app.pending_reconcile = None;
+    app.pending_post_open = None;
+    app.acquire_session_lock_inner(false);
 }
 
 /// Polls active background MKV scan, preview, and import jobs without blocking the UI thread.
@@ -751,6 +818,7 @@ fn poll_import_job(app: &mut EditorApp) {
         Ok(res) => {
             let path = job.path.clone();
             let record_recent = job.record_recent;
+            let merge_is_edit = job.merge_is_edit;
             if let Some(mut done_job) = app.transport.mkv_import_job.take() {
                 retire_handle(app, done_job.handle.take());
             }
@@ -770,9 +838,14 @@ fn poll_import_job(app: &mut EditorApp) {
             }
             match res {
                 Ok((out, warnings)) => {
-                    if let Err(err) =
-                        apply_imported_mkv_output(app, &path, out, &warnings, record_recent)
-                    {
+                    if let Err(err) = apply_mkv_selection_output(
+                        app,
+                        &path,
+                        out,
+                        &warnings,
+                        record_recent,
+                        merge_is_edit,
+                    ) {
                         app.notify_error(format!("mkv/import: {err}"));
                     }
                     app.transport.invalidate();
