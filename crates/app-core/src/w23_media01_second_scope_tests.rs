@@ -352,7 +352,7 @@ fn w23_main_recovery_keeps_dirty_second_and_its_editbox_cache_and_autosave() {
             .next()
             .expect("recover Main row")
             .text(),
-        "Restored from the fake snapshot"
+        r"{\pos(200,240)}Restored from the fake snapshot"
     );
     assert!(app.autosave_jobs[&main_job].cancelled);
     assert_eq!(app.shell.last_autosave_ns, 0);
