@@ -703,6 +703,7 @@ fn map_write_subtitle_error(
     dest: &Path,
     microdvd_fps: Option<f64>,
     err: &SubtitleFormatError,
+    save_lock: &mut crate::LockedSaveDestination,
 ) -> AppError {
     match err {
         SubtitleFormatError::UnmappableCharacters { encoding } => {
@@ -714,6 +715,7 @@ fn map_write_subtitle_error(
                 ass_core::serialize_ass(app.shell.doc.script())
             };
             app.pending_lossy_microdvd_fps = microdvd_fps;
+            app.pending_save_destination = save_lock.observation.take();
             let message = app.open_lossy_encoding_prompt(target, dest, encoding, &preview_text);
             AppError::UnmappableEncoding {
                 encoding: encoding.clone(),
@@ -760,7 +762,7 @@ pub fn save_subtitle_any_format_for(
         encoding: norm_enc.to_owned(),
         microdvd_fps: microdvd_fps.unwrap_or(23.976),
     };
-    let (_save_guard, second_path_changed) = app.lock_save_destination(dest, is_second)?;
+    let mut save_lock = app.lock_save_destination(dest, is_second)?;
     let mut autobackup_err: Option<String> = None;
     if app.shell.applied_settings().autosave.backup_enabled
         && fs::symlink_metadata(dest).is_ok_and(|m| m.is_file())
@@ -801,6 +803,7 @@ pub fn save_subtitle_any_format_for(
                 dest,
                 microdvd_fps,
                 &e,
+                &mut save_lock,
             )
         })?
     } else {
@@ -822,20 +825,23 @@ pub fn save_subtitle_any_format_for(
                 dest,
                 microdvd_fps,
                 &e,
+                &mut save_lock,
             )
         })?;
         (written, bom)
     };
-    if let Err(e) = autosave::write_atomic(dest, &bytes) {
+    if let Err(e) = autosave::write_atomic_with_publication(dest, &bytes, save_lock.publication) {
         if let Some(msg) = autobackup_err {
             app.push_log_line(format!("ERROR {msg}"));
         }
-        return Err(AppError::Autosave(e.to_string()));
+        return Err(app.manual_atomic_save_error(dest, &e));
     }
     if let Some(msg) = autobackup_err {
         app.notify_error(msg);
     }
     let stamp = Some(DiskStamp::from_bytes(&fs::metadata(dest)?, bytes));
+    let second_path_changed = save_lock.path_changed;
+    drop(save_lock);
     if fmt == SubtitleFormat::Ass {
         if is_second {
             if let Some(ref mut sec) = app.second_sub {
@@ -851,7 +857,7 @@ pub fn save_subtitle_any_format_for(
             if let Some(name) = dest.file_name().and_then(|s| s.to_str()) {
                 name.clone_into(&mut app.shell.script_name);
             }
-            app.acquire_session_lock_for_current_doc();
+            app.acquire_session_lock_after_manual_save(true);
         }
     } else if is_second
         && let Some(sec_fmt) = match fmt {
@@ -874,6 +880,7 @@ pub fn save_subtitle_any_format_for(
 /// `.sub` and shows the localized non-ASS loss notice (unless suppressed) before writing.
 /// Secondary `WebVTT` destinations require a separate, non-suppressible decision.
 pub fn save_as_interactive(app: &mut EditorApp, is_second: bool) -> Result<bool, AppError> {
+    app.pending_save_destination = None;
     let suggested = if is_second {
         app.second_sub
             .as_ref()
@@ -921,6 +928,7 @@ pub fn save_as_interactive(app: &mut EditorApp, is_second: bool) -> Result<bool,
     if is_second && fmt == SubtitleFormat::WebVtt {
         return prompt_second_vtt_save(app, dest);
     }
+    app.remember_save_destination(&dest, is_second)?;
     if fmt == SubtitleFormat::Ass {
         if is_second {
             app.save_second_subtitle_as(&dest)?;
@@ -1896,10 +1904,9 @@ pub(crate) fn prompt_second_vtt_save(app: &mut EditorApp, dest: PathBuf) -> Resu
             app.shell.catalog.get(key).unwrap_or(key).to_owned(),
         ));
     };
-    app.shell.file_menu.modal = Some(FileModal::SecondVttSave {
-        dest,
-        doc_id: sec.doc.instance_id(),
-    });
+    let doc_id = sec.doc.instance_id();
+    app.remember_save_destination(&dest, true)?;
+    app.shell.file_menu.modal = Some(FileModal::SecondVttSave { dest, doc_id });
     Ok(false)
 }
 
@@ -1911,6 +1918,7 @@ fn finish_second_vtt_choice(
     choice: SecondVttChoice,
 ) -> Result<(), AppError> {
     let cancel = |app: &mut EditorApp| {
+        app.pending_save_destination = None;
         app.pending_non_ass_continuation = None;
         app.shell.file_menu.pending_unsaved_action = None;
     };
@@ -1956,6 +1964,10 @@ fn finish_second_vtt_choice(
         return Err(AppError::Document(
             app.shell.catalog.get(key).unwrap_or(key).to_owned(),
         ));
+    }
+    if let Err(err) = app.remember_save_destination(&output, true) {
+        cancel(app);
+        return Err(err);
     }
     finish_non_ass_save_and_continue(app, ctx, &output, "UTF-8", true, None, false)
 }
@@ -2530,6 +2542,71 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("second") && !out.contains("hour"), "{out}");
+    }
+
+    #[test]
+    fn w23_core01_save_as_notice_cannot_overwrite_a_changed_destination() {
+        struct SaveFixture(std::path::PathBuf);
+        impl crate::media::FileDialogs for SaveFixture {
+            fn pick_file(&mut self, _kind: crate::media::PickKind) -> Option<std::path::PathBuf> {
+                None
+            }
+            fn pick_save(&mut self, _name: &str) -> Option<std::path::PathBuf> {
+                Some(self.0.clone())
+            }
+        }
+        let fixture = tempfile::tempdir().expect("QA fixture");
+        let dest = fixture.path().join("notice.srt");
+        fs::write(&dest, b"version A").expect("original destination");
+        let modified = fs::metadata(&dest)
+            .expect("metadata")
+            .modified()
+            .expect("mtime");
+        let mut app = microdvd_app(None);
+        app.shell.settings.paths.autosave_dir = fixture
+            .path()
+            .join("autosave")
+            .to_string_lossy()
+            .into_owned();
+        app.apply_settings_to_shell();
+        app.shell
+            .doc
+            .amend_text(0, "dirty", "keep this draft")
+            .expect("edit");
+        app.shell.file_menu.suppress_non_ass_save_notice = false;
+        app.file_dialogs = Some(Box::new(SaveFixture(dest.clone())));
+        assert!(!save_as_interactive(&mut app, false).expect("Save As prompt"));
+        let Some(ui_shell::file_menu_state::FileModal::NonAssSaveNotice(request)) =
+            app.shell.file_menu.modal.take()
+        else {
+            panic!("expected existing non-ASS format confirmation");
+        };
+
+        fs::write(&dest, b"version B").expect("another window publishes before confirmation");
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&dest)
+            .expect("target")
+            .set_modified(modified)
+            .expect("restore identical mtime");
+        app.shell.file_menu.confirmed_non_ass_save = Some(request);
+        let failure = run_file_menu_host_command(
+            &mut app,
+            "file/non_ass_save_confirmed",
+            &egui::Context::default(),
+        )
+        .expect_err("confirmation belongs to the version observed at picker return");
+        let changed = app
+            .shell
+            .catalog
+            .get("save-document-changed")
+            .expect("localized conflict");
+        assert!(failure.to_string().contains(changed), "{failure}");
+        assert_eq!(
+            fs::read(&dest).expect("preserved destination"),
+            b"version B"
+        );
+        assert!(app.shell.doc.is_dirty());
     }
 
     #[test]

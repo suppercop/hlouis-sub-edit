@@ -42,6 +42,7 @@ pub(crate) const fn toolbar_atlas_slot(icon: ToolbarIcon, hide_overrides_mode: u
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(clippy::struct_excessive_bools)]
 pub(crate) struct ToolbarContextFlags {
+    pub(crate) can_save: bool,
     pub(crate) can_undo: bool,
     pub(crate) can_redo: bool,
     pub(crate) has_video: bool,
@@ -56,6 +57,9 @@ impl ToolbarContextFlags {
     #[inline]
     pub(crate) const fn disabled_and_active_masks(self) -> (u32, u32) {
         let mut disabled = 0u32;
+        if !self.can_save {
+            disabled |= 1 << ToolbarIcon::SaveSubtitles as u32;
+        }
         if !self.has_video {
             disabled |= (1 << ToolbarIcon::JumpTo as u32)
                 | (1 << ToolbarIcon::SaveSnapshot as u32)

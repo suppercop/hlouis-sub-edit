@@ -2689,15 +2689,8 @@ impl EditorApp {
                     self.transport.invalidate();
                 }
             }
-            "subtitle/save" => {
-                if crate::second_sub_bridge::edit_target_is_second(self) {
-                    let _ = self.save_second_subtitle_or_save_as()?;
-                } else if self.current_path.is_some() {
-                    self.save()?;
-                } else {
-                    self.run_host_command("subtitle/save/as", ctx, clock)?;
-                }
-            }
+            "subtitle/save" if !self.shell.can_save_subtitles() => {}
+            "subtitle/save" => self.dispatch_save_subtitles()?,
             "subtitle/save/as" => {
                 let is_second = crate::second_sub_bridge::edit_target_is_second(self);
                 let _ = crate::file_menu::save_as_interactive(self, is_second)?;
@@ -5714,6 +5707,73 @@ mod debounce_tests {
         assert_eq!(opened.lock().unwrap()[1], ("secondary.mka".into(), 3, 217));
         assert_eq!(app.shell.audio_tracks.len(), 2);
         assert_eq!(app.audio_path.as_deref(), Some(Path::new("secondary.mka")));
+    }
+
+    #[test]
+    fn w23_core01_host_save_on_clean_untitled_does_not_open_save_as() {
+        struct FixturePicker(std::path::PathBuf);
+        impl crate::media::FileDialogs for FixturePicker {
+            fn pick_file(&mut self, _kind: crate::media::PickKind) -> Option<std::path::PathBuf> {
+                None
+            }
+            fn pick_save(&mut self, _name: &str) -> Option<std::path::PathBuf> {
+                Some(self.0.clone())
+            }
+        }
+        let dir = tempfile::tempdir().expect("QA fixture");
+        let target = dir.path().join("must-not-save.ass");
+        let mut app = EditorApp::new_without_demo_media(build_demo_script(1));
+        app.file_dialogs = Some(Box::new(FixturePicker(target.clone())));
+        assert!(!app.shell.can_save_subtitles());
+        app.run_host_command(
+            "subtitle/save",
+            &egui::Context::default(),
+            &ManualClock(AtomicU64::new(0)),
+        )
+        .expect("clean command is a no-op");
+        assert!(!target.exists(), "clean Untitled must not ask to Save As");
+        assert!(app.current_path.is_none());
+    }
+
+    #[test]
+    fn w23_core01_host_save_on_clean_named_does_not_change_bytes_or_mtime() {
+        let dir = tempfile::tempdir().expect("QA fixture");
+        let target = dir.path().join("named.ass");
+        let mut app = EditorApp::new_without_demo_media(build_demo_script(1));
+        app.shell.settings.paths.autosave_dir =
+            dir.path().join("autosaves").to_string_lossy().into_owned();
+        app.apply_settings_to_shell();
+        app.save_as(&target)
+            .expect("write only the original fixture");
+        let original = std::fs::read(&target).expect("read fixture");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&target)
+            .expect("open fixture")
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_hours(472_225))
+            .expect("control mtime");
+        app.open_file(&target)
+            .expect("reload with controlled disk version");
+        app.flush_pending_post_open();
+        let stamp = std::fs::metadata(&target)
+            .expect("named fixture")
+            .modified()
+            .expect("mtime");
+        assert!(!app.shell.can_save_subtitles());
+        app.run_host_command(
+            "subtitle/save",
+            &egui::Context::default(),
+            &ManualClock(AtomicU64::new(0)),
+        )
+        .expect("clean command is a no-op");
+        assert_eq!(std::fs::read(&target).expect("read unchanged"), original);
+        assert_eq!(
+            std::fs::metadata(target)
+                .expect("named fixture")
+                .modified()
+                .expect("mtime"),
+            stamp
+        );
     }
 
     #[test]

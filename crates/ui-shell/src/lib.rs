@@ -4159,6 +4159,7 @@ impl AppShell {
                             )
                         };
                     let flags = ToolbarContextFlags {
+                        can_save: self.can_save_subtitles(),
                         can_undo: tb_can_undo,
                         can_redo: tb_can_redo,
                         has_video: self.has_loaded_video() || self.playback.is_some(),

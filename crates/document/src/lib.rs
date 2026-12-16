@@ -21,7 +21,10 @@ use ass_core::{
     EventTimeChange, KeyValueSection, ParseWarning, ScriptFile, Section, UndoHistory,
     serialize_ass, serialize_ass_bytes,
 };
-use autosave::{AutosaveError, write_atomic_fast, write_atomic_with_durability};
+use autosave::{
+    AtomicPublication, AutosaveError, write_atomic_fast, write_atomic_metadata_with_publication,
+    write_atomic_with_durability,
+};
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fmt;
@@ -200,6 +203,66 @@ impl DiskStamp {
         Ok((bytes, stamp))
     }
 
+    /// Observes the contents (or true absence) of an overwrite destination before preparing a write.
+    ///
+    /// # Errors
+    /// Returns an I/O error if the target is unreadable, is not a regular file, or changes during
+    /// observation. Permission errors and broken links are not equivalent to a missing file.
+    pub fn capture_for_overwrite(path: &Path) -> io::Result<Option<Self>> {
+        let mut file = match fs::File::open(path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return match fs::symlink_metadata(path) {
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+                    Ok(_) => Err(err),
+                    Err(probe) => Err(probe),
+                };
+            }
+            Err(err) => return Err(err),
+        };
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "overwrite destination is not a regular file",
+            ));
+        }
+        let content = if let Ok(len) = usize::try_from(meta.len())
+            && len <= MAX_STAMP_BYTES
+        {
+            let mut bytes = vec![0; len];
+            file.read_exact(&mut bytes)?;
+            DiskContent::Exact(Arc::new(bytes))
+        } else {
+            DiskContent::Fingerprint(Self::read_fingerprint(&mut file, meta.len())?)
+        };
+        let stamp = Self::new(&meta, content);
+        if !stamp.matches_metadata(&fs::metadata(path)?) {
+            return Err(io::Error::other(
+                "overwrite destination changed while being read",
+            ));
+        }
+        Ok(Some(stamp))
+    }
+
+    /// Rechecks the previously observed version or absence with the destination lock held.
+    ///
+    /// # Errors
+    /// Returns I/O errors other than a missing target, which is treated as a version mismatch.
+    pub fn matches_overwrite_path(expected: Option<&Self>, path: &Path) -> io::Result<bool> {
+        match expected {
+            None => match fs::symlink_metadata(path) {
+                Ok(_) => Ok(false),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(true),
+                Err(err) => Err(err),
+            },
+            Some(stamp) => match stamp.matches_path(path) {
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+                result => result,
+            },
+        }
+    }
+
     #[must_use]
     pub fn matches_metadata(&self, meta: &fs::Metadata) -> bool {
         self.len == meta.len() && self.modified == meta.modified().ok()
@@ -232,9 +295,16 @@ impl DiskStamp {
         if !self.matches_metadata(&file.metadata()?) {
             return Ok(false);
         }
+        if Self::read_fingerprint(&mut file, self.len)? != expected {
+            return Ok(false);
+        }
+        // Catch metadata changes at the path while the previous handle was being read.
+        Ok(self.matches_metadata(&fs::metadata(path)?))
+    }
+
+    fn read_fingerprint(file: &mut fs::File, mut remaining: u64) -> io::Result<u64> {
         let mut hash = DISK_HASH.build_hasher();
         let mut buf = vec![0_u8; DISK_CHUNK];
-        let mut remaining = self.len;
         while remaining > 0 {
             let n = usize::try_from(remaining)
                 .unwrap_or(usize::MAX)
@@ -243,11 +313,7 @@ impl DiskStamp {
             hash.write(&buf[..n]);
             remaining -= n as u64;
         }
-        if hash.finish() != expected {
-            return Ok(false);
-        }
-        // Catch metadata changes at the path while the previous handle was being read.
-        Ok(self.matches_metadata(&fs::metadata(path)?))
+        Ok(hash.finish())
     }
 }
 
@@ -1664,8 +1730,33 @@ impl DocumentController {
         has_bom: bool,
         durability_sync: bool,
     ) -> Result<(), DocumentError> {
+        self.save_as_strict_with_publication(
+            dest,
+            encoding,
+            has_bom,
+            durability_sync,
+            AtomicPublication::Replace,
+        )
+    }
+
+    /// Strict Save As with the destination publication policy selected by the caller.
+    pub fn save_as_strict_with_publication(
+        &mut self,
+        dest: &Path,
+        encoding: &str,
+        has_bom: bool,
+        durability_sync: bool,
+        publication: AtomicPublication,
+    ) -> Result<(), DocumentError> {
         let bytes = self.encode_script_strict(encoding, has_bom)?;
-        self.save_encoded_bytes_with_durability(dest, bytes, encoding, has_bom, durability_sync)
+        self.save_encoded_bytes_with_publication(
+            dest,
+            bytes,
+            encoding,
+            has_bom,
+            durability_sync,
+            publication,
+        )
     }
 
     /// Associates an already-decoded script with its backing file.
@@ -1706,14 +1797,31 @@ impl DocumentController {
         has_bom: bool,
         durability_sync: bool,
     ) -> Result<(), DocumentError> {
+        self.save_encoded_bytes_with_publication(
+            dest,
+            bytes,
+            encoding,
+            has_bom,
+            durability_sync,
+            AtomicPublication::Replace,
+        )
+    }
+
+    /// Saves the encoded document and updates its identity only after successful publication.
+    pub fn save_encoded_bytes_with_publication<'a>(
+        &mut self,
+        dest: &Path,
+        bytes: impl Into<Cow<'a, [u8]>>,
+        encoding: &str,
+        has_bom: bool,
+        durability_sync: bool,
+        publication: AtomicPublication,
+    ) -> Result<(), DocumentError> {
         self.settle_amend()?;
         self.undo.break_coalescing();
         let bytes = bytes.into();
-        let meta = if durability_sync {
-            write_atomic_with_durability(dest, &bytes, true)?
-        } else {
-            write_atomic_fast(dest, &bytes)?
-        };
+        let meta =
+            write_atomic_metadata_with_publication(dest, &bytes, durability_sync, publication)?;
         self.path = Some(dest.to_path_buf());
         encoding.clone_into(&mut self.encoding);
         encoding.clone_into(&mut self.detected_encoding);

@@ -9,6 +9,8 @@
 
 pub mod automation_bridge;
 pub mod bench_scenarios;
+#[cfg(all(test, windows))]
+mod core01_publication_tests;
 mod dialogs_exec;
 pub mod dialogs_extra_bridge;
 mod linked_inputs;
@@ -49,7 +51,7 @@ use autosave::{
     discover_recoveries, is_autosave_filename, is_second_sub_autosave_filename,
     untitled_instance_stem, write_atomic,
 };
-use document::{CommitType, DocumentController};
+use document::{CommitType, DiskStamp, DocumentController};
 use edit_ops::{
     SortKey, build_inserted_event, copy_lines, cut_lines, delete_selected,
     duplicate_selected_with_active, insert_after, insert_before, paste_lines_nonempty, stable_sort,
@@ -365,11 +367,33 @@ pub struct EditorApp {
     /// Commit the opt-out only if this pending UTF-8 retry writes successfully.
     pub(crate) pending_lossy_non_ass_opt_out: bool,
     pub(crate) pending_non_ass_continuation: Option<LossySaveContinuation>,
+    pending_save_destination: Option<SaveDestinationObservation>,
     /// Drop waiting for the unsaved-changes prompt (nothing in it has been opened yet).
     pub(crate) pending_drop_batch: Option<DropBatch>,
     /// Mode B was forced by a recovered second subtitle instead of being chosen by the user.
     pub(crate) second_sub_editable_by_recovery: bool,
     kara_templater_job: Option<KaraTemplaterJob>,
+}
+
+struct SaveDestinationObservation {
+    path: PathBuf,
+    second: bool,
+    document_id: Option<u64>,
+    previous: Option<DiskStamp>,
+}
+
+struct LockedSaveDestination {
+    _guard: autosave::SaveLockGuard,
+    path_changed: bool,
+    observation: Option<SaveDestinationObservation>,
+    publication: autosave::AtomicPublication,
+}
+
+#[derive(Clone, Copy)]
+enum RecoveryErrorDisplay {
+    Normal,
+    AfterManualSave,
+    LogOnly,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -694,13 +718,18 @@ fn sync_folds_to_grid_if_extradata(shell: &mut ui_shell::AppShell) {
 }
 
 impl EditorApp {
+    fn new_hosted_shell(script: ScriptFile) -> AppShell {
+        let mut shell = AppShell::new(script);
+        shell.hosted_by_app_core = true;
+        shell
+    }
+
     /// Creates a new editor session initialized with `script` and built-in dummy video + synthetic
     /// WAV audio providers.
     #[allow(clippy::too_many_lines)]
     #[must_use]
     pub fn new(script: ScriptFile) -> Self {
-        let mut shell = AppShell::new(script);
-        shell.hosted_by_app_core = true;
+        let mut shell = Self::new_hosted_shell(script);
         let dummy_video = DummyVideoProvider::new(320, 180, 24_000, 120);
         shell.attach_video(
             dummy_video.timecodes().clone(),
@@ -809,6 +838,7 @@ impl EditorApp {
             pending_lossy_microdvd_fps: None,
             pending_lossy_non_ass_opt_out: false,
             pending_non_ass_continuation: None,
+            pending_save_destination: None,
             pending_drop_batch: None,
             second_sub_editable_by_recovery: false,
             kara_templater_job: None,
@@ -826,8 +856,7 @@ impl EditorApp {
     /// synthetic PCM audio that is immediately detached).
     #[must_use]
     pub fn new_without_demo_media(script: ScriptFile) -> Self {
-        let mut shell = AppShell::new(script);
-        shell.hosted_by_app_core = true;
+        let mut shell = Self::new_hosted_shell(script);
         let fonts: Box<dyn FontProvider> = Box::new(BasicFontProvider::default());
         shell.available_fonts = fonts.available_fonts();
         let autosave_cfg = resolve_autosave_config(&shell.settings);
@@ -921,6 +950,7 @@ impl EditorApp {
             pending_lossy_microdvd_fps: None,
             pending_lossy_non_ass_opt_out: false,
             pending_non_ass_continuation: None,
+            pending_save_destination: None,
             pending_drop_batch: None,
             second_sub_editable_by_recovery: false,
             kara_templater_job: None,
@@ -1374,50 +1404,130 @@ impl EditorApp {
         self.save_as_with_encoding(dest, &enc, has_bom)
     }
 
-    /// All save paths must check the version under the same lock held through publication.
-    /// A different Save As destination is intentional and has no prior version to compare.
-    fn lock_save_destination(
+    fn manual_save_error(&self, dest: &Path, error: &impl std::fmt::Display) -> AppError {
+        let path = dest.display().to_string();
+        let detail = error.to_string();
+        AppError::Document(self.fmt_msg(
+            "err-write-file",
+            &[("path", &path), ("error", &detail)],
+            &format!("failed to write {path}: {detail}"),
+        ))
+    }
+
+    fn manual_atomic_save_error(&self, dest: &Path, error: &autosave::AutosaveError) -> AppError {
+        if matches!(error, autosave::AutosaveError::DestinationAppeared { .. }) {
+            self.save_conflict()
+        } else {
+            self.manual_save_error(dest, error)
+        }
+    }
+
+    fn save_conflict(&self) -> AppError {
+        let key = "save-document-changed";
+        AppError::Document(self.shell.catalog.get(key).unwrap_or(key).to_owned())
+    }
+
+    fn save_source(&self, second: bool) -> (Option<&Path>, Option<&DocumentController>) {
+        if second {
+            self.second_sub
+                .as_ref()
+                .map_or((None, None), |s| (s.path.as_deref(), Some(&s.doc)))
+        } else {
+            (self.current_path.as_deref(), Some(&self.shell.doc))
+        }
+    }
+
+    fn observe_save_destination(
         &self,
         dest: &Path,
         second: bool,
-    ) -> Result<(autosave::SaveLockGuard, bool), AppError> {
-        let Some(guard) =
-            autosave::SaveLockGuard::try_acquire(&self.autosave_cfg.autosave_dir, dest)
-                .map_err(|e| AppError::Autosave(e.to_string()))?
+        document_id: Option<u64>,
+    ) -> Result<SaveDestinationObservation, AppError> {
+        let previous = DiskStamp::capture_for_overwrite(dest)
+            .map_err(|err| self.manual_save_error(dest, &err))?;
+        Ok(SaveDestinationObservation {
+            path: dest.to_path_buf(),
+            second,
+            document_id,
+            previous,
+        })
+    }
+
+    /// Record the version accepted at picker return, never after a confirmation delay.
+    fn remember_save_destination(&mut self, dest: &Path, second: bool) -> Result<(), AppError> {
+        self.pending_save_destination = None;
+        let (source, doc) = self.save_source(second);
+        if !source.is_some_and(|p| autosave::same_save_destination(p, dest)) {
+            self.pending_save_destination = Some(self.observe_save_destination(
+                dest,
+                second,
+                doc.map(DocumentController::instance_id),
+            )?);
+        }
+        Ok(())
+    }
+
+    /// Reserve one directory entry across profiles; check the loaded document or selected
+    /// destination version with the same lock held until the atomic write publishes it.
+    fn lock_save_destination(
+        &mut self,
+        dest: &Path,
+        second: bool,
+    ) -> Result<LockedSaveDestination, AppError> {
+        let pending = self.pending_save_destination.take();
+        let (source, doc) = self.save_source(second);
+        let path_changed = !source.is_some_and(|p| autosave::same_save_destination(p, dest));
+        let document_id = doc.map(DocumentController::instance_id);
+        let observation = match pending {
+            Some(previous) if previous.path == dest && previous.second == second => {
+                if previous.document_id != document_id {
+                    return Err(self.save_conflict());
+                }
+                Some(previous)
+            }
+            _ if path_changed => Some(self.observe_save_destination(dest, second, document_id)?),
+            _ => None,
+        };
+        let Some(guard) = autosave::SaveLockGuard::try_acquire_destination(dest)
+            .map_err(|err| self.manual_save_error(dest, &err))?
         else {
             let key = "save-document-busy";
             return Err(AppError::Document(
                 self.shell.catalog.get(key).unwrap_or(key).to_owned(),
             ));
         };
-        let current = if second {
-            self.second_sub
-                .as_ref()
-                .and_then(|s| s.path.as_deref().map(|p| (p, &s.doc)))
-        } else {
-            self.current_path.as_deref().map(|p| (p, &self.shell.doc))
-        };
-        let Some((path, doc)) = current else {
-            return Ok((guard, true));
-        };
-        let path_changed = path != dest
-            && autosave::canonical_path_hash(path) != autosave::canonical_path_hash(dest);
-        if path_changed {
-            return Ok((guard, true));
+        if !path_changed {
+            let unchanged = match doc.and_then(DocumentController::disk_stamp) {
+                Some(stamp) => stamp.matches_path(dest)?,
+                // An imported track may have a suggested filename but no version on disk.
+                None => !dest.try_exists()?,
+            };
+            if !unchanged {
+                return Err(self.save_conflict());
+            }
         }
-        let unchanged = match doc.disk_stamp() {
-            Some(stamp) => stamp.matches_path(dest)?,
-            // An imported track can have a suggested filename but no version on disk.
-            // Allow creation, never overwrite an existing file we have not read.
-            None => !dest.try_exists()?,
-        };
-        if !unchanged {
-            let key = "save-document-changed";
-            return Err(AppError::Document(
-                self.shell.catalog.get(key).unwrap_or(key).to_owned(),
-            ));
+        if let Some(ref expected) = observation
+            && !DiskStamp::matches_overwrite_path(expected.previous.as_ref(), dest)
+                .map_err(|err| self.manual_save_error(dest, &err))?
+        {
+            return Err(self.save_conflict());
         }
-        Ok((guard, false))
+        // Both conditions refer to a proven absence: an explicit destination observation or
+        // the already-checked current path of an imported, unstamped document. Publish without
+        // replacing on Windows so lock-free new Export can never be overwritten in this gap.
+        let confirmed_absent = observation
+            .as_ref()
+            .is_some_and(|obs| obs.previous.is_none())
+            || (!path_changed && doc.and_then(DocumentController::disk_stamp).is_none());
+        let publication = autosave::AtomicPublication::from_checked_absence(confirmed_absent);
+        #[cfg(all(test, windows))]
+        core01_publication_tests::after_save_reservation(dest);
+        Ok(LockedSaveDestination {
+            _guard: guard,
+            path_changed,
+            observation,
+            publication,
+        })
     }
 
     pub(crate) fn save_as_with_encoding(
@@ -1429,7 +1539,7 @@ impl EditorApp {
         self.flush_pending_post_open();
         self.commit_pending_editbox_time_if_needed();
         let _ = self.commit_pending_karaoke_if_dirty()?;
-        let (_save_guard, path_changed) = self.lock_save_destination(dest, false)?;
+        let mut save_lock = self.lock_save_destination(dest, false)?;
         self.shell
             .doc
             .flush_amend()
@@ -1441,7 +1551,13 @@ impl EditorApp {
         let rebased_garbage = (self.current_path.as_deref().and_then(Path::parent)
             != dest.parent())
         .then(|| garbage_patch.clone());
-        let payload = self.encode_save_payload(dest, enc, has_bom, garbage_patch)?;
+        let payload = self
+            .encode_save_payload(dest, enc, has_bom, garbage_patch)
+            .inspect_err(|err| {
+                if matches!(err, AppError::UnmappableEncoding { .. }) {
+                    self.pending_save_destination = save_lock.observation.take();
+                }
+            })?;
         let mut autobackup_err: Option<String> = None;
         if self.shell.applied_settings().autosave.backup_enabled
             && std::fs::symlink_metadata(dest).is_ok_and(|m| m.is_file())
@@ -1457,15 +1573,23 @@ impl EditorApp {
             autobackup_err = Some(msg);
         }
         self.cancel_pending_main_autosaves();
-        if let Err(e) = self
-            .shell
-            .doc
-            .save_encoded_bytes_with_durability(dest, payload, enc, has_bom, false)
-        {
+        if let Err(e) = self.shell.doc.save_encoded_bytes_with_publication(
+            dest,
+            payload,
+            enc,
+            has_bom,
+            false,
+            save_lock.publication,
+        ) {
             if let Some(msg) = autobackup_err {
                 self.push_log_line(format!("ERROR {msg}"));
             }
-            return Err(AppError::Document(e.to_string()));
+            return Err(match &e {
+                document::DocumentError::Autosave(error) => {
+                    self.manual_atomic_save_error(dest, error)
+                }
+                _ => self.manual_save_error(dest, &e),
+            });
         }
         if let Some(patch) = rebased_garbage {
             use project::GarbageSectionPatch::{Inserted, Removed, Replaced, Unchanged};
@@ -1499,8 +1623,10 @@ impl EditorApp {
         if let Some(name) = dest.file_name().and_then(|s| s.to_str()) {
             name.clone_into(&mut self.shell.script_name);
         }
+        let path_changed = save_lock.path_changed;
+        drop(save_lock);
         if path_changed || self.session_lock.is_none() {
-            self.acquire_session_lock_inner(false);
+            self.acquire_session_lock_after_manual_save(false);
         }
         Ok(())
     }
@@ -1760,6 +1886,16 @@ impl EditorApp {
                 f(Some((&secs, false)))
             }
         }
+    }
+
+    /// The File menu, toolbar and Save shortcut all dispatch the same operation.
+    fn dispatch_save_subtitles(&mut self) -> Result<(), AppError> {
+        if second_sub_bridge::edit_target_is_second(self) {
+            let _ = self.save_second_subtitle_or_save_as()?;
+        } else {
+            let _ = self.save_or_save_as()?;
+        }
+        Ok(())
     }
 
     /// Saves to `current_path`, or opens the Save As file dialog for an untitled script.
@@ -2022,6 +2158,7 @@ impl EditorApp {
         self.pending_lossy_microdvd_fps = None;
         self.pending_lossy_non_ass_opt_out = false;
         self.pending_non_ass_continuation = None;
+        self.pending_save_destination = None;
         self.shell.dialogs.lossy_encoding_prompt.clear();
         automation_bridge::cancel_running_macro(self);
         self.cancel_kara_templater_job();
@@ -2293,6 +2430,40 @@ impl EditorApp {
     }
 
     pub(crate) fn acquire_session_lock_inner(&mut self, check_recovery: bool) {
+        self.acquire_session_lock_with_display(check_recovery, RecoveryErrorDisplay::Normal);
+    }
+
+    pub(crate) fn acquire_session_lock_after_manual_save(&mut self, check_recovery: bool) {
+        self.acquire_session_lock_with_display(
+            check_recovery,
+            RecoveryErrorDisplay::AfterManualSave,
+        );
+    }
+
+    pub(crate) fn notify_saved_recovery_warning(&mut self, reason: &str) {
+        let message = self.fmt_msg(
+            "warn-save-recovery-update-failed",
+            &[("reason", reason)],
+            &format!("File saved. Couldn't update autosave recovery information: {reason}"),
+        );
+        self.shell.status_message.clone_from(&message);
+        self.push_log_line(format!("WARN {message}"));
+        self.notice = Some(message);
+    }
+
+    fn report_recovery_failure(&mut self, display: RecoveryErrorDisplay, reason: String) {
+        match display {
+            RecoveryErrorDisplay::Normal => self.notify_error(reason),
+            RecoveryErrorDisplay::AfterManualSave => self.notify_saved_recovery_warning(&reason),
+            RecoveryErrorDisplay::LogOnly => self.push_log_line(format!("WARN {reason}")),
+        }
+    }
+
+    fn acquire_session_lock_with_display(
+        &mut self,
+        check_recovery: bool,
+        display: RecoveryErrorDisplay,
+    ) {
         self.release_session_lock();
         let fallback = Path::new(&self.shell.script_name)
             .file_stem()
@@ -2305,9 +2476,14 @@ impl EditorApp {
         ) {
             Ok(acquired) => acquired,
             Err(err) => {
-                self.notify_error(err.to_string());
+                self.report_recovery_failure(display, err.to_string());
                 if check_recovery {
-                    self.check_crash_recovery();
+                    // Preserve the post-save warning while logging failures from the scan.
+                    let scan_display = match display {
+                        RecoveryErrorDisplay::AfterManualSave => RecoveryErrorDisplay::LogOnly,
+                        other => other,
+                    };
+                    self.check_crash_recovery_with_display(scan_display);
                 }
                 return;
             }
@@ -2334,7 +2510,7 @@ impl EditorApp {
         }
         self.session_lock = Some(lock);
         if check_recovery && should_check_recovery {
-            self.check_crash_recovery();
+            self.check_crash_recovery_with_display(display);
         }
     }
 
@@ -2790,6 +2966,10 @@ impl EditorApp {
     /// `*-CRASH-RECOVERY.ass` panic dumps, `H02-01`) and opens the Crash Recovery dialog if
     /// any are found.
     pub fn check_crash_recovery(&mut self) -> usize {
+        self.check_crash_recovery_with_display(RecoveryErrorDisplay::Normal)
+    }
+
+    fn check_crash_recovery_with_display(&mut self, display: RecoveryErrorDisplay) -> usize {
         let stem = Path::new(&self.shell.script_name)
             .file_stem()
             .and_then(|s| s.to_str())
@@ -2799,7 +2979,7 @@ impl EditorApp {
             Ok(index) => index,
             Err(err) => {
                 self.sync_recovery_dialog_list();
-                self.notify_error(format!("Crash recovery scan failed: {err}"));
+                self.report_recovery_failure(display, format!("Crash recovery scan failed: {err}"));
                 return 0;
             }
         };
@@ -2818,7 +2998,7 @@ impl EditorApp {
                 }
             }
             Err(err) => {
-                self.notify_error(format!("Crash recovery scan failed: {err}"));
+                self.report_recovery_failure(display, format!("Crash recovery scan failed: {err}"));
             }
         }
         let mut seen: HashSet<PathBuf> = self
@@ -2835,11 +3015,14 @@ impl EditorApp {
                 }
             }
             Err(err) => {
-                self.notify_error(format!("Second subtitle crash recovery scan failed: {err}"));
+                self.report_recovery_failure(
+                    display,
+                    format!("Second subtitle crash recovery scan failed: {err}"),
+                );
             }
         }
 
-        self.append_orphan_recovery_candidates(&mut seen, &mut locks);
+        self.append_orphan_recovery_candidates(&mut seen, &mut locks, display);
         self.sync_recovery_dialog_list();
         self.shell.dialogs.recovery_status = None;
         if !self.recovery_candidates.is_empty() {
@@ -2852,6 +3035,7 @@ impl EditorApp {
         &mut self,
         seen: &mut HashSet<PathBuf>,
         locks: &mut autosave::RecoveryLockIndex,
+        display: RecoveryErrorDisplay,
     ) {
         let sentinel = recovery::SessionSentinel::new(&self.autosave_cfg.autosave_dir);
         let unclean_session = self
@@ -2887,7 +3071,9 @@ impl EditorApp {
                     }
                 }
             }
-            Err(err) => self.notify_error(format!("Crash recovery scan failed: {err}")),
+            Err(err) => {
+                self.report_recovery_failure(display, format!("Crash recovery scan failed: {err}"));
+            }
         }
     }
 
@@ -3294,14 +3480,17 @@ impl EditorApp {
     /// triggers them.
     fn clear_cancelled_continuations(&mut self) {
         let menu = &mut self.shell.file_menu;
-        if self.pending_non_ass_continuation.is_some()
-            && menu.modal.is_none()
+        let no_file_confirmation = menu.modal.is_none()
             && menu.confirmed_microdvd.is_none()
             && menu.confirmed_non_ass_save.is_none()
-            && menu.confirmed_second_vtt.is_none()
-        {
-            self.pending_non_ass_continuation = None;
-            menu.pending_unsaved_action = None;
+            && menu.confirmed_second_vtt.is_none();
+        if no_file_confirmation {
+            if self.pending_non_ass_continuation.take().is_some() {
+                menu.pending_unsaved_action = None;
+            }
+            if self.shell.dialogs.open != Some(ActiveDialog::LossyEncodingPrompt) {
+                self.pending_save_destination = None;
+            }
         }
         if self.pending_drop_batch.is_some()
             && menu.pending_unsaved_action.is_none()
@@ -4290,13 +4479,7 @@ impl EditorApp {
 
         match cmd_id {
             "subtitle/new" => self.new_script(),
-            "subtitle/save" => {
-                if second_sub_bridge::edit_target_is_second(self) {
-                    let _ = self.save_second_subtitle_or_save_as()?;
-                } else {
-                    let _ = self.save_or_save_as()?;
-                }
-            }
+            "subtitle/save" => self.dispatch_save_subtitles()?,
             "edit/undo" => {
                 self.cancel_active_visual_drag();
                 if second_sub_bridge::edit_target_is_second(self)
@@ -8472,6 +8655,7 @@ impl EditorApp {
                 self.pending_lossy_microdvd_fps = None;
                 self.pending_lossy_non_ass_opt_out = false;
                 self.pending_non_ass_continuation = None;
+                self.pending_save_destination = None;
                 self.shell.file_menu.pending_unsaved_action = None;
                 self.pending_second_sub_action = None;
                 self.close_prompt_open = false;
@@ -8490,6 +8674,7 @@ impl EditorApp {
                     self.last_open_dialog = None;
                 }
                 let Some(dest) = prompt.dest_path else {
+                    self.pending_save_destination = None;
                     self.shell.file_menu.pending_unsaved_action = None;
                     return Ok(true);
                 };
@@ -12453,6 +12638,43 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
     }
 
     #[test]
+    fn w23_core01_second_vtt_confirmation_preserves_a_newer_destination() {
+        use ui_shell::file_menu_state::{FileModal, SecondVttChoice};
+
+        let fixture = tempfile::tempdir().expect("isolated fixture");
+        let (mut app, source) = dirty_second_vtt(fixture.path());
+        let dest = fixture.path().join("existing.vtt");
+        fs::write(&dest, b"prior destination").expect("old bytes");
+        app.file_dialogs = Some(Box::new(W19SaveDialogs(VecDeque::from([dest.clone()]))));
+        assert!(!file_menu::save_as_interactive(&mut app, true).expect("review VTT first"));
+        let Some(FileModal::SecondVttSave {
+            doc_id,
+            dest: chosen,
+        }) = app.shell.file_menu.modal.take()
+        else {
+            panic!("expected the VTT review dialog");
+        };
+        assert_eq!(chosen, dest);
+        fs::write(&dest, b"newer destination").expect("another writer finishes during review");
+        app.shell.file_menu.confirmed_second_vtt =
+            Some((doc_id, chosen, SecondVttChoice::WriteVtt));
+        let err = file_menu::run_file_menu_host_command(
+            &mut app,
+            "file/non_ass_save_confirmed",
+            &egui::Context::default(),
+        )
+        .expect_err("old confirmation cannot overwrite the newer destination");
+        let label = app
+            .shell
+            .catalog
+            .get("save-document-changed")
+            .expect("localized message");
+        assert!(err.to_string().contains(label), "{err}");
+        assert_eq!(fs::read(&dest).expect("destination"), b"newer destination");
+        assert_unsaved_vtt(&app, &source);
+    }
+
+    #[test]
     fn second_vtt_close_second_then_save_must_not_discard_the_source() {
         let dir = tempfile::tempdir().unwrap();
         let (mut app, path) = dirty_second_vtt(dir.path());
@@ -12946,6 +13168,35 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
             app.close_confirmed,
             "both files are saved, so the exit must go on without another Save As"
         );
+    }
+
+    #[test]
+    fn w23_core01_utf8_retry_does_not_replace_a_new_destination_created_while_waiting() {
+        let fixture = tempfile::tempdir().expect("isolated fixture");
+        let mut app = w19_app(fixture.path());
+        w19_make_dirty(&mut app, "Keep this \u{1f642} draft");
+        app.shell.doc.set_encoding_metadata("Shift-JIS", false);
+        let dest = fixture.path().join("selected.ass");
+        assert!(matches!(
+            app.save_as(&dest),
+            Err(AppError::UnmappableEncoding { .. })
+        ));
+        assert!(!dest.exists());
+        fs::write(&dest, b"new destination from another window").expect("publish other version");
+        let err = app
+            .execute_command("dialog/lossy_encoding/save_utf8")
+            .expect_err("a UTF-8 retry must keep the original destination observation");
+        let label = app
+            .shell
+            .catalog
+            .get("save-document-changed")
+            .expect("localized message");
+        assert!(err.to_string().contains(label), "{err}");
+        assert_eq!(
+            fs::read(&dest).expect("destination"),
+            b"new destination from another window"
+        );
+        assert!(app.shell.doc.is_dirty());
     }
 
     #[test]

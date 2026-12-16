@@ -1,18 +1,45 @@
 use std::io;
 use std::os::windows::ffi::OsStrExt as _;
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
-use std::path::Path;
+use std::path::{Component, Path, Prefix};
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FILETIME, STILL_ACTIVE, SYSTEMTIME,
+    ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_INVALID_PARAMETER,
+    FILETIME, STILL_ACTIVE, SYSTEMTIME,
 };
 use windows_sys::Win32::Globalization::GetACP;
 use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx, MoveFileExW,
     REPLACEFILE_IGNORE_ACL_ERRORS, REPLACEFILE_IGNORE_MERGE_ERRORS, ReplaceFileW,
 };
 use windows_sys::Win32::System::Threading::{
     GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+
+/// Returns the unique volume and full 128-bit file ID for an already opened target.
+pub(crate) fn export_file_identity(file: &std::fs::File) -> io::Result<(u64, [u8; 16])> {
+    let mut info = FILE_ID_INFO::default();
+    let size = u32::try_from(std::mem::size_of::<FILE_ID_INFO>()).map_err(io::Error::other)?;
+    // SAFETY: the file handle stays owned by the caller and info is writable for the stated size.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            (&raw mut info).cast(),
+            size,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if info.VolumeSerialNumber == 0 || info.FileId.Identifier == [0; 16] {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "destination file identity is unavailable",
+        ));
+    }
+    Ok((info.VolumeSerialNumber, info.FileId.Identifier))
+}
 
 /// Read the Windows creation time only while the specified process is live.
 pub(crate) fn live_start_time(pid: u32) -> io::Result<Option<u64>> {
@@ -123,6 +150,58 @@ fn encode_wide_null(path: &Path) -> io::Result<Vec<u16>> {
     }
     wide.push(0);
     Ok(wide)
+}
+
+fn encode_move_path(path: &Path) -> io::Result<Vec<u16>> {
+    let wide = encode_wide_null(path)?;
+    let verbatim = |p: &Path| matches!(p.components().next(), Some(Component::Prefix(prefix)) if prefix.kind().is_verbatim());
+    // Common File picker paths are already absolute and below the native path limit.
+    if verbatim(path) || (path.is_absolute() && wide.len() <= 260) {
+        return Ok(wide);
+    }
+    // Resolve relative/DOS syntax with Win32's normal path rules before using a long prefix.
+    let full = std::path::absolute(path)?;
+    let wide = encode_wide_null(&full)?;
+    if verbatim(&full) || wide.len() <= 260 {
+        return Ok(wide);
+    }
+    match full.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(_) => Ok(r"\\?\".encode_utf16().chain(wide).collect()),
+            Prefix::UNC(..) => Ok(r"\\?\UNC\"
+                .encode_utf16()
+                .chain(wide.into_iter().skip(2))
+                .collect()),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unsupported long path prefix",
+            )),
+        },
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected an absolute move path",
+        )),
+    }
+}
+
+pub(crate) fn is_destination_already_present(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::AlreadyExists
+        || matches!(
+            error.raw_os_error().map(i32::cast_unsigned),
+            Some(ERROR_FILE_EXISTS | ERROR_ALREADY_EXISTS)
+        )
+}
+
+pub(crate) fn rename_no_replace(source: &Path, dest: &Path) -> io::Result<()> {
+    let source = encode_move_path(source)?;
+    let dest = encode_move_path(dest)?;
+    // SAFETY: both UTF-16 buffers are owned, terminated, and live until the call returns.
+    // No REPLACE_EXISTING and no COPY_ALLOWED: one same-volume rename or an error, no fallback.
+    if unsafe { MoveFileExW(source.as_ptr(), dest.as_ptr(), 0) } == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
 }
 
 /// Atomically replaces an existing `dest` with `replacement` using `ReplaceFileW` when

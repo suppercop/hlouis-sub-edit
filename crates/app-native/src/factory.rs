@@ -399,6 +399,21 @@ impl ui_dialogs_extra::NativeFileDialogHook for NativeDialogBridge {
             d.save_file()
         })
     }
+
+    #[cfg(windows)]
+    fn pick_export_destination(
+        &self,
+        title: &str,
+        suggested_name: Option<&str>,
+        filters: &[(&str, &[&str])],
+    ) -> Result<Option<PathBuf>, String> {
+        let modal = crate::ffi::FileModal::begin(
+            FILE_DIALOG_OWNER_HWND.load(Ordering::Acquire),
+            FILE_DIALOG_SIBLING_HWND.load(Ordering::Acquire),
+        );
+        crate::ffi::pick_save_path_only(modal.owner, title, suggested_name, filters)
+            .map_err(|err| err.to_string())
+    }
 }
 
 fn with_parent_dialog<T>(title: &str, f: impl FnOnce(rfd::FileDialog) -> T) -> T {

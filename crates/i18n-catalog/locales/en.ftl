@@ -2430,3 +2430,11 @@ status-tpp-none = Timing Post-Processor: no lines changed.
 status-uncertain-encoding = Uncertain encoding ({ $encoding }); please confirm encoding.
 status-ycbcr-set = Set YCbCr Matrix to { $matrix }
 tb-main-second-sub-suffix = [Second Subtitles]
+
+dlg-export-overwrite-title = Replace export file?
+dlg-export-overwrite-body = A file already exists at { $path }. Replace it?
+dlg-export-overwrite-replace = Replace
+dlg-export-picker-failed = Could not select an export file: { $error }
+export-destination-changed = Export wasn't written because the destination changed. Choose a different file or export again.
+export-destination-busy = Export wasn't written because another window is writing to this destination. Try again or choose a different file.
+warn-save-recovery-update-failed = File saved. Couldn't update autosave recovery information: { $reason }

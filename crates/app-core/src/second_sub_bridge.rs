@@ -740,6 +740,10 @@ pub(crate) fn discover_second_sub_recoveries_with(
 
 impl EditorApp {
     pub(crate) fn acquire_second_sub_session_lock(&mut self) {
+        self.acquire_second_sub_session_lock_with_context(false);
+    }
+
+    fn acquire_second_sub_session_lock_with_context(&mut self, after_manual_save: bool) {
         self.second_sub_session_lock = None;
         self.second_sub_lock_had_stale = false;
         let Some(sec_path) = self
@@ -757,6 +761,9 @@ impl EditorApp {
                 Err(err) => {
                     self.push_log_line(format!("ERROR second sub session lock: {err}"));
                     self.offer_second_recovery_after_lock_issue();
+                    if after_manual_save {
+                        self.notify_saved_recovery_warning(&err.to_string());
+                    }
                     return;
                 }
             };
@@ -1240,7 +1247,7 @@ impl EditorApp {
             sec.autosave_enqueued_commit = None;
         }
         if path_changed || self.second_sub_session_lock.is_none() {
-            self.acquire_second_sub_session_lock();
+            self.acquire_second_sub_session_lock_with_context(true);
         }
         save_per_file_prefs(self);
         update_second_sub_dirty_menu_flags(self);
@@ -1252,7 +1259,7 @@ impl EditorApp {
         encoding_override: Option<(&str, bool)>,
     ) -> Result<(), AppError> {
         self.commit_pending_editbox_time_if_needed();
-        let (_save_guard, path_changed) = self.lock_save_destination(dest, true)?;
+        let mut save_lock = self.lock_save_destination(dest, true)?;
         let mut autobackup_err: Option<String> = None;
         if self.shell.applied_settings().autosave.backup_enabled
             && std::fs::symlink_metadata(dest).is_ok_and(|m| m.is_file())
@@ -1271,8 +1278,10 @@ impl EditorApp {
                 return Err(AppError::Document("no second subtitle is open".to_owned()));
             };
             match encoding_override {
-                Some((enc, bom)) => sec.save_as_strict(dest, enc, bom),
-                None => sec.save_as(dest),
+                Some((enc, bom)) => {
+                    sec.save_as_strict_with_publication(dest, enc, bom, save_lock.publication)
+                }
+                None => sec.save_as_with_publication(dest, save_lock.publication),
             }
         };
         if let Err(e) = save_res {
@@ -1293,6 +1302,7 @@ impl EditorApp {
                     let snap = sec.doc.snapshot_script_with_pending_amend();
                     ass_core::serialize_ass(&snap)
                 });
+                self.pending_save_destination = save_lock.observation.take();
                 let message = self.open_lossy_encoding_prompt(
                     dialogs_model::LossyEncodingTarget::Second,
                     dest,
@@ -1301,8 +1311,16 @@ impl EditorApp {
                 );
                 return Err(AppError::UnmappableEncoding { encoding, message });
             }
-            return Err(AppError::Document(e.to_string()));
+            return Err(match &e {
+                SecondSubError::Autosave(error)
+                | SecondSubError::Document(document::DocumentError::Autosave(error)) => {
+                    self.manual_atomic_save_error(dest, error)
+                }
+                _ => self.manual_save_error(dest, &e),
+            });
         }
+        let path_changed = save_lock.path_changed;
+        drop(save_lock);
         self.finish_second_sub_save(path_changed);
         let dest_s = dest.display().to_string();
         let saved_msg = self.fmt_msg(

@@ -20,7 +20,7 @@ use ass_core::{
     AssEvent, AssTime, EditCommand, EventKind, EventTimeChange, ParseWarning, ScriptFile,
     parse_ass_bytes,
 };
-use autosave::write_atomic_fast;
+use autosave::{AtomicPublication, write_atomic_fast, write_atomic_metadata_with_publication};
 use document::{CommitType, DiskStamp, DocumentController, DocumentError};
 use mkv_import::{ImportError, ImportOutput, MultiTrackMode, import_tracks_with_warnings};
 use mkv_subs::MkvError;
@@ -1076,17 +1076,34 @@ impl SecondSubController {
         encoding: &str,
         has_bom: bool,
     ) -> Result<(), SecondSubError> {
+        self.save_as_strict_with_publication(dest, encoding, has_bom, AtomicPublication::Replace)
+    }
+
+    /// Strict Save As with the observed destination publication policy.
+    pub fn save_as_strict_with_publication(
+        &mut self,
+        dest: &Path,
+        encoding: &str,
+        has_bom: bool,
+        publication: AtomicPublication,
+    ) -> Result<(), SecondSubError> {
         if self.mode != SecondSubMode::Editable {
             return Err(SecondSubError::ReadOnly);
         }
         let format = detect_format(dest).unwrap_or(SecondSubFormat::Ass);
         if format == SecondSubFormat::Ass {
-            self.doc.save_as_strict(dest, encoding, has_bom, false)?;
+            self.doc.save_as_strict_with_publication(
+                dest,
+                encoding,
+                has_bom,
+                false,
+                publication,
+            )?;
         } else {
             let snap = self.doc.snapshot_script_with_pending_amend();
             let (bytes, fixed_enc, saved_bom) =
                 encode_script_for_dest(&snap, format, encoding, has_bom)?;
-            let meta = write_atomic_fast(dest, &bytes)?;
+            let meta = write_atomic_metadata_with_publication(dest, &bytes, false, publication)?;
             self.doc.flush_amend()?;
             let eff_enc = if fixed_enc.is_empty() {
                 encoding
@@ -1107,9 +1124,18 @@ impl SecondSubController {
 
     /// Saves the second subtitle to `dest` (Mode B only), preserving its active encoding & BOM.
     pub fn save_as(&mut self, dest: &Path) -> Result<(), SecondSubError> {
+        self.save_as_with_publication(dest, AtomicPublication::Replace)
+    }
+
+    /// Saves Second with its active encoding and the observed destination publication policy.
+    pub fn save_as_with_publication(
+        &mut self,
+        dest: &Path,
+        publication: AtomicPublication,
+    ) -> Result<(), SecondSubError> {
         let enc = self.doc.encoding().to_owned();
         let bom = self.doc.has_bom();
-        self.save_as_strict(dest, &enc, bom)
+        self.save_as_strict_with_publication(dest, &enc, bom, publication)
     }
 
     /// Records an external save (such as encoded non-UTF-8 `save_as_utf8`) so `path`, `format`,

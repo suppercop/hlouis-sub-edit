@@ -18,8 +18,12 @@
 
 use std::borrow::Cow;
 #[cfg(windows)]
+mod export_destination;
+#[cfg(windows)]
 #[allow(unsafe_code)]
 mod ffi;
+#[cfg(windows)]
+pub use export_destination::{ExportDestination, ExportPublishError};
 mod policy;
 mod recovery_owner;
 
@@ -95,6 +99,12 @@ pub enum AutosaveError {
     },
     #[error("I/O error on {path}: {source}")]
     Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("the destination appeared before publication: {path}")]
+    DestinationAppeared {
         path: PathBuf,
         #[source]
         source: std::io::Error,
@@ -647,6 +657,95 @@ fn rename_with_retry_slow(
     Err(last_err)
 }
 
+/// Controls whether atomic publication can replace a destination directory entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AtomicPublication {
+    /// Use the existing replacement behaviour.
+    Replace,
+    /// The caller observed an absent destination and must not replace a newer publication.
+    #[cfg(windows)]
+    NoReplace,
+}
+
+impl AtomicPublication {
+    /// Retain the existing non-Windows behaviour; on Windows preserve confirmed absence at rename.
+    #[must_use]
+    pub const fn from_checked_absence(confirmed_absent: bool) -> Self {
+        #[cfg(windows)]
+        if confirmed_absent {
+            return Self::NoReplace;
+        }
+        let _ = confirmed_absent;
+        Self::Replace
+    }
+}
+
+/// Atomically writes and syncs the sibling temporary file, using the selected publication mode.
+///
+/// # Errors
+/// Returns an I/O error, or `AutosaveError::DestinationAppeared` if no-replace publication lost.
+pub fn write_atomic_with_publication(
+    dest: &Path,
+    bytes: &[u8],
+    publication: AtomicPublication,
+) -> Result<(), AutosaveError> {
+    let _ = write_atomic_inner_with_guard(
+        dest,
+        bytes,
+        matches!(publication, AtomicPublication::Replace),
+        true,
+        false,
+        publication,
+        || Ok::<(), AutosaveError>(()),
+    )?;
+    Ok(())
+}
+
+/// Atomically writes with the requested durability and returns the saved file metadata.
+///
+/// # Errors
+/// Returns an I/O error, or `AutosaveError::DestinationAppeared` if no-replace publication lost.
+pub fn write_atomic_metadata_with_publication(
+    dest: &Path,
+    bytes: &[u8],
+    durability_sync: bool,
+    publication: AtomicPublication,
+) -> Result<fs::Metadata, AutosaveError> {
+    match write_atomic_inner_with_guard(
+        dest,
+        bytes,
+        matches!(publication, AtomicPublication::Replace),
+        durability_sync,
+        true,
+        publication,
+        || Ok::<(), AutosaveError>(()),
+    )? {
+        Some(meta) => Ok(meta),
+        None => fs::metadata(dest).map_err(|err| classify_io_err(dest.to_path_buf(), err)),
+    }
+}
+
+fn publish_atomic_temp(
+    temp: &Path,
+    dest: &Path,
+    publication: AtomicPublication,
+) -> Result<(), AutosaveError> {
+    match publication {
+        AtomicPublication::Replace => {
+            rename_with_retry(temp, dest).map_err(|err| classify_io_err(dest.to_path_buf(), err))
+        }
+        #[cfg(windows)]
+        AtomicPublication::NoReplace => ffi::rename_no_replace(temp, dest).map_err(|err| {
+            let path = dest.to_path_buf();
+            if ffi::is_destination_already_present(&err) {
+                AutosaveError::DestinationAppeared { path, source: err }
+            } else {
+                classify_io_err(path, err)
+            }
+        }),
+    }
+}
+
 fn write_atomic_inner(
     dest: &Path,
     bytes: &[u8],
@@ -654,41 +753,66 @@ fn write_atomic_inner(
     durability_sync: bool,
     want_metadata: bool,
 ) -> Result<Option<fs::Metadata>, AutosaveError> {
+    write_atomic_inner_with_guard(
+        dest,
+        bytes,
+        check_existing_dest,
+        durability_sync,
+        want_metadata,
+        AtomicPublication::Replace,
+        || Ok(()),
+    )
+}
+
+fn check_atomic_destination(dest: &Path) -> Result<(), AutosaveError> {
+    // Fail fast if an existing target is a directory or marked read-only, using handle-free
+    // `symlink_metadata` (`GetFileAttributesExW` on Windows) for non-symlink paths.
+    if let Ok(sym_meta) = fs::symlink_metadata(dest) {
+        let resolved = if sym_meta.file_type().is_symlink() {
+            fs::metadata(dest).ok()
+        } else {
+            Some(sym_meta)
+        };
+        if let Some(meta) = resolved {
+            if meta.is_dir() {
+                return Err(AutosaveError::Io {
+                    path: dest.to_path_buf(),
+                    source: std::io::Error::new(
+                        ErrorKind::IsADirectory,
+                        "target path is a directory",
+                    ),
+                });
+            }
+            if meta.permissions().readonly() {
+                return Err(AutosaveError::ReadOnlyTarget {
+                    path: dest.to_path_buf(),
+                    source: std::io::Error::new(ErrorKind::PermissionDenied, "target is read-only"),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_atomic_inner_with_guard<G, E>(
+    dest: &Path,
+    bytes: &[u8],
+    check_existing_dest: bool,
+    durability_sync: bool,
+    want_metadata: bool,
+    publication: AtomicPublication,
+    reserve_for_publish: impl FnOnce() -> Result<G, E>,
+) -> Result<Option<fs::Metadata>, E>
+where
+    E: From<AutosaveError>,
+{
     let parent = match dest.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
 
     if check_existing_dest {
-        // Fail fast if an existing target is a directory or marked read-only, using handle-free
-        // `symlink_metadata` (`GetFileAttributesExW` on Windows) for non-symlink paths.
-        if let Ok(sym_meta) = fs::symlink_metadata(dest) {
-            let resolved = if sym_meta.file_type().is_symlink() {
-                fs::metadata(dest).ok()
-            } else {
-                Some(sym_meta)
-            };
-            if let Some(meta) = resolved {
-                if meta.is_dir() {
-                    return Err(AutosaveError::Io {
-                        path: dest.to_path_buf(),
-                        source: std::io::Error::new(
-                            ErrorKind::IsADirectory,
-                            "target path is a directory",
-                        ),
-                    });
-                }
-                if meta.permissions().readonly() {
-                    return Err(AutosaveError::ReadOnlyTarget {
-                        path: dest.to_path_buf(),
-                        source: std::io::Error::new(
-                            ErrorKind::PermissionDenied,
-                            "target is read-only",
-                        ),
-                    });
-                }
-            }
-        }
+        check_atomic_destination(dest)?;
     }
 
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -712,6 +836,7 @@ fn write_atomic_inner(
     let _ = write!(temp_name, ".tmp-{pid}-{seq}");
     let temp_path = parent.join(&temp_name);
 
+    let mut owns_temp = false;
     let write_res = (|| -> Result<(), std::io::Error> {
         let mut f = match OpenOptions::new()
             .write(true)
@@ -728,6 +853,7 @@ fn write_atomic_inner(
             }
             Err(e) => return Err(e),
         };
+        owns_temp = true;
         f.write_all(bytes)?;
         if durability_sync {
             #[cfg(unix)]
@@ -740,15 +866,25 @@ fn write_atomic_inner(
     })();
 
     if let Err(err) = write_res {
-        // Best-effort cleanup of temp file before returning the primary write error.
-        let _ = fs::remove_file(&temp_path);
-        return Err(classify_io_err(temp_path, err));
+        if owns_temp {
+            let _ = fs::remove_file(&temp_path);
+        }
+        return Err(classify_io_err(temp_path, err).into());
     }
 
-    if let Err(err) = rename_with_retry(&temp_path, dest) {
-        // Best-effort cleanup of temp file before returning the primary rename error.
+    // Only Export takes a late destination reservation here. Save's caller keeps its existing guard.
+    let _publish_guard = match reserve_for_publish() {
+        Ok(guard) => guard,
+        Err(err) => {
+            let _ = fs::remove_file(&temp_path);
+            return Err(err);
+        }
+    };
+
+    if let Err(err) = publish_atomic_temp(&temp_path, dest, publication) {
+        // Best-effort cleanup of our temp file before returning the primary rename error.
         let _ = fs::remove_file(&temp_path);
-        return Err(classify_io_err(dest.to_path_buf(), err));
+        return Err(err.into());
     }
 
     // Sync parent directory entry so the atomic rename survives power loss on POSIX filesystems.
@@ -903,7 +1039,11 @@ fn windows_save_key(dest: &Path) -> u64 {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let mut path = canonical_destination(parent);
+    windows_save_key_in_parent(dest, canonical_destination(parent), leaf)
+}
+
+#[cfg(windows)]
+fn windows_save_key_in_parent(dest: &Path, mut path: PathBuf, leaf: &std::ffi::OsStr) -> u64 {
     // An existing DOS short name may alias a long filename. Never accept a name relocated
     // to the deletion directory, even when the destination contains a tilde.
     if leaf.as_encoded_bytes().contains(&b'~')
@@ -925,6 +1065,23 @@ fn windows_save_key(dest: &Path) -> u64 {
     }
 }
 
+// Match the established Windows save-lock identity without adding it to persisted
+// autosave names. Paths that name different replaceable directory entries stay distinct.
+#[must_use]
+pub fn same_save_destination(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        windows_save_key(left) == windows_save_key(right)
+    }
+    #[cfg(not(windows))]
+    {
+        canonical_path_hash(left) == canonical_path_hash(right)
+    }
+}
+
 fn save_lock_path(dir: &Path, dest: &Path) -> PathBuf {
     #[cfg(windows)]
     let key = windows_save_key(dest);
@@ -933,8 +1090,8 @@ fn save_lock_path(dir: &Path, dest: &Path) -> PathBuf {
     dir.join(format!("{key:016x}.save.lock"))
 }
 
-/// Exclusive per-destination save lock held during `save_as` and automatically unlocked & cleaned up
-/// on drop (`<hash16>.save.lock` inside `autosave_dir`).
+/// Exclusive write lock for one normalized destination. The kind of lock determines which
+/// directory holds the marker and how the owning handle releases it.
 pub struct SaveLockGuard {
     #[cfg_attr(
         windows,
@@ -1066,6 +1223,75 @@ impl SaveLockOpenRetry {
 }
 
 impl SaveLockGuard {
+    /// Reserve a manual Save/Save As/Export destination beside that file, independent of
+    /// the profile's autosave configuration. Only the handle that created the adjacent marker
+    /// may delete it; an existing ordinary file or foreign marker is never opened for deletion.
+    ///
+    /// # Errors
+    /// Returns an I/O error if the destination directory cannot be resolved or the marker
+    /// cannot be securely created. A slot held by another saver returns Ok(None).
+    pub fn try_acquire_destination(dest: &Path) -> Result<Option<Self>, AutosaveError> {
+        let Some(leaf) = dest.file_name() else {
+            return Err(classify_io_err(
+                dest.to_path_buf(),
+                std::io::Error::new(ErrorKind::InvalidInput, "save destination has no file name"),
+            ));
+        };
+        let parent = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let canonical_parent = match fs::canonicalize(parent) {
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                fs::create_dir_all(parent)
+                    .map_err(|err| classify_io_err(parent.to_path_buf(), err))?;
+                fs::canonicalize(parent)
+            }
+            result => result,
+        }
+        .map_err(|err| classify_io_err(parent.to_path_buf(), err))?;
+        #[cfg(windows)]
+        let key = windows_save_key_in_parent(dest, canonical_parent.clone(), leaf);
+        #[cfg(not(windows))]
+        let key = hash_path(&canonical_parent.join(leaf).to_string_lossy());
+        let path = canonical_parent.join(format!("{key:016x}.save.lock"));
+
+        let mut options = fs::OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OPEN_REPARSE_POINT,
+            };
+            options
+                .share_mode(0)
+                .custom_flags(FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        match options.open(&path) {
+            Ok(file) => Ok(Some(Self {
+                file,
+                #[cfg(not(windows))]
+                path,
+            })),
+            Err(err)
+                if err.kind() == ErrorKind::AlreadyExists || is_windows_lock_contention(&err) =>
+            {
+                Ok(None)
+            }
+            // Windows sometimes reports ERROR_ACCESS_DENIED against a delete-pending slot.
+            // Do not touch that slot. A definite permission failure is still reported as I/O.
+            Err(err)
+                if cfg!(windows)
+                    && err.kind() == ErrorKind::PermissionDenied
+                    && fs::symlink_metadata(&path).is_ok() =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(classify_io_err(path, err)),
+        }
+    }
+
     /// Attempts to acquire the non-blocking exclusive `.save.lock` file for `dest` inside
     /// `autosave_dir`. Returns `Ok(None)` when another active saver holds the lock.
     ///

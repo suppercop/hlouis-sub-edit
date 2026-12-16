@@ -815,17 +815,23 @@ impl AppShell {
                 if !self.export_dialog.headless_no_rfd
                     && let Some(hook) = ui_dialogs_extra::native_file_dialog_hook()
                 {
-                    let title = self
-                        .catalog
-                        .get("dlg-pick-export-subtitles")
-                        .unwrap_or("Export Subtitles");
                     let all_label = self
                         .catalog
                         .get("dlg-pick-all-supported-formats")
                         .unwrap_or("All Supported Formats");
-                    if let Some(dest) = hook.save_file(
-                        title,
-                        None,
+                    let tc = self.loaded_timecodes.as_ref().or_else(|| {
+                        self.playback
+                            .as_ref()
+                            .map(playback::PlaybackController::timecodes)
+                    });
+                    let mut runners = ui_dialogs_extra::ExportFilterRunners::default();
+                    let next_act = ui_dialogs_extra::pick_export_path(
+                        hook.as_ref(),
+                        &mut self.export_dialog,
+                        self.doc.script(),
+                        tc,
+                        &self.catalog,
+                        &mut runners,
                         &[(
                             all_label,
                             &[
@@ -841,23 +847,8 @@ impl AppShell {
                                 "transtation.txt",
                             ],
                         )],
-                    ) {
-                        let tc = self.loaded_timecodes.as_ref().or_else(|| {
-                            self.playback
-                                .as_ref()
-                                .map(playback::PlaybackController::timecodes)
-                        });
-                        let mut runners = ui_dialogs_extra::ExportFilterRunners::default();
-                        let next_act = ui_dialogs_extra::complete_export_to_path(
-                            &mut self.export_dialog,
-                            self.doc.script(),
-                            tc,
-                            &self.catalog,
-                            &mut runners,
-                            dest,
-                        );
-                        self.handle_export_dialog_action(next_act);
-                    }
+                    );
+                    self.handle_export_dialog_action(next_act);
                 }
             }
             ExportDialogAction::Help => {

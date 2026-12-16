@@ -2430,3 +2430,11 @@ status-tpp-none = Hậu xử lý thời gian: không có dòng nào thay đổi.
 status-uncertain-encoding = Bảng mã chưa chắc chắn ({ $encoding }); vui lòng xác nhận bảng mã.
 status-ycbcr-set = Đã đặt ma trận YCbCr thành { $matrix }
 tb-main-second-sub-suffix = [Phụ đề phụ]
+
+dlg-export-overwrite-title = Ghi đè tệp xuất?
+dlg-export-overwrite-body = Đã có tệp tại { $path }. Bạn muốn ghi đè tệp này không?
+dlg-export-overwrite-replace = Ghi đè
+dlg-export-picker-failed = Không chọn được tệp xuất: { $error }
+export-destination-changed = Chưa xuất tệp vì đích đã thay đổi. Hãy chọn tệp khác hoặc xuất lại.
+export-destination-busy = Chưa xuất tệp vì cửa sổ khác đang ghi vào đích này. Hãy thử lại hoặc chọn tệp khác.
+warn-save-recovery-update-failed = Đã lưu tệp. Không cập nhật được thông tin lưu tự động để khôi phục: { $reason }
