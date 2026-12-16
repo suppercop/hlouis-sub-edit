@@ -3072,7 +3072,7 @@ impl EditorApp {
                 }
             }
             Err(err) => {
-                self.report_recovery_failure(display, format!("Crash recovery scan failed: {err}"))
+                self.report_recovery_failure(display, format!("Crash recovery scan failed: {err}"));
             }
         }
     }
