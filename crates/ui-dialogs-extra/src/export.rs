@@ -3209,8 +3209,9 @@ fn show_export_overwrite_modal(
     ) {
         message = format!("A file already exists at {path}. Replace it?");
     }
-    let modal =
-        egui::Modal::new(egui::Id::new("hlouis_export_overwrite_confirm")).show(ui.ctx(), |ui| {
+    let modal = egui::Modal::new(egui::Id::unique("hlouis_export_overwrite_confirm")).show(
+        ui.ctx(),
+        |ui| {
             ui.set_max_width(420.0);
             ui.heading(title);
             ui.label(message);
@@ -3228,7 +3229,8 @@ fn show_export_overwrite_modal(
                 (cancel, replace)
             })
             .inner
-        });
+        },
+    );
     let (cancel, replace) = modal.inner;
     if replace || cancel || modal.should_close() {
         respond_to_export_overwrite(state, script, timecodes, catalog, runners, replace)
@@ -3969,12 +3971,13 @@ ScriptType: v4.00+
             let path = fixture.path().join("cue.vtt");
             let mut status = None;
             let script = encoding_fixture("Vi\u{1ec7}t \u{1f642}", false);
+            let expected_dest = capture_export_destination(&path, None).expect("new WebVTT path");
             let target = ExportWriteTarget {
                 dest: &path,
                 fmt: ExportFormat::WebVtt,
                 fps: 25.0,
                 encoding_label: "Windows-1252",
-                expected_dest: None,
+                expected_dest: &expected_dest,
             };
             write_exported_bytes_result(
                 &mut status,
@@ -4087,7 +4090,7 @@ ScriptType: v4.00+
         };
         init_state.pending_microdvd = Some(PendingMicroDvdExport {
             dest: tmp.clone(),
-            expected_dest: None,
+            expected_dest: capture_export_destination(&tmp, None).expect("new MicroDVD path"),
             transformed: script.clone(),
             summary: ExportSummary {
                 output_events: 1,
@@ -4531,9 +4534,11 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{\\k50}ha{\\k50}lo{\\k5
         opts.framerate.enabled = false;
         let (transformed, summary) =
             try_build_exported_script_with_timecodes(&script, &opts, None).expect("build export");
+        let fixture = tempfile::tempdir().expect("tempdir");
+        let dest = fixture.path().join("out.sub");
         st.pending_microdvd = Some(PendingMicroDvdExport {
-            dest: std::path::PathBuf::from("out.sub"),
-            expected_dest: None,
+            expected_dest: capture_export_destination(&dest, None).expect("new MicroDVD path"),
+            dest,
             transformed,
             summary,
             encoding_label: "UTF-8".to_owned(),
