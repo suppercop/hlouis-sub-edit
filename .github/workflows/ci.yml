@@ -92,12 +92,14 @@ jobs:
       is_main: ${{ steps.plan.outputs.is_main }}
       base_ref: ${{ steps.plan.outputs.base_ref }}
       base_sha: ${{ steps.plan.outputs.base_sha }}
-      cache_base_sha: ${{ steps.plan.outputs.cache_base_sha }}
       matrix: ${{ steps.plan.outputs.matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+      - name: Test benchmark provenance and comparison gates
+        shell: pwsh
+        run: ./scripts/test-bench-baseline-parity.ps1 -FixtureRoot $env:RUNNER_TEMP
       - name: Restore cached main crate bench runtimes
         id: restore-times-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -119,22 +121,10 @@ jobs:
           $timesPath = ".bench-crate-times/crate-times.json"
           if ($isMain) {
               $baseSha = "${{ github.sha }}"
-              $cacheBaseSha = $baseSha
               $matrixJson = ./scripts/select-bench-crates.ps1 -All -ShardCount 8 -TimesPath $timesPath
           } else {
-              $baseSha = (git merge-base "origin/$baseRef" HEAD 2>$null | Select-Object -First 1)
-              if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($baseSha)) {
-                  $baseSha = "${{ github.event.pull_request.base.sha }}"
-              }
-              if ([string]::IsNullOrWhiteSpace($baseSha)) {
-                  $baseSha = (git rev-parse "origin/$baseRef" 2>$null | Select-Object -First 1)
-              }
-              # If docs-only commits landed on main after the last CI run, the last code-touching commit
-              # at or before baseSha has identical Rust code and holds the cached main bench executables.
-              $cacheBaseSha = (git log -n 1 --format=%H $baseSha -- . ':(exclude)docs' ':(exclude)*.md' ':(exclude)licenses' ':(exclude)tools' 2>$null | Select-Object -First 1)
-              if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($cacheBaseSha)) {
-                  $cacheBaseSha = $baseSha
-              }
+              . ./scripts/bench-baseline-parity.ps1
+              $baseSha = Resolve-ExactBenchMergeBase "refs/remotes/origin/$baseRef"
               $matrixJson = ./scripts/select-bench-crates.ps1 -BaseSha $baseSha -BaseRef $baseRef -ShardCount 8 -MinShardSeconds 120 -TimesPath $timesPath
           }
 
@@ -146,12 +136,11 @@ jobs:
               throw "select-bench-crates.ps1 returned an empty benchmark matrix: $matrixJson"
           }
 
-          Write-Host "is_main=$isMain base_ref=$baseRef base_sha=$baseSha cache_base_sha=$cacheBaseSha"
+          Write-Host "is_main=$isMain base_ref=$baseRef base_sha=$baseSha"
           Write-Host "matrix=$matrixJson"
           Add-Content -Path $env:GITHUB_OUTPUT -Value "is_main=$($isMain.ToString().ToLowerInvariant())"
           Add-Content -Path $env:GITHUB_OUTPUT -Value "base_ref=$baseRef"
           Add-Content -Path $env:GITHUB_OUTPUT -Value "base_sha=$baseSha"
-          Add-Content -Path $env:GITHUB_OUTPUT -Value "cache_base_sha=$cacheBaseSha"
           Add-Content -Path $env:GITHUB_OUTPUT -Value "matrix=$matrixJson"
 
   bench-shard:
@@ -168,31 +157,14 @@ jobs:
           fetch-depth: 0
       - uses: ./.github/actions/setup-rust-native
         with:
-          cache-prefix: bench-s${{ matrix.shard }}
-      - name: Restore cached main bench baseline and executables
-        id: restore-main-cache
-        if: ${{ needs.bench-plan.outputs.is_main != 'true' }}
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .bench-main-cache
-          key: bench-main-v2-windows-x64-${{ needs.bench-plan.outputs.base_sha }}
-          # Saved by the ubuntu `bench` job; restoring a Linux-made cache on Windows needs this on both sides.
-          enableCrossOsArchive: true
-      - name: Restore cached main bench executables from last code-touching base commit
-        id: restore-main-cache-codebase
-        if: ${{ needs.bench-plan.outputs.is_main != 'true' && steps.restore-main-cache.outputs.cache-hit != 'true' && needs.bench-plan.outputs.cache_base_sha != needs.bench-plan.outputs.base_sha }}
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .bench-main-cache
-          key: bench-main-v2-windows-x64-${{ needs.bench-plan.outputs.cache_base_sha }}
-          enableCrossOsArchive: true
+          cache-prefix: bench-registry-s${{ matrix.shard }}
+          cache-output: "false"
       - name: Run shard ${{ matrix.shard }} benchmarks
         shell: pwsh
         run: |
           $shardOut = "dist/shard-${{ matrix.shard }}/bench-results"
           $argsList = @{
               BaseSha          = "${{ needs.bench-plan.outputs.base_sha }}"
-              BaseRef          = "${{ needs.bench-plan.outputs.base_ref }}"
               PkgArgs          = "${{ matrix.pkg_args }}"
               ShardId          = ${{ matrix.shard }}
               CeilingsPath     = "ci/bench-ceilings.json"
@@ -203,8 +175,6 @@ jobs:
           if ("${{ needs.bench-plan.outputs.is_main }}" -eq "true") {
               $argsList["IsMain"] = $true
               $argsList["StageMainCacheDir"] = "dist/shard-${{ matrix.shard }}/main-cache"
-          } elseif ("${{ steps.restore-main-cache.outputs.cache-hit }}" -eq "true" -or "${{ steps.restore-main-cache-codebase.outputs.cache-hit }}" -eq "true") {
-              $argsList["BaseCacheDir"] = ".bench-main-cache"
           }
           ./scripts/run-bench-shard.ps1 @argsList
       - name: Upload shard ${{ matrix.shard }} results
