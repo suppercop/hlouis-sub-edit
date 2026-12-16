@@ -4314,19 +4314,37 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{\\k50}ha{\\k50}lo{\\k5
             AssTime::from_cs(100),
             "exported fixture",
         ));
-        let mut runners = ExportFilterRunners::default();
+        state.automation_filters.push(ExportAutomationFilterEntry {
+            id: "probe".to_owned(),
+            name: "Consent callback timing".to_owned(),
+            description: String::new(),
+            priority: 1,
+            enabled: true,
+        });
+        let calls = std::cell::Cell::new(0);
+        let mut callback = |id: &str, _: &mut ScriptFile| {
+            assert_eq!(id, "probe");
+            calls.set(calls.get() + 1);
+            Ok(())
+        };
+        let mut runners = ExportFilterRunners {
+            run_automation_filter: Some(&mut callback),
+            ..Default::default()
+        };
         fs::write(&path, b"original!").expect("existing file");
 
         assert_eq!(pick_export_path(&picker, &mut state, &script, None, &catalog, &mut runners, &[]),
                    ExportDialogAction::None);
         assert!(state.pending_overwrite.is_some());
         assert_eq!(fs::read(&path).expect("no write before consent"), b"original!");
+        assert_eq!(calls.get(), 0, "choosing a path is not permission to run filters");
         assert_eq!(
             respond_to_export_overwrite(&mut state, &script, None, &catalog, &mut runners, false),
             ExportDialogAction::None,
         );
         assert!(state.pending_overwrite.is_none());
         assert_eq!(fs::read(&path).expect("cancel leaves file unchanged"), b"original!");
+        assert_eq!(calls.get(), 0, "cancel never runs filters");
 
         assert_eq!(pick_export_path(&picker, &mut state, &script, None, &catalog, &mut runners, &[]),
                    ExportDialogAction::None);
@@ -4337,6 +4355,7 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{\\k50}ha{\\k50}lo{\\k5
         );
         assert!(state.pending_overwrite.is_none());
         assert_eq!(fs::read(&path).expect("other app publication survives"), b"published");
+        assert_eq!(calls.get(), 1, "filters run only once after consent");
         let changed = catalog.get("save-document-changed").expect("localized conflict");
         assert!(state.status_message.as_deref().is_some_and(|message| message.contains(changed)));
 
@@ -4348,6 +4367,7 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{\\k50}ha{\\k50}lo{\\k5
             ExportDialogAction::Exported { lines: 1, .. }
         ));
         assert!(state.pending_overwrite.is_none());
+        assert_eq!(calls.get(), 2);
         assert!(fs::read_to_string(&path).expect("new subtitles").contains("exported fixture"));
     }
 
