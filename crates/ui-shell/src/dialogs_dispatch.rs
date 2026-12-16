@@ -789,6 +789,7 @@ impl AppShell {
                     .push("dialog/recovery/discard".to_owned());
                 if !self.hosted_by_app_core {
                     self.dialogs.recovery_files.clear();
+                    self.dialogs.recovery_protected_count = 0;
                     self.set_status_localized(
                         "status-recovery-discarded",
                         &[],

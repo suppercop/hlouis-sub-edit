@@ -102,13 +102,15 @@ pub fn prune_expired_autosaves(
             }
         };
         if mtime < cutoff {
-            match fs::remove_file(&path) {
-                Ok(()) => removed += 1,
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
+            let candidate = crate::RecoveryCandidate {
+                path,
+                modified: mtime,
+            };
+            match crate::discard_snapshot(&candidate, None) {
+                Ok(crate::DiscardOutcome::Removed) => removed += 1,
+                Ok(crate::DiscardOutcome::Missing | crate::DiscardOutcome::Protected) => {}
                 Err(e) => {
-                    if first_failure.is_none() {
-                        first_failure = Some(AutosaveError::PruneFailed { path, source: e });
-                    }
+                    first_failure.get_or_insert(e);
                 }
             }
         }
@@ -401,7 +403,8 @@ pub fn parse_crash_recovery_parts(
     Some((raw_stem, stem_key, instance_pid, ts_secs))
 }
 
-fn parse_autosave_or_recovery_parts(
+#[must_use]
+pub fn parse_autosave_or_recovery_parts(
     file_name: &str,
 ) -> Option<(&str, &str, Option<u32>, Option<u64>)> {
     parse_autosave_parts(file_name).or_else(|| parse_crash_recovery_parts(file_name))
@@ -431,18 +434,25 @@ fn is_untitled_stem_key(stem_key: &str) -> bool {
         || stem_key.eq_ignore_ascii_case("second_sub.second")
 }
 
-fn lock_belongs_to_other_live_or_crashed_session(
+fn protected_on_exit(
     autosave_dir: &Path,
     stem: &str,
-    my_pid: u32,
-) -> bool {
-    match crate::inspect_lock_file(&autosave_dir.join(format!("{stem}.session.lock"))) {
-        crate::LockStatus::Live { pid, .. } => pid != my_pid,
-        // Stale lock means another session crashed while owning this stem: never purge it on our
-        // clean exit!
-        crate::LockStatus::Stale => true,
-        crate::LockStatus::Absent => false,
+    own: Option<&crate::SessionLock>,
+) -> Result<bool, AutosaveError> {
+    use crate::recovery_owner::{Marker, read_marker};
+    let path = autosave_dir.join(format!("{stem}.session.lock"));
+    match read_marker(&path) {
+        Ok(Marker::Live(owner)) if !own.is_some_and(|lock| lock.owns_marker(&path, &owner)) => {
+            return Ok(true);
+        }
+        // Even stale snapshots may be the only copy left by a crashed sibling.
+        Ok(Marker::Stale(_) | Marker::Unknown | Marker::Corrupt) | Err(_) => return Ok(true),
+        Ok(Marker::Absent | Marker::Live(_)) => {}
     }
+    // The caller holds the same guard as marker quarantine/publish. Fail closed
+    // if the directory can't be indexed; deleting is never necessary to exit.
+    crate::RecoveryLockIndex::scan(autosave_dir)
+        .map(|locks| locks.incomplete || locks.has_quarantined_stem(stem))
 }
 
 /// Removes transient unsaved `Untitled` autosave files belonging to `my_pid` (or unowned
@@ -461,6 +471,16 @@ fn lock_belongs_to_other_live_or_crashed_session(
 pub fn cleanup_untitled_autosaves_for_pid(
     autosave_dir: &Path,
     my_pid: u32,
+) -> Result<usize, AutosaveError> {
+    cleanup_untitled_for_editor(autosave_dir, my_pid, None, None)
+}
+
+/// Cleanup for a particular editor. Even a same-PID sibling must not lose its snapshots.
+pub fn cleanup_untitled_for_editor(
+    autosave_dir: &Path,
+    my_pid: u32,
+    main: Option<&crate::SessionLock>,
+    second: Option<&crate::SessionLock>,
 ) -> Result<usize, AutosaveError> {
     if !autosave_dir.exists() {
         return Ok(0);
@@ -483,19 +503,25 @@ pub fn cleanup_untitled_autosaves_for_pid(
         if !is_untitled_stem_key(stem_key) {
             continue;
         }
+        let own = if is_second_sub_stem_key(stem_key) {
+            second
+        } else {
+            main
+        };
+        let _guard =
+            crate::lock_session_guard(&autosave_dir.join(format!("{stem_key}.session.lock")))?;
         if let Some(pid) = instance_pid {
             // Per-PID `.p<pid>-<seq>` untitled snapshots belong strictly to `pid`. Never delete
             // another window's snapshots on clean exit — even if its lock is stale (crashed) or
             // absent!
-            if pid != my_pid {
+            if pid != my_pid || protected_on_exit(autosave_dir, raw_stem, own)? {
                 continue;
             }
-        } else if lock_belongs_to_other_live_or_crashed_session(autosave_dir, raw_stem, my_pid)
-            || (stem_key != raw_stem
-                && lock_belongs_to_other_live_or_crashed_session(autosave_dir, stem_key, my_pid))
+        } else if protected_on_exit(autosave_dir, raw_stem, own)?
+            || (stem_key != raw_stem && protected_on_exit(autosave_dir, stem_key, own)?)
             || ((stem_key.eq_ignore_ascii_case("second_sub.second")
                 || stem_key.eq_ignore_ascii_case("untitled.second"))
-                && lock_belongs_to_other_live_or_crashed_session(autosave_dir, "untitled", my_pid))
+                && protected_on_exit(autosave_dir, "untitled", main)?)
         {
             continue;
         }
@@ -742,14 +768,20 @@ mod tests {
             prune_expired_autosaves(&cfg.autosave_dir, 0, now_plus_30d).expect("prune disabled");
         assert_eq!(removed_disabled, 0);
 
-        // With `now` = SystemTime::now() + 15 days and max_age_days = 14, all 20 autosaves expire,
-        // while live session lock and unrelated file remain intact.
+        // Expired snapshots remain protected while another editor holds the marker.
         let now_plus_15d = SystemTime::now() + Duration::from_secs(15 * SECS_PER_DAY);
+        assert_eq!(
+            prune_expired_autosaves(&cfg.autosave_dir, cfg.max_age_days, now_plus_15d)
+                .expect("prune with live marker"),
+            0
+        );
+        assert!(lock.path().exists(), "live session lock must not be pruned");
+        drop(lock);
+        // Same clock, same files: all 20 expire immediately after release.
         let removed_15d =
             prune_expired_autosaves(&cfg.autosave_dir, cfg.max_age_days, now_plus_15d)
                 .expect("prune 15d");
         assert_eq!(removed_15d, 20);
-        assert!(lock.path().exists(), "live session lock must not be pruned");
         assert!(unrelated.exists(), "unrelated file must not be pruned");
         assert_eq!(
             list_autosave_groups(&cfg.autosave_dir)
@@ -758,7 +790,6 @@ mod tests {
             0
         );
 
-        drop(lock);
         let _ = fs::remove_dir_all(&base);
     }
 

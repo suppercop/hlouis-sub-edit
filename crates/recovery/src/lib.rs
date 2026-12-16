@@ -13,6 +13,7 @@ use autosave::{
 use egui::{Color32, RichText, ScrollArea, Ui};
 use i18n_catalog::Catalog;
 use std::cell::Cell;
+use std::ffi::OsString;
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -235,6 +236,9 @@ impl SessionSentinel {
     /// Live secondary instances do **not** report an unclean shutdown.
     #[must_use]
     pub fn was_unclean_shutdown(&self) -> bool {
+        // The process-wide sentinel has no document owner. A malformed global marker
+        // is left untouched and uses a per-PID fallback on start, not a permanent
+        // crash alarm on clean restarts. Document markers are handled by SessionLock.
         if matches!(inspect_lock_file(&self.marker_path), LockStatus::Stale) {
             return true;
         }
@@ -278,7 +282,9 @@ impl SessionSentinel {
         let my_start = autosave::current_process_start_time();
         let matches_me = |p: &Path| match inspect_lock_file(p) {
             LockStatus::Live { pid, start_time } => pid == me && start_time == my_start,
-            _ => false,
+            LockStatus::Absent | LockStatus::Stale | LockStatus::Unknown | LockStatus::Corrupt => {
+                false
+            }
         };
         matches_me(&self.marker_path) || matches_me(&self.pid_marker_path)
     }
@@ -343,12 +349,17 @@ impl SessionSentinel {
                     return Ok(());
                 }
                 // Another process created the lock concurrently; re-check before replacing.
-                if let LockStatus::Live { pid, .. } = inspect_lock_file(&self.marker_path)
-                    && pid != std::process::id()
+                let after_race = inspect_lock_file(&self.marker_path);
+                if matches!(after_race, LockStatus::Unknown | LockStatus::Corrupt)
+                    || matches!(after_race, LockStatus::Live { pid, .. } if pid != std::process::id())
                 {
                     write_lock_file(&self.pid_marker_path).map_err(map_autosave_err)?;
                     return Ok(());
                 }
+            }
+            LockStatus::Unknown | LockStatus::Corrupt => {
+                write_lock_file(&self.pid_marker_path).map_err(map_autosave_err)?;
+                return Ok(());
             }
             LockStatus::Stale | LockStatus::Live { .. } => {}
         }
@@ -446,6 +457,8 @@ pub struct RecoverableEntry {
     pub autosave_path: PathBuf,
     pub original_path: Option<PathBuf>,
     pub modified_unix_secs: u64,
+    /// Retain filesystem precision when comparing the file at discard time.
+    pub modified: std::time::SystemTime,
     pub event_line_count: usize,
     pub display_name: String,
 }
@@ -532,12 +545,10 @@ enum StreamCountError {
     Corrupt(&'static str),
 }
 
-/// Single-pass 8-byte SWAR scan over `chunk`:
-/// - Rejects any NUL (`0x00`) byte immediately so BOM-less UTF-16 and corrupt binary files fall
-///   back to full decoding/validation.
-/// - Tracks whether any non-ASCII byte (`>= 0x80`) appeared and validates UTF-8 once if needed.
-/// - Finds every `'\n'` at 8 bytes/step and feeds each line (stripping optional trailing `'\r'`)
-///   to [`step_ass_event_count_line`].
+/// Count whole ASS lines without allocating an AST or copying the chunk.
+/// Use specialized byte searches for NUL (encoding/fallback detection) and
+/// newline delimiters instead of checking every individual 8-byte word.
+/// Validation still applies to all bytes, including lines outside [Events].
 #[inline]
 fn scan_chunk_and_count_events(
     chunk: &[u8],
@@ -545,60 +556,23 @@ fn scan_chunk_and_count_events(
     in_uuencoded: &mut bool,
     count: &mut usize,
 ) -> bool {
-    const LO_BITS: u64 = 0x0101_0101_0101_0101;
-    const HI_BITS: u64 = 0x8080_8080_8080_8080;
-    const NL_SPLAT: u64 = 0x0A0A_0A0A_0A0A_0A0A;
-
-    let mut non_ascii: u64 = 0;
-    let mut line_start = 0usize;
-    let (words, tail) = chunk.as_chunks::<8>();
-    let mut base = 0usize;
-
-    for &w_bytes in words {
-        let w = u64::from_le_bytes(w_bytes);
-        if (w.wrapping_sub(LO_BITS) & !w & HI_BITS) != 0 {
-            return false;
-        }
-        non_ascii |= w & HI_BITS;
-        let x = w ^ NL_SPLAT;
-        let mut nl_mask = x.wrapping_sub(LO_BITS) & !x & HI_BITS;
-        while nl_mask != 0 {
-            let byte_idx = (nl_mask.trailing_zeros() >> 3) as usize;
-            nl_mask &= nl_mask - 1;
-            // Verify exact lane byte to filter out the rare borrow false-positive when 0x0B
-            // immediately follows 0x0A.
-            if ((w >> (byte_idx << 3)) & 0xFF) == u64::from(b'\n') {
-                let nl_pos = base + byte_idx;
-                let raw = &chunk[line_start..nl_pos];
-                let line = raw.strip_suffix(b"\r").unwrap_or(raw);
-                step_ass_event_count_line(line, in_events, in_uuencoded, count);
-                line_start = nl_pos + 1;
-            }
-        }
-        base += 8;
+    if memchr::memchr(0, chunk).is_some() || std::str::from_utf8(chunk).is_err() {
+        return false;
     }
 
-    for (i, &b) in tail.iter().enumerate() {
-        if b == 0 {
-            return false;
-        }
-        non_ascii |= u64::from(b & 0x80);
-        if b == b'\n' {
-            let nl_pos = base + i;
-            let raw = &chunk[line_start..nl_pos];
-            let line = raw.strip_suffix(b"\r").unwrap_or(raw);
-            step_ass_event_count_line(line, in_events, in_uuencoded, count);
-            line_start = nl_pos + 1;
-        }
+    let mut line_start = 0;
+    for newline in memchr::memchr_iter(b'\n', chunk) {
+        let raw = &chunk[line_start..newline];
+        let line = raw.strip_suffix(b"\r").unwrap_or(raw);
+        step_ass_event_count_line(line, in_events, in_uuencoded, count);
+        line_start = newline + 1;
     }
-
     if line_start < chunk.len() {
         let raw = &chunk[line_start..];
         let line = raw.strip_suffix(b"\r").unwrap_or(raw);
         step_ass_event_count_line(line, in_events, in_uuencoded, count);
     }
-
-    non_ascii == 0 || std::str::from_utf8(chunk).is_ok()
+    true
 }
 
 #[cold]
@@ -704,58 +678,37 @@ fn stream_validate_and_count_ass_events(
     Ok(count)
 }
 
-/// Returns `true` if `path` / `file_name` looks like a temporary crash remnant or hidden dotfile.
-fn is_temp_or_hidden_name(path: &Path, file_name: &str) -> bool {
-    if file_name.starts_with('.') {
-        return true;
-    }
-    if path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("tmp"))
-    {
-        return true;
-    }
-    if path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .is_some_and(|stem| {
-            Path::new(stem)
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("tmp"))
-        })
-    {
-        return true;
-    }
-    file_name
-        .as_bytes()
-        .windows(5)
-        .any(|w| w.eq_ignore_ascii_case(b".tmp-"))
-}
-
-/// Inspects a single directory entry, appending non-fatal warnings if an `.ass` file is unreadable,
-/// empty, or corrupt.
+/// Inspects an eligible script, appending non-fatal warnings for unreadable, empty,
+/// or corrupt files. Reject names before getting metadata or opening a payload.
 fn inspect_recoverable_entry(
     dir_entry: &fs::DirEntry,
+    file_name: OsString,
     read_buf: &mut Vec<u8>,
     warnings: &mut Vec<String>,
     include_name: &mut impl FnMut(&str) -> bool,
 ) -> Option<RecoverableEntry> {
-    let path = dir_entry.path();
-    let file_name = path.file_name().map_or_else(
-        || "untitled.ass".to_owned(),
-        |n| n.to_string_lossy().into_owned(),
-    );
-    if is_temp_or_hidden_name(&path, &file_name) {
-        return None;
-    }
-    if !path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("ass"))
+    let file_name = file_name
+        .into_string()
+        .unwrap_or_else(|name| name.to_string_lossy().into_owned());
+    let name_path = Path::new(&file_name);
+    if file_name.starts_with('.')
+        || !name_path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("ass"))
+        || name_path.file_stem().is_some_and(|stem| {
+            Path::new(stem)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("tmp"))
+        })
+        || file_name
+            .as_bytes()
+            .windows(5)
+            .any(|w| w.eq_ignore_ascii_case(b".tmp-"))
         || !include_name(&file_name)
     {
         return None;
     }
+    let path = dir_entry.path();
     let meta = match dir_entry.metadata() {
         Ok(m) => m,
         Err(e) => {
@@ -773,20 +726,21 @@ fn inspect_recoverable_entry(
         warnings.push(format!("skipped empty autosave {}", path.display()));
         return None;
     }
-    let modified_unix_secs = match meta.modified() {
-        Ok(t) => match t.duration_since(UNIX_EPOCH) {
-            Ok(d) => d.as_secs(),
-            Err(e) => {
-                warnings.push(format!(
-                    "autosave {} has pre-epoch modification time ({e})",
-                    path.display()
-                ));
-                0
-            }
-        },
+    let modified = match meta.modified() {
+        Ok(t) => t,
         Err(e) => {
             warnings.push(format!(
                 "could not read modification time for {}: {e}",
+                path.display()
+            ));
+            return None;
+        }
+    };
+    let modified_unix_secs = match modified.duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_secs(),
+        Err(e) => {
+            warnings.push(format!(
+                "autosave {} has pre-epoch modification time ({e})",
                 path.display()
             ));
             0
@@ -810,6 +764,7 @@ fn inspect_recoverable_entry(
         autosave_path: path,
         original_path: None,
         modified_unix_secs,
+        modified,
         event_line_count,
         display_name: file_name,
     })
@@ -825,7 +780,24 @@ fn inspect_recoverable_entry(
 pub fn scan_recoverable_scripts(
     autosave_dir: &Path,
 ) -> Result<RecoverableScanReport, RecoveryError> {
-    scan_recoverable_scripts_filtered(autosave_dir, |_| true)
+    let (mut locks, scripts) = autosave::RecoveryLockIndex::scan_with_script_entries(autosave_dir)
+        .map_err(map_autosave_err)?;
+    let mut report = RecoverableScanReport::default();
+    let mut read_buf = Vec::new();
+    for (entry, name) in scripts {
+        if let Some(entry) = inspect_recoverable_entry(
+            &entry,
+            name,
+            &mut read_buf,
+            &mut report.warnings,
+            &mut |name| locks.may_offer_name(name, None),
+        ) {
+            report.entries.push(entry);
+        }
+    }
+    report.warnings.extend_from_slice(locks.warnings());
+    sort_recovery_entries(&mut report.entries);
+    Ok(report)
 }
 
 /// Like the full recovery scan, but only inspects files whose name passes the filter.
@@ -858,6 +830,7 @@ pub fn scan_recoverable_scripts_filtered(
         };
         if let Some(entry) = inspect_recoverable_entry(
             &dir_entry,
+            dir_entry.file_name(),
             &mut read_buf,
             &mut report.warnings,
             &mut include_name,
@@ -865,12 +838,16 @@ pub fn scan_recoverable_scripts_filtered(
             report.entries.push(entry);
         }
     }
-    report.entries.sort_by(|a, b| {
+    sort_recovery_entries(&mut report.entries);
+    Ok(report)
+}
+
+fn sort_recovery_entries(entries: &mut [RecoverableEntry]) {
+    entries.sort_by(|a, b| {
         b.modified_unix_secs
             .cmp(&a.modified_unix_secs)
             .then_with(|| b.display_name.cmp(&a.display_name))
     });
-    Ok(report)
 }
 
 /// Scans `autosave_dir` for `.ass` autosave files (ignoring `.tmp` crash remnants), returning
@@ -1277,10 +1254,16 @@ pub fn restore_entry(entry: &RecoverableEntry, destination: &Path) -> Result<(),
 /// # Errors
 /// Returns [`RecoveryError`] if deletion fails.
 pub fn discard_entry(entry: &RecoverableEntry) -> Result<(), RecoveryError> {
-    match fs::remove_file(&entry.autosave_path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(RecoveryError::Io(e)),
+    let candidate = autosave::RecoveryCandidate {
+        path: entry.autosave_path.clone(),
+        modified: entry.modified,
+    };
+    match autosave::discard_snapshot(&candidate, None).map_err(map_autosave_err)? {
+        autosave::DiscardOutcome::Removed | autosave::DiscardOutcome::Missing => Ok(()),
+        autosave::DiscardOutcome::Protected => Err(RecoveryError::Io(std::io::Error::new(
+            ErrorKind::PermissionDenied,
+            "recovery snapshot ownership or modification time changed",
+        ))),
     }
 }
 
@@ -1619,6 +1602,75 @@ mod tests {
         sentinel.mark_clean_shutdown().expect("clean");
         assert!(!sentinel.was_unclean_shutdown());
         assert_eq!(sentinel.status(), LockStatus::Absent);
+    }
+
+    #[test]
+    fn w23_core12_streaming_count_matches_full_scan_across_utf8_and_read_boundaries() {
+        let dir = tempfile::tempdir().expect("isolated UTF-8 fixtures");
+        let path = dir.path().join("sectioned.ass");
+        let dialogue = "Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Tiếng Việt\u{000b}\r\n";
+        let comments = "COMMENT: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,ghi chú\n";
+        let tail = "Comment: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,không xuống dòng";
+        let mut scratch = Vec::new();
+        // Exercise varied newline alignments and successive 64 KiB reads with
+        // non-ASCII around the carry area, CRLF, UUE sections, and no final LF.
+        for padding in [0, 7, 8, 31, 32, 63, 64, 65] {
+            let text = [
+                "\u{FEFF}[Script Info]\r\nTitle: ",
+                &"x".repeat(padding),
+                "\r\n[Events]\n",
+                &dialogue.repeat(1_200),
+                "[Graphics]\r\n[#####]\r\n",
+                dialogue,
+                "   [Events]\r\n",
+                &comments.repeat(120),
+                tail,
+            ]
+            .concat();
+            let want = count_ass_events_str(&text);
+            assert_eq!(want, 1_321);
+            fs::write(&path, text.as_bytes()).expect("write UTF-8 fixture");
+            let got = stream_validate_and_count_ass_events(
+                &path,
+                u64::try_from(text.len()).expect("fixture length"),
+                &mut scratch,
+            )
+            .unwrap_or_else(|_| panic!("valid UTF-8 fixture padding={padding}"));
+            assert_eq!(got, want, "padding={padding}");
+        }
+    }
+
+    #[test]
+    fn w23_core12_chunk_uses_full_decoder_for_nul_or_invalid_utf8() {
+        for chunk in [
+            b"[Script Info]\n[Events]\nDialogue:\x00".as_slice(),
+            b"[Graphics]\nattachment:\xff".as_slice(),
+        ] {
+            assert!(!scan_chunk_and_count_events(
+                chunk, &mut false, &mut false, &mut 0
+            ));
+        }
+    }
+
+    #[test]
+    fn w23_core12_corrupt_global_sentinel_does_not_flag_repeated_clean_restarts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join(".hlouis_session.lock");
+        fs::write(&marker, b"").expect("write malformed global sentinel");
+
+        for _ in 0..2 {
+            let sentinel = SessionSentinel::new(dir.path());
+            assert_eq!(sentinel.status(), LockStatus::Corrupt);
+            assert!(!sentinel.begin_session().expect("start"));
+            assert!(sentinel.is_owned_by_current_process());
+            assert!(!sentinel.was_unclean_shutdown());
+            sentinel.mark_clean_shutdown().expect("clean shutdown");
+            assert!(!sentinel.is_owned_by_current_process());
+            assert_eq!(
+                fs::read(&marker).expect("original global marker preserved"),
+                b""
+            );
+        }
     }
 
     #[test]

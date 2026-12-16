@@ -1186,6 +1186,8 @@ pub struct DialogHostState {
     pub mkv_picker: TrackPickerModel,
     pub mkv_mode: MultiTrackMode,
     pub recovery_files: Vec<String>,
+    /// Rows which can be opened as unsaved copies but cannot be discarded.
+    pub recovery_protected_count: usize,
     pub recovery_selected_idx: usize,
     pub recovery_status: Option<String>,
     pub mismatch_script_res: String,
@@ -1255,14 +1257,11 @@ impl Default for DialogHostState {
 impl DialogHostState {
     #[must_use]
     pub fn new() -> Self {
-        let mut models = DialogsState::default();
-        models.style_manager.selected_storage_style = Some("Default".to_owned());
-        models.style_manager.selected_script_style = Some("Default".to_owned());
         Self {
             open: None,
             open_help: None,
             about_logo_tex: AboutLogoTex(None),
-            models,
+            models: Self::initial_dialog_models(),
             properties_extra: PropertiesExtraState::default(),
             prefs_page: PrefsPage::General,
             tpp_show_advanced: false,
@@ -1299,6 +1298,7 @@ impl DialogHostState {
             mkv_picker: TrackPickerModel::default(),
             mkv_mode: MultiTrackMode::MergeSeparateStyles,
             recovery_files: Vec::new(),
+            recovery_protected_count: 0,
             recovery_selected_idx: 0,
             recovery_status: None,
             mismatch_script_res: "1280x720".to_owned(),
@@ -1355,6 +1355,13 @@ impl DialogHostState {
             modal_reveal_settled: None,
             resample_ycbcr_caches: Default::default(),
         }
+    }
+
+    fn initial_dialog_models() -> DialogsState {
+        let mut models = DialogsState::default();
+        models.style_manager.selected_storage_style = Some("Default".to_owned());
+        models.style_manager.selected_script_style = Some("Default".to_owned());
+        models
     }
 
     /// Synchronizes `JumpTo` frame-rate and resets the text edit buffers to the current
@@ -4691,17 +4698,23 @@ fn show_active_dialog_inner(
             let disc_lbl = catalog.get("prompt-recovery-discard").unwrap_or("Discard");
             let canc_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
             let has_entries = !host.recovery_files.is_empty();
+            let can_discard = host.recovery_files.len() > host.recovery_protected_count;
+            if host.recovery_protected_count != 0 {
+                ui.label(catalog.get("dlg-recovery-protected-note").unwrap_or(
+                    "Snapshots with unconfirmed ownership can be recovered as unsaved copies, but not discarded.",
+                ));
+            }
             let [rec_c, disc_c, canc_c] = ui_theme::dialog_footer_buttons(
                 ui,
                 [
                     (rec_lbl, has_entries, true),
-                    (disc_lbl, has_entries, false),
+                    (disc_lbl, can_discard, false),
                     (canc_lbl, true, false),
                 ],
             );
             if rec_c && has_entries {
                 out = Some(DialogAction::RecoverCrashFiles);
-            } else if disc_c && has_entries {
+            } else if disc_c && can_discard {
                 out = Some(DialogAction::DiscardCrashFiles);
             } else if canc_c {
                 out = Some(DialogAction::Close);

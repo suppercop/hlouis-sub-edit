@@ -259,3 +259,61 @@ fn sentinel_concurrent_claim_cleanup_discard_all_and_timestamp_formatting() {
         });
     harness.run();
 }
+
+#[test]
+fn w23_core12_one_pass_listing_keeps_live_hidden_and_unknown_recover_only() {
+    let dir = tempdir().expect("isolated recovery fixture");
+    let (live, _) = autosave::SessionLock::acquire(dir.path(), "live").expect("active session");
+    let valid = b"[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Ok\n";
+    for name in [
+        "live.AUTOSAVE.1700000000123.ass",
+        "unknown.AUTOSAVE.1700000000123.ass",
+        "plain.AUTOSAVE.1700000000123.ass",
+    ] {
+        std::fs::write(dir.path().join(name), valid).expect("snapshot fixture");
+    }
+    std::fs::write(dir.path().join("unknown.session.lock"), b"").expect("malformed marker");
+    std::fs::write(dir.path().join("unrelated.session.lock"), b"").expect("unrelated marker");
+
+    let (mut index, scripts) =
+        autosave::RecoveryLockIndex::scan_with_script_entries(dir.path()).expect("shared listing");
+    assert_eq!(scripts.len(), 3);
+    assert!(!index.may_offer_name("live.AUTOSAVE.1700000000123.ass", None));
+    assert!(index.may_offer_name("live.AUTOSAVE.1700000000123.ass", Some(&live)));
+    assert!(index.may_offer_name("unknown.AUTOSAVE.1700000000123.ass", None));
+
+    let report = scan_recoverable_scripts(dir.path()).expect("scan");
+    assert_eq!(report.entries.len(), 2);
+    assert_eq!(report.warnings.len(), 1);
+    assert!(report.warnings[0].contains("unknown.session.lock"));
+    let protected = report
+        .entries
+        .iter()
+        .find(|entry| entry.display_name.starts_with("unknown."))
+        .expect("malformed owner snapshot stays visible");
+    let candidate = autosave::RecoveryCandidate {
+        path: protected.autosave_path.clone(),
+        modified: protected.modified,
+    };
+    assert_eq!(
+        autosave::discard_snapshot(&candidate, None).expect("protect uncertain owner"),
+        autosave::DiscardOutcome::Protected
+    );
+    assert!(candidate.path.is_file());
+}
+
+#[test]
+fn w23_core12_no_marker_fast_path_still_checks_snapshot_pid() {
+    let dir = tempdir().expect("isolated recovery fixture");
+    let valid = b"[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Ok\n";
+    let pid = std::process::id();
+    for seq in 1..=3 {
+        let name = format!("live.p{pid}-{seq}.AUTOSAVE.1700000000123.ass");
+        std::fs::write(dir.path().join(name), valid).expect("snapshot fixture");
+    }
+    std::fs::write(dir.path().join("plain.AUTOSAVE.1700000000123.ass"), valid)
+        .expect("plain fixture");
+    let list = list_recoverable_scripts(dir.path()).expect("list");
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].display_name, "plain.AUTOSAVE.1700000000123.ass");
+}

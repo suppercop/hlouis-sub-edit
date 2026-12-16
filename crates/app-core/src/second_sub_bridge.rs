@@ -711,6 +711,18 @@ pub(crate) fn discover_second_sub_recoveries(
     if !(app.second_sub_lock_had_stale || app.previous_session_unclean == Some(true)) {
         return Ok(Vec::new());
     }
+    let mut locks = autosave::RecoveryLockIndex::scan(&app.autosave_cfg.autosave_dir)
+        .map_err(|e| AppError::Autosave(e.to_string()))?;
+    discover_second_sub_recoveries_with(app, &mut locks)
+}
+
+pub(crate) fn discover_second_sub_recoveries_with(
+    app: &EditorApp,
+    locks: &mut autosave::RecoveryLockIndex,
+) -> Result<Vec<autosave::RecoveryCandidate>, AppError> {
+    if !(app.second_sub_lock_had_stale || app.previous_session_unclean == Some(true)) {
+        return Ok(Vec::new());
+    }
     let sec_path = app.second_sub.as_ref().and_then(|s| s.path.as_deref());
     let stem = second_sub_autosave_stem(sec_path, app.second_sub_untitled_seq);
     let mut candidates = discover_recoveries(&app.autosave_cfg.autosave_dir, &stem, sec_path)
@@ -721,6 +733,7 @@ pub(crate) fn discover_second_sub_recoveries(
             .file_name()
             .and_then(|n| n.to_str())
             .is_some_and(autosave::is_second_sub_autosave_filename)
+            && locks.may_offer(c, app.second_sub_session_lock.as_ref())
     });
     Ok(candidates)
 }
@@ -743,9 +756,14 @@ impl EditorApp {
                 Ok(acquired) => acquired,
                 Err(err) => {
                     self.push_log_line(format!("ERROR second sub session lock: {err}"));
+                    self.offer_second_recovery_after_lock_issue();
                     return;
                 }
             };
+        let should_check_recovery = had_stale || !lock.recovery_warnings().is_empty();
+        for warning in lock.recovery_warnings() {
+            self.push_log_line(format!("WARN {warning}"));
+        }
         if let Some(other_pid) = lock.other_live_pid() {
             let fname = sec_path
                 .file_name()
@@ -761,14 +779,18 @@ impl EditorApp {
             }
         }
         self.second_sub_session_lock = Some(lock);
-        if had_stale {
-            // The stale lock is consumed by this acquire, so offer the crashed session's autosave
-            // now whatever opened the second subtitle (manual open, per-file prefs, Save As).
-            self.second_sub_lock_had_stale = true;
-            match discover_second_sub_recoveries(self) {
-                Ok(cands) => self.append_unique_recovery_candidates(cands),
-                Err(err) => self.push_log_line(format!("ERROR second sub recovery scan: {err}")),
-            }
+        if should_check_recovery {
+            self.offer_second_recovery_after_lock_issue();
+        }
+    }
+
+    fn offer_second_recovery_after_lock_issue(&mut self) {
+        // Keep offering a snapshot as an unsaved copy even if we couldn't claim
+        // the marker. The ownership gate still decides which rows may be discarded.
+        self.second_sub_lock_had_stale = true;
+        match discover_second_sub_recoveries(self) {
+            Ok(cands) => self.append_unique_recovery_candidates(cands),
+            Err(err) => self.push_log_line(format!("ERROR second sub recovery scan: {err}")),
         }
     }
 

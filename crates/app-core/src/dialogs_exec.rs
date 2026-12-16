@@ -441,10 +441,50 @@ pub(crate) fn try_run_dialog_command_with_ctx(
         "dialog/recovery/discard" => {
             let mut remaining = Vec::new();
             let mut failed = Vec::new();
-            for cand in app.recovery_candidates.drain(..) {
-                match std::fs::remove_file(&cand.path) {
-                    Ok(()) => {}
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            let protected = app
+                .shell
+                .catalog
+                .get("status-recovery-protected")
+                .unwrap_or("Snapshot changed or ownership is not confirmed; kept on disk.");
+            let candidates = std::mem::take(&mut app.recovery_candidates);
+            let mut locks = autosave::RecoveryLockIndex::scan(&app.autosave_cfg.autosave_dir);
+            for cand in candidates {
+                // A recover-only row is not part of a bulk deletion, even
+                // when already-deletable rows keep the Discard button enabled.
+                if locks.as_mut().is_ok_and(|index| {
+                    app.recovery_candidate_owner(&cand, index) == autosave::SnapshotOwner::Unknown
+                }) && cand.path.is_file()
+                {
+                    failed.push(format!("{}: {protected}", cand.path.display()));
+                    remaining.push(cand);
+                    continue;
+                }
+                let own = if cand
+                    .path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(autosave::is_second_sub_autosave_filename)
+                {
+                    app.second_sub_session_lock.as_ref()
+                } else {
+                    app.session_lock.as_ref()
+                };
+                match autosave::discard_snapshot(&cand, own) {
+                    Ok(autosave::DiscardOutcome::Removed | autosave::DiscardOutcome::Missing) => {}
+                    Ok(autosave::DiscardOutcome::Protected) => {
+                        failed.push(format!("{}: {protected}", cand.path.display()));
+                        // If a lock was quarantined after the dialog appeared,
+                        // the preserved candidate remains recoverable in place.
+                        if autosave::RecoveryLockIndex::scan(&app.autosave_cfg.autosave_dir)
+                            .is_ok_and(|mut fresh| {
+                                app.recovery_candidate_owner(&cand, &mut fresh)
+                                    == autosave::SnapshotOwner::Unknown
+                            })
+                            && cand.path.is_file()
+                        {
+                            remaining.push(cand);
+                        }
+                    }
                     Err(err) => {
                         failed.push(format!("{}: {err}", cand.path.display()));
                         remaining.push(cand);
@@ -472,7 +512,8 @@ pub(crate) fn try_run_dialog_command_with_ctx(
                     &format!("Failed to discard recovery file(s): {joined}"),
                 );
                 app.shell.dialogs.recovery_status = Some(msg.clone());
-                app.shell.dialogs.open = Some(ui_dialogs::ActiveDialog::CrashRecovery);
+                app.shell.dialogs.open = (!app.recovery_candidates.is_empty())
+                    .then_some(ui_dialogs::ActiveDialog::CrashRecovery);
                 app.notify_error(msg);
             }
             Ok(true)
