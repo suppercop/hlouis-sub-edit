@@ -596,18 +596,15 @@ fn install_mkv_primary(
 /// Updates the host after the active side of an undoable import changes. The document and its
 /// earlier history stay installed; only the current disk/GUI identity and stale jobs change.
 pub(crate) fn activate_mkv_history_side(app: &mut EditorApp) {
-    if app.shell.doc.imported_script_identity().is_none() {
+    let Some((title, path)) = app.shell.doc.imported_script_identity() else {
         debug_assert!(false, "an MKV history swap must have a file identity");
         return;
-    }
+    };
+    let title = title.to_owned();
+    let path = path.map(Path::to_path_buf);
     app.on_main_mkv_history_side_changed();
-    let (title, path) = app
-        .shell
-        .doc
-        .imported_script_identity()
-        .expect("the Main reset leaves the active import identity intact");
-    title.clone_into(&mut app.shell.script_name);
-    app.current_path = path.map(Path::to_path_buf);
+    app.shell.script_name = title;
+    app.current_path = path;
     app.transport.invalidate();
     app.visual_drag.invalidate();
     app.shell.video.overlay.pending_events.clear();
