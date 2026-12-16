@@ -103,6 +103,12 @@ pub enum AutosaveError {
         #[source]
         source: std::io::Error,
     },
+    #[error("the destination appeared before publication: {path}")]
+    DestinationAppeared {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("autosave operation was cancelled")]
     Cancelled,
     #[error("autosave worker thread failed to spawn: {0}")]
@@ -651,6 +657,95 @@ fn rename_with_retry_slow(
     Err(last_err)
 }
 
+/// Controls whether atomic publication can replace a destination directory entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AtomicPublication {
+    /// Use the existing replacement behaviour.
+    Replace,
+    /// The caller observed an absent destination and must not replace a newer publication.
+    #[cfg(windows)]
+    NoReplace,
+}
+
+impl AtomicPublication {
+    /// Retain the existing non-Windows behaviour; on Windows preserve confirmed absence at rename.
+    #[must_use]
+    pub const fn from_checked_absence(confirmed_absent: bool) -> Self {
+        #[cfg(windows)]
+        if confirmed_absent {
+            return Self::NoReplace;
+        }
+        let _ = confirmed_absent;
+        Self::Replace
+    }
+}
+
+/// Atomically writes and syncs the sibling temporary file, using the selected publication mode.
+///
+/// # Errors
+/// Returns an I/O error, or `AutosaveError::DestinationAppeared` if no-replace publication lost.
+pub fn write_atomic_with_publication(
+    dest: &Path,
+    bytes: &[u8],
+    publication: AtomicPublication,
+) -> Result<(), AutosaveError> {
+    let _ = write_atomic_inner_with_guard(
+        dest,
+        bytes,
+        matches!(publication, AtomicPublication::Replace),
+        true,
+        false,
+        publication,
+        || Ok::<(), AutosaveError>(()),
+    )?;
+    Ok(())
+}
+
+/// Atomically writes with the requested durability and returns the saved file metadata.
+///
+/// # Errors
+/// Returns an I/O error, or `AutosaveError::DestinationAppeared` if no-replace publication lost.
+pub fn write_atomic_metadata_with_publication(
+    dest: &Path,
+    bytes: &[u8],
+    durability_sync: bool,
+    publication: AtomicPublication,
+) -> Result<fs::Metadata, AutosaveError> {
+    match write_atomic_inner_with_guard(
+        dest,
+        bytes,
+        matches!(publication, AtomicPublication::Replace),
+        durability_sync,
+        true,
+        publication,
+        || Ok::<(), AutosaveError>(()),
+    )? {
+        Some(meta) => Ok(meta),
+        None => fs::metadata(dest).map_err(|err| classify_io_err(dest.to_path_buf(), err)),
+    }
+}
+
+fn publish_atomic_temp(
+    temp: &Path,
+    dest: &Path,
+    publication: AtomicPublication,
+) -> Result<(), AutosaveError> {
+    match publication {
+        AtomicPublication::Replace => {
+            rename_with_retry(temp, dest).map_err(|err| classify_io_err(dest.to_path_buf(), err))
+        }
+        #[cfg(windows)]
+        AtomicPublication::NoReplace => ffi::rename_no_replace(temp, dest).map_err(|err| {
+            let path = dest.to_path_buf();
+            if ffi::is_destination_already_present(&err) {
+                AutosaveError::DestinationAppeared { path, source: err }
+            } else {
+                classify_io_err(path, err)
+            }
+        }),
+    }
+}
+
 fn write_atomic_inner(
     dest: &Path,
     bytes: &[u8],
@@ -664,6 +759,7 @@ fn write_atomic_inner(
         check_existing_dest,
         durability_sync,
         want_metadata,
+        AtomicPublication::Replace,
         || Ok(()),
     )
 }
@@ -704,6 +800,7 @@ fn write_atomic_inner_with_guard<G, E>(
     check_existing_dest: bool,
     durability_sync: bool,
     want_metadata: bool,
+    publication: AtomicPublication,
     reserve_for_publish: impl FnOnce() -> Result<G, E>,
 ) -> Result<Option<fs::Metadata>, E>
 where
@@ -784,10 +881,10 @@ where
         }
     };
 
-    if let Err(err) = rename_with_retry(&temp_path, dest) {
+    if let Err(err) = publish_atomic_temp(&temp_path, dest, publication) {
         // Best-effort cleanup of our temp file before returning the primary rename error.
         let _ = fs::remove_file(&temp_path);
-        return Err(classify_io_err(dest.to_path_buf(), err).into());
+        return Err(err.into());
     }
 
     // Sync parent directory entry so the atomic rename survives power loss on POSIX filesystems.

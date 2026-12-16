@@ -6,7 +6,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use crate::{AutosaveError, SaveLockGuard, classify_io_err, write_atomic_inner_with_guard};
+use crate::{
+    AtomicPublication, AutosaveError, SaveLockGuard, classify_io_err,
+    write_atomic_inner_with_guard, write_atomic_with_publication,
+};
 
 type FileIdentity = (u64, [u8; 16]);
 
@@ -94,24 +97,47 @@ impl ExportDestination {
     /// Returns busy, changed, or a classified I/O error. It never reauthorizes a newer target.
     pub fn publish(&self, bytes: &[u8]) -> Result<(), ExportPublishError> {
         let path = self.path();
-        write_atomic_inner_with_guard(path, bytes, false, true, false, || {
-            let Some(guard) = SaveLockGuard::try_acquire_destination(path)? else {
-                return Err(ExportPublishError::Busy);
-            };
-            let current = observe(path).map_err(|err| classify_io_err(path.to_path_buf(), err))?;
-            if self.expected.as_ref().map(|v| &v.version) != current.as_ref().map(|v| &v.version) {
-                return Err(ExportPublishError::Changed);
-            }
-            if current.as_ref().is_some_and(|v| v.readonly) {
-                return Err(AutosaveError::ReadOnlyTarget {
-                    path: path.to_path_buf(),
-                    source: io::Error::new(io::ErrorKind::PermissionDenied, "target is read-only"),
+        if self.expected.is_none() {
+            // No separate destination lock or second open is needed for an absent target:
+            // the same-directory, no-replace rename is the conflict check.
+            return write_atomic_with_publication(path, bytes, AtomicPublication::NoReplace)
+                .map_err(|err| match err {
+                    AutosaveError::DestinationAppeared { .. } => ExportPublishError::Changed,
+                    other => ExportPublishError::Io(other),
+                });
+        }
+        write_atomic_inner_with_guard(
+            path,
+            bytes,
+            false,
+            true,
+            false,
+            AtomicPublication::Replace,
+            || {
+                let Some(guard) = SaveLockGuard::try_acquire_destination(path)? else {
+                    return Err(ExportPublishError::Busy);
+                };
+                let current =
+                    observe(path).map_err(|err| classify_io_err(path.to_path_buf(), err))?;
+                if self.expected.as_ref().map(|v| &v.version)
+                    != current.as_ref().map(|v| &v.version)
+                {
+                    return Err(ExportPublishError::Changed);
                 }
-                .into());
-            }
-            // Keep both the reservation and any newly opened handle alive across rename.
-            Ok((guard, current))
-        })
+                if current.as_ref().is_some_and(|v| v.readonly) {
+                    return Err(AutosaveError::ReadOnlyTarget {
+                        path: path.to_path_buf(),
+                        source: io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "target is read-only",
+                        ),
+                    }
+                    .into());
+                }
+                // Keep both the reservation and any newly opened handle alive across rename.
+                Ok((guard, current))
+            },
+        )
         .map(|_| ())
     }
 }

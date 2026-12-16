@@ -1278,8 +1278,10 @@ impl EditorApp {
                 return Err(AppError::Document("no second subtitle is open".to_owned()));
             };
             match encoding_override {
-                Some((enc, bom)) => sec.save_as_strict(dest, enc, bom),
-                None => sec.save_as(dest),
+                Some((enc, bom)) => {
+                    sec.save_as_strict_with_publication(dest, enc, bom, save_lock.publication)
+                }
+                None => sec.save_as_with_publication(dest, save_lock.publication),
             }
         };
         if let Err(e) = save_res {
@@ -1309,7 +1311,13 @@ impl EditorApp {
                 );
                 return Err(AppError::UnmappableEncoding { encoding, message });
             }
-            return Err(self.manual_save_error(dest, &e));
+            return Err(match &e {
+                SecondSubError::Autosave(error)
+                | SecondSubError::Document(document::DocumentError::Autosave(error)) => {
+                    self.manual_atomic_save_error(dest, error)
+                }
+                _ => self.manual_save_error(dest, &e),
+            });
         }
         let path_changed = save_lock.path_changed;
         drop(save_lock);

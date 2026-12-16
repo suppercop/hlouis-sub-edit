@@ -21,7 +21,10 @@ use ass_core::{
     EventTimeChange, KeyValueSection, ParseWarning, ScriptFile, Section, UndoHistory,
     serialize_ass, serialize_ass_bytes,
 };
-use autosave::{AutosaveError, write_atomic_fast, write_atomic_with_durability};
+use autosave::{
+    AtomicPublication, AutosaveError, write_atomic_fast, write_atomic_metadata_with_publication,
+    write_atomic_with_durability,
+};
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fmt;
@@ -1727,8 +1730,33 @@ impl DocumentController {
         has_bom: bool,
         durability_sync: bool,
     ) -> Result<(), DocumentError> {
+        self.save_as_strict_with_publication(
+            dest,
+            encoding,
+            has_bom,
+            durability_sync,
+            AtomicPublication::Replace,
+        )
+    }
+
+    /// Strict Save As with the destination publication policy selected by the caller.
+    pub fn save_as_strict_with_publication(
+        &mut self,
+        dest: &Path,
+        encoding: &str,
+        has_bom: bool,
+        durability_sync: bool,
+        publication: AtomicPublication,
+    ) -> Result<(), DocumentError> {
         let bytes = self.encode_script_strict(encoding, has_bom)?;
-        self.save_encoded_bytes_with_durability(dest, bytes, encoding, has_bom, durability_sync)
+        self.save_encoded_bytes_with_publication(
+            dest,
+            bytes,
+            encoding,
+            has_bom,
+            durability_sync,
+            publication,
+        )
     }
 
     /// Associates an already-decoded script with its backing file.
@@ -1769,14 +1797,31 @@ impl DocumentController {
         has_bom: bool,
         durability_sync: bool,
     ) -> Result<(), DocumentError> {
+        self.save_encoded_bytes_with_publication(
+            dest,
+            bytes,
+            encoding,
+            has_bom,
+            durability_sync,
+            AtomicPublication::Replace,
+        )
+    }
+
+    /// Saves the encoded document and updates its identity only after successful publication.
+    pub fn save_encoded_bytes_with_publication<'a>(
+        &mut self,
+        dest: &Path,
+        bytes: impl Into<Cow<'a, [u8]>>,
+        encoding: &str,
+        has_bom: bool,
+        durability_sync: bool,
+        publication: AtomicPublication,
+    ) -> Result<(), DocumentError> {
         self.settle_amend()?;
         self.undo.break_coalescing();
         let bytes = bytes.into();
-        let meta = if durability_sync {
-            write_atomic_with_durability(dest, &bytes, true)?
-        } else {
-            write_atomic_fast(dest, &bytes)?
-        };
+        let meta =
+            write_atomic_metadata_with_publication(dest, &bytes, durability_sync, publication)?;
         self.path = Some(dest.to_path_buf());
         encoding.clone_into(&mut self.encoding);
         encoding.clone_into(&mut self.detected_encoding);

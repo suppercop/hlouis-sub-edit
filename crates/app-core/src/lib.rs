@@ -386,6 +386,7 @@ struct LockedSaveDestination {
     _guard: autosave::SaveLockGuard,
     path_changed: bool,
     observation: Option<SaveDestinationObservation>,
+    publication: autosave::AtomicPublication,
 }
 
 #[derive(Clone, Copy)]
@@ -1413,6 +1414,14 @@ impl EditorApp {
         ))
     }
 
+    fn manual_atomic_save_error(&self, dest: &Path, error: &autosave::AutosaveError) -> AppError {
+        if matches!(error, autosave::AutosaveError::DestinationAppeared { .. }) {
+            self.save_conflict()
+        } else {
+            self.manual_save_error(dest, error)
+        }
+    }
+
     fn save_conflict(&self) -> AppError {
         let key = "save-document-changed";
         AppError::Document(self.shell.catalog.get(key).unwrap_or(key).to_owned())
@@ -1503,12 +1512,21 @@ impl EditorApp {
         {
             return Err(self.save_conflict());
         }
+        // Both conditions refer to a proven absence: an explicit destination observation or
+        // the already-checked current path of an imported, unstamped document. Publish without
+        // replacing on Windows so lock-free new Export can never be overwritten in this gap.
+        let confirmed_absent = observation
+            .as_ref()
+            .is_some_and(|obs| obs.previous.is_none())
+            || (!path_changed && doc.and_then(DocumentController::disk_stamp).is_none());
+        let publication = autosave::AtomicPublication::from_checked_absence(confirmed_absent);
         #[cfg(all(test, windows))]
         core01_publication_tests::after_save_reservation(dest);
         Ok(LockedSaveDestination {
             _guard: guard,
             path_changed,
             observation,
+            publication,
         })
     }
 
@@ -1555,15 +1573,23 @@ impl EditorApp {
             autobackup_err = Some(msg);
         }
         self.cancel_pending_main_autosaves();
-        if let Err(e) = self
-            .shell
-            .doc
-            .save_encoded_bytes_with_durability(dest, payload, enc, has_bom, false)
-        {
+        if let Err(e) = self.shell.doc.save_encoded_bytes_with_publication(
+            dest,
+            payload,
+            enc,
+            has_bom,
+            false,
+            save_lock.publication,
+        ) {
             if let Some(msg) = autobackup_err {
                 self.push_log_line(format!("ERROR {msg}"));
             }
-            return Err(self.manual_save_error(dest, &e));
+            return Err(match &e {
+                document::DocumentError::Autosave(error) => {
+                    self.manual_atomic_save_error(dest, error)
+                }
+                _ => self.manual_save_error(dest, &e),
+            });
         }
         if let Some(patch) = rebased_garbage {
             use project::GarbageSectionPatch::{Inserted, Removed, Replaced, Unchanged};

@@ -830,11 +830,11 @@ pub fn save_subtitle_any_format_for(
         })?;
         (written, bom)
     };
-    if let Err(e) = autosave::write_atomic(dest, &bytes) {
+    if let Err(e) = autosave::write_atomic_with_publication(dest, &bytes, save_lock.publication) {
         if let Some(msg) = autobackup_err {
             app.push_log_line(format!("ERROR {msg}"));
         }
-        return Err(app.manual_save_error(dest, &e));
+        return Err(app.manual_atomic_save_error(dest, &e));
     }
     if let Some(msg) = autobackup_err {
         app.notify_error(msg);

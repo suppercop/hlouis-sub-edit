@@ -722,7 +722,11 @@ fn spawn_export_new_contender(root: &Path, side: &str) -> std::process::Child {
     let profile = root.join(format!("profile-{side}"));
     fs::create_dir(&profile).expect("independent fake profile");
     std::process::Command::new(std::env::current_exe().expect("this exact test executable"))
-        .args(["--exact", "w23_core01_export_new_child_contender", "--nocapture"])
+        .args([
+            "--exact",
+            "w23_core01_export_new_child_contender",
+            "--nocapture",
+        ])
         .env("HLOUIS_CORE01_EXPORT_RACE_ROOT", root)
         .env("HLOUIS_CORE01_EXPORT_RACE_SIDE", side)
         .env("APPDATA", &profile)
@@ -750,7 +754,10 @@ fn w23_core01_new_export_two_processes_choose_one_winner_without_save_lock() {
     let b = spawn_export_new_contender(root, "B");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     while !root.join("ready-A").exists() || !root.join("ready-B").exists() {
-        assert!(std::time::Instant::now() < deadline, "contenders never both observed absence");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "contenders never both observed absence"
+        );
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     fs::write(root.join("publish-now"), []).expect("release both contenders");
@@ -766,19 +773,32 @@ fn w23_core01_new_export_two_processes_choose_one_winner_without_save_lock() {
             String::from_utf8_lossy(&output.stderr)
         );
         if stdout.contains(&format!("CORE01_NEW_EXPORT_WIN_{side}")) {
-            assert!(winner.replace(side).is_none(), "both processes reported winning");
+            assert!(
+                winner.replace(side).is_none(),
+                "both processes reported winning"
+            );
         } else {
-            assert!(stdout.contains(&format!("CORE01_NEW_EXPORT_CONFLICT_{side}")), "{stdout}");
+            assert!(
+                stdout.contains(&format!("CORE01_NEW_EXPORT_CONFLICT_{side}")),
+                "{stdout}"
+            );
             lost += 1;
         }
     }
     let winning_text = format!("New Export winner {}", winner.expect("exactly one winner"));
     assert_eq!(lost, 1);
-    assert!(fs::read_to_string(&dest).expect("published bytes").contains(&winning_text));
+    assert!(
+        fs::read_to_string(&dest)
+            .expect("published bytes")
+            .contains(&winning_text)
+    );
     drop(save_reservation);
     for entry in fs::read_dir(root).expect("fixture output directory") {
         let name = entry.expect("fixture entry").file_name();
         let name = name.to_string_lossy();
-        assert!(!name.contains(".tmp-") && !name.ends_with(".save.lock"), "{name}");
+        assert!(
+            !name.contains(".tmp-") && !name.ends_with(".save.lock"),
+            "{name}"
+        );
     }
 }

@@ -42,7 +42,11 @@ fn child_publish(root: &Path, dest: &Path, kind: &str) {
     let profile = root.join("separate-child-profile");
     std::fs::create_dir(&profile).expect("isolated profile");
     let output = Command::new(std::env::current_exe().expect("this exact test binary"))
-        .args(["--exact", "core01_publication_tests::w23_core01_causal_winner_child", "--nocapture"])
+        .args([
+            "--exact",
+            "core01_publication_tests::w23_core01_causal_winner_child",
+            "--nocapture",
+        ])
         .env("HLOUIS_CORE01_CAUSAL_DEST", dest)
         .env("HLOUIS_CORE01_CAUSAL_KIND", kind)
         .env("APPDATA", &profile)
@@ -77,9 +81,16 @@ fn w23_core01_causal_winner_child() {
                 Some("srt") => ui_dialogs_extra::ExportFormat::Srt,
                 _ => ui_dialogs_extra::ExportFormat::Ass,
             };
-            let opts = ui_dialogs_extra::ExportOptions { format, ..Default::default() };
-            ui_dialogs_extra::export_script_to_path(&script_with_text("Child Export winner"), &opts, &dest)
-                .expect("publish new Export even with the parent holding its Save lock");
+            let opts = ui_dialogs_extra::ExportOptions {
+                format,
+                ..Default::default()
+            };
+            ui_dialogs_extra::export_script_to_path(
+                &script_with_text("Child Export winner"),
+                &opts,
+                &dest,
+            )
+            .expect("publish new Export even with the parent holding its Save lock");
         }
         _ => panic!("unexpected synthetic child route"),
     }
@@ -96,7 +107,9 @@ impl ManualRoute {
     fn run(self, app: &mut EditorApp, dest: &Path) -> Result<(), AppError> {
         match self {
             Self::Main => app.save_as(dest),
-            Self::Generic => file_menu::save_subtitle_any_format_for(app, dest, "UTF-8", false, None),
+            Self::Generic => {
+                file_menu::save_subtitle_any_format_for(app, dest, "UTF-8", false, None)
+            }
             Self::Second => app.save_second_subtitle_as(dest),
         }
     }
@@ -115,25 +128,45 @@ fn w23_core01_real_export_after_save_absence_check_cannot_be_clobbered_by_any_sa
         let mut app = test_editor(&root, "Unpublished Main");
         let second_src = root.join("original-second.ass");
         if matches!(route, ManualRoute::Second) {
-            std::fs::write(&second_src, ass_core::serialize_ass_bytes(&script_with_text("Original second"))).expect("Second seed");
+            std::fs::write(
+                &second_src,
+                ass_core::serialize_ass_bytes(&script_with_text("Original second")),
+            )
+            .expect("Second seed");
             app.open_second_subtitle(&second_src).expect("open Second");
             app.set_second_subtitle_mode(second_sub::SecondSubMode::Editable);
-            app.second_sub.as_mut().expect("Second state").doc
-                .amend_text(0, "edit fixture", "Unpublished Second").expect("edit Second");
+            app.second_sub
+                .as_mut()
+                .expect("Second state")
+                .doc
+                .amend_text(0, "edit fixture", "Unpublished Second")
+                .expect("edit Second");
         } else {
-            app.shell.doc.amend_text(0, "edit fixture", "Unpublished Main").expect("edit Main");
+            app.shell
+                .doc
+                .amend_text(0, "edit fixture", "Unpublished Main")
+                .expect("edit Main");
         }
         AFTER_SAVE_RESERVATION.with_borrow_mut(|hook| {
             let path = dest.clone();
             let base = root.clone();
             *hook = Some(Box::new(move |observed| {
                 assert_eq!(observed, path);
-                assert!(!observed.exists(), "Save confirmed absence under its reservation");
+                assert!(
+                    !observed.exists(),
+                    "Save confirmed absence under its reservation"
+                );
                 child_publish(&base, observed, "export");
             }));
         });
-        let err = route.run(&mut app, &dest).expect_err("Save must not replace new Export");
-        let expected = app.shell.catalog.get("save-document-changed").expect("unchanged Save message");
+        let err = route
+            .run(&mut app, &dest)
+            .expect_err("Save must not replace new Export");
+        let expected = app
+            .shell
+            .catalog
+            .get("save-document-changed")
+            .expect("unchanged Save message");
         assert!(err.to_string().contains(expected), "{err}");
         let content = std::fs::read_to_string(&dest).expect("winner exists");
         assert!(content.contains("Child Export winner") && !content.contains("Unpublished"));
@@ -173,7 +206,10 @@ fn w23_core01_new_export_after_observed_absence_cannot_clobber_real_save_first()
             &dest,
             None,
             &cat,
-            ExportFilterRunners { run_automation_filter: Some(&mut run), ..Default::default() },
+            ExportFilterRunners {
+                run_automation_filter: Some(&mut run),
+                ..Default::default()
+            },
         )
         .expect_err("Export must not replace Save As winner");
     assert_eq!(Some(err.as_str()), cat.get("export-destination-changed"));
