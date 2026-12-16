@@ -1,4 +1,4 @@
-//! Confirmation-time identity for Export targets. Save uses its separate byte-based DiskStamp.
+//! Confirmation-time identity for Export targets. Save uses its separate byte-based `DiskStamp`.
 
 use std::fs::{self, File, OpenOptions};
 use std::io;

@@ -668,6 +668,36 @@ fn write_atomic_inner(
     )
 }
 
+fn check_atomic_destination(dest: &Path) -> Result<(), AutosaveError> {
+    // Fail fast if an existing target is a directory or marked read-only, using handle-free
+    // `symlink_metadata` (`GetFileAttributesExW` on Windows) for non-symlink paths.
+    if let Ok(sym_meta) = fs::symlink_metadata(dest) {
+        let resolved = if sym_meta.file_type().is_symlink() {
+            fs::metadata(dest).ok()
+        } else {
+            Some(sym_meta)
+        };
+        if let Some(meta) = resolved {
+            if meta.is_dir() {
+                return Err(AutosaveError::Io {
+                    path: dest.to_path_buf(),
+                    source: std::io::Error::new(
+                        ErrorKind::IsADirectory,
+                        "target path is a directory",
+                    ),
+                });
+            }
+            if meta.permissions().readonly() {
+                return Err(AutosaveError::ReadOnlyTarget {
+                    path: dest.to_path_buf(),
+                    source: std::io::Error::new(ErrorKind::PermissionDenied, "target is read-only"),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 fn write_atomic_inner_with_guard<G, E>(
     dest: &Path,
     bytes: &[u8],
@@ -685,37 +715,7 @@ where
     };
 
     if check_existing_dest {
-        // Fail fast if an existing target is a directory or marked read-only, using handle-free
-        // `symlink_metadata` (`GetFileAttributesExW` on Windows) for non-symlink paths.
-        if let Ok(sym_meta) = fs::symlink_metadata(dest) {
-            let resolved = if sym_meta.file_type().is_symlink() {
-                fs::metadata(dest).ok()
-            } else {
-                Some(sym_meta)
-            };
-            if let Some(meta) = resolved {
-                if meta.is_dir() {
-                    return Err(AutosaveError::Io {
-                        path: dest.to_path_buf(),
-                        source: std::io::Error::new(
-                            ErrorKind::IsADirectory,
-                            "target path is a directory",
-                        ),
-                    }
-                    .into());
-                }
-                if meta.permissions().readonly() {
-                    return Err(AutosaveError::ReadOnlyTarget {
-                        path: dest.to_path_buf(),
-                        source: std::io::Error::new(
-                            ErrorKind::PermissionDenied,
-                            "target is read-only",
-                        ),
-                    }
-                    .into());
-                }
-            }
-        }
+        check_atomic_destination(dest)?;
     }
 
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
