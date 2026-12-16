@@ -1119,6 +1119,7 @@ dlg-resample-source-title = Source Resolution
 dlg-resample-dest-title = Destination Resolution
 dlg-resample-from-script = From script
 dlg-resample-ycbcr-matrix = YCbCr Matrix:
+dlg-resample-ycbcr-none = None
 dlg-resample-ar-title = Aspect Ratio Handling
 dlg-resample-ar-manual = Manual
 dlg-resample-margin-offset = Margin offset

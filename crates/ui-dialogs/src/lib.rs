@@ -7445,6 +7445,55 @@ mod tests {
     }
 
     #[test]
+    fn g7_resample_ycbcr_none_displays_localized_text_but_keeps_ass_tokens() {
+        use egui_kittest::kittest::By;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        for (locale, display) in [(Locale::En, "None"), (Locale::Vi, "Không chỉ định")] {
+            let pal = theme::palette(ThemeSpec::Dark);
+            let cat = Catalog::for_locale(locale);
+            let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+            let mut host = DialogHostState::new();
+            host.resample_extra.source_ycbcr_matrix.clear();
+            host.models.resample.ycbcr_matrix = Some("None".to_owned());
+            let model = Rc::new(RefCell::new(host));
+            let model_ui = Rc::clone(&model);
+            let mut inited = false;
+            let mut h = Harness::builder()
+                .with_size(Vec2::new(740.0, 660.0))
+                .with_accessibility_check(false)
+                .build_ui(move |ui| {
+                    if !inited {
+                        ui.ctx().set_fonts(fonts.clone());
+                        inited = true;
+                    }
+                    let _ = assistants::show_resample_dialog(
+                        ui,
+                        &mut model_ui.borrow_mut(),
+                        &pal,
+                        &cat,
+                    );
+                });
+            h.run_steps(6);
+
+            let localized = h
+                .query_all(
+                    By::new()
+                        .role(egui::accesskit::Role::ComboBox)
+                        .value(display),
+                )
+                .count();
+            assert_eq!(localized, 2, "both YCbCr boxes must display {display:?}");
+            assert_eq!(model.borrow().resample_extra.source_ycbcr_matrix, "");
+            assert_eq!(
+                model.borrow().models.resample.ycbcr_matrix.as_deref(),
+                Some("None")
+            );
+        }
+    }
+
+    #[test]
     fn crash_recovery_selects_second_candidate_and_stays_open_on_recover() {
         use egui_kittest::Harness;
         use egui_kittest::kittest::Queryable as _;

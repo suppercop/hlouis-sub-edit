@@ -72,6 +72,20 @@ fn w22_d17_giao_dien_and_bo_cuc_are_not_shared_between_concepts() {
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
+#[test]
+fn g7_vi_recovery_labels_distinguish_bulk_delete_from_selected_delete() {
+    let cat = Catalog::for_locale(Locale::Vi);
+    assert_eq!(
+        cat.get("prompt-recovery-discard"),
+        Some("Xóa các bản khôi phục")
+    );
+    assert_eq!(cat.get("recovery-discard"), Some("Xóa bản đã chọn"));
+    assert_eq!(
+        cat.get("status-recovery-discarded"),
+        Some("Đã xóa các bản khôi phục sau sự cố.")
+    );
+}
+
 /// Help texts that tell the user where to change the theme name the real View menu labels.
 #[test]
 fn w22_d17_help_menu_path_to_theme_matches_the_menu() {
