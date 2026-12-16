@@ -500,9 +500,8 @@ impl ScriptBackingHistory {
 }
 
 #[derive(Default)]
-struct DocumentColdState {
-    // Use the old 24-byte flush-error slot. Ordinary documents store neither allocation.
-    last_flush_error: Option<Box<str>>,
+struct DocumentColdData {
+    last_flush_error: Option<String>,
     script_backings: Option<Box<ScriptBackingHistory>>,
 }
 
@@ -555,7 +554,9 @@ pub struct DocumentController {
     saved_undo_depth: Option<usize>,
     undo_min_steps: usize,
     last_load_warnings: Vec<ParseWarning>,
-    cold: DocumentColdState,
+    // Like the former Option<String>, this has the niche of Option<Vec<_>>.
+    // The private vector holds one item, allocated only for an import or a flush error.
+    cold: Option<Vec<DocumentColdData>>,
 }
 
 impl Default for DocumentController {
@@ -606,7 +607,7 @@ impl DocumentController {
             saved_undo_depth: Some(0),
             undo_min_steps: DEFAULT_MIN_HISTORY_STEPS,
             last_load_warnings: Vec::new(),
-            cold: DocumentColdState::default(),
+            cold: None,
         }
     }
 
@@ -788,7 +789,7 @@ impl DocumentController {
         self.undo.break_coalescing();
         if let Err(err) = self.flush_amend_for_selection(active) {
             eprintln!("document: set_selection_presorted failed to flush pending amend: {err}");
-            self.cold.last_flush_error = Some(err.to_string().into_boxed_str());
+            self.update_cold_data(|data| data.last_flush_error = Some(err.to_string()));
         }
         let count = self
             .script
@@ -831,7 +832,7 @@ impl DocumentController {
     pub fn set_selection(&mut self, active: Option<usize>, selected: &[usize]) {
         if let Err(err) = self.flush_amend_for_selection(active) {
             eprintln!("document: set_selection failed to flush pending amend: {err}");
-            self.cold.last_flush_error = Some(err.to_string().into_boxed_str());
+            self.update_cold_data(|data| data.last_flush_error = Some(err.to_string()));
         }
         self.apply_selection_state(active, selected);
     }
@@ -839,7 +840,38 @@ impl DocumentController {
     /// Returns and clears the last error captured by [`Self::set_selection`], if any.
     #[must_use]
     pub fn take_last_flush_error(&mut self) -> Option<String> {
-        self.cold.last_flush_error.take().map(Into::into)
+        self.cold_data_mut()?.last_flush_error.take()
+    }
+
+    fn cold_data_mut(&mut self) -> Option<&mut DocumentColdData> {
+        self.cold.as_deref_mut()?.first_mut()
+    }
+
+    #[cold]
+    fn update_cold_data(&mut self, update: impl FnOnce(&mut DocumentColdData)) {
+        if let Some(data) = self.cold_data_mut() {
+            update(data);
+        } else {
+            let mut data = DocumentColdData::default();
+            update(&mut data);
+            self.cold = Some(vec![data]);
+        }
+    }
+
+    fn script_backings(&self) -> Option<&ScriptBackingHistory> {
+        self.cold.as_deref()?.first()?.script_backings.as_deref()
+    }
+
+    fn script_backings_mut(&mut self) -> Option<&mut ScriptBackingHistory> {
+        self.cold_data_mut()?.script_backings.as_deref_mut()
+    }
+
+    fn take_script_backings(&mut self) -> Option<Box<ScriptBackingHistory>> {
+        self.cold_data_mut()?.script_backings.take()
+    }
+
+    fn set_script_backings(&mut self, history: Box<ScriptBackingHistory>) {
+        self.update_cold_data(|data| data.script_backings = Some(history));
     }
 
     /// Whether the document has unsaved edits relative to the last save/open.
@@ -1635,7 +1667,7 @@ impl DocumentController {
         }
         let has_bom = incoming.has_bom;
         let active_line = incoming.events().next().map(|_| 0);
-        let mut history = self.cold.script_backings.take().unwrap_or_default();
+        let mut history = self.take_script_backings().unwrap_or_default();
         history.active_identity = Some(ScriptHistoryIdentity {
             display_name: old_name.to_owned(),
             host_path: old_host_path.map(Path::to_path_buf),
@@ -1667,7 +1699,7 @@ impl DocumentController {
         history
             .entries
             .insert(history.base + self.desc_cursor, inactive);
-        self.cold.script_backings = Some(history);
+        self.set_script_backings(history);
         self.descs.push_back(DescEntry {
             desc: UndoDescription::from_str_slice(description),
             commit_type: CommitType::EVERYTHING.union(CommitType::SCRIPT_SWAP),
@@ -1689,7 +1721,7 @@ impl DocumentController {
     /// File identity of the current side of a script import; after Save As use its actual new path.
     #[must_use]
     pub fn imported_script_identity(&self) -> Option<(&str, Option<&Path>)> {
-        let identity = self.cold.script_backings.as_ref()?.active_identity.as_ref()?;
+        let identity = self.script_backings()?.active_identity.as_ref()?;
         let path = self.path();
         if path == identity.document_path_at_capture.as_deref() {
             return Some((&identity.display_name, identity.host_path.as_deref()));
@@ -1730,7 +1762,7 @@ impl DocumentController {
     #[cold]
     #[inline(never)]
     fn advance_history_base(&mut self, evicted: usize) {
-        if let Some(history) = self.cold.script_backings.as_mut() {
+        if let Some(history) = self.script_backings_mut() {
             history.base += evicted;
             while history
                 .entries
@@ -1745,9 +1777,10 @@ impl DocumentController {
     #[cold]
     #[inline(never)]
     fn truncate_redo_descriptions(&mut self) {
-        self.descs.truncate(self.desc_cursor);
-        if let Some(history) = self.cold.script_backings.as_mut() {
-            history.truncate_redo(self.desc_cursor);
+        let cursor = self.desc_cursor;
+        self.descs.truncate(cursor);
+        if let Some(history) = self.script_backings_mut() {
+            history.truncate_redo(cursor);
         }
     }
 
@@ -1755,7 +1788,6 @@ impl DocumentController {
     #[inline(never)]
     fn finish_import_history_step(
         &mut self,
-        desc: UndoDescription,
         redo: bool,
     ) -> Result<Option<UndoDescription>, DocumentError> {
         if !self.restore_import_backing(redo) {
@@ -1770,6 +1802,8 @@ impl DocumentController {
             }
             return Err(DocumentError::MissingImportedScriptBacking);
         }
+        let index = self.desc_cursor - usize::from(redo);
+        let desc = self.descs[index].desc.clone();
         self.clamp_selection();
         self.commit_id = self.commit_id.wrapping_add(1);
         self.non_text_revision = self.non_text_revision.wrapping_add(1);
@@ -1782,7 +1816,7 @@ impl DocumentController {
     }
 
     fn restore_import_backing(&mut self, redo: bool) -> bool {
-        let Some(mut history) = self.cold.script_backings.take() else {
+        let Some(mut history) = self.take_script_backings() else {
             return false;
         };
         // On redo the cursor is already one step past the entry just replayed.
@@ -1793,7 +1827,7 @@ impl DocumentController {
         } else {
             false
         };
-        self.cold.script_backings = Some(history);
+        self.set_script_backings(history);
         restored
     }
 
@@ -1809,16 +1843,21 @@ impl DocumentController {
         let (desc, commit_type) = if self.desc_cursor > 0 {
             self.desc_cursor -= 1;
             let e = &self.descs[self.desc_cursor];
-            (e.desc.clone(), e.commit_type)
+            let commit_type = e.commit_type;
+            if commit_type.contains(CommitType::ORDER) {
+                if commit_type.contains(CommitType::SCRIPT_SWAP) {
+                    return self.finish_import_history_step(false);
+                }
+                let desc = e.desc.clone();
+                self.clamp_selection();
+                (desc, commit_type)
+            } else {
+                (e.desc.clone(), commit_type)
+            }
         } else {
+            self.clamp_selection();
             (UndoDescription::EMPTY, CommitType::EVERYTHING)
         };
-        if commit_type.contains(CommitType::ORDER) {
-            if commit_type.contains(CommitType::SCRIPT_SWAP) {
-                return self.finish_import_history_step(desc, false);
-            }
-            self.clamp_selection();
-        }
         self.commit_id = self.commit_id.wrapping_add(1);
         self.non_text_revision = self.non_text_revision.wrapping_add(1);
         if commit_type.contains(CommitType::ATTACHMENTS) {
@@ -1842,16 +1881,21 @@ impl DocumentController {
         let (desc, commit_type) = if self.desc_cursor < self.descs.len() {
             let e = &self.descs[self.desc_cursor];
             self.desc_cursor += 1;
-            (e.desc.clone(), e.commit_type)
+            let commit_type = e.commit_type;
+            if commit_type.contains(CommitType::ORDER) {
+                if commit_type.contains(CommitType::SCRIPT_SWAP) {
+                    return self.finish_import_history_step(true);
+                }
+                let desc = e.desc.clone();
+                self.clamp_selection();
+                (desc, commit_type)
+            } else {
+                (e.desc.clone(), commit_type)
+            }
         } else {
+            self.clamp_selection();
             (UndoDescription::EMPTY, CommitType::EVERYTHING)
         };
-        if commit_type.contains(CommitType::ORDER) {
-            if commit_type.contains(CommitType::SCRIPT_SWAP) {
-                return self.finish_import_history_step(desc, true);
-            }
-            self.clamp_selection();
-        }
         self.commit_id = self.commit_id.wrapping_add(1);
         self.non_text_revision = self.non_text_revision.wrapping_add(1);
         if commit_type.contains(CommitType::ATTACHMENTS) {
@@ -2208,7 +2252,7 @@ impl DocumentController {
         self.undo = UndoHistory::with_budget(max_bytes, self.undo_min_steps);
         self.descs.clear();
         self.desc_cursor = 0;
-        self.cold = DocumentColdState::default();
+        self.cold = None;
         self.amend_text_idx = usize::MAX;
         self.amend_state = None;
         let count = self
@@ -3306,7 +3350,8 @@ mod sparse_backing_tests {
             offset_of!(DocumentController, listeners),
         );
         // Recorded from exact Windows x64 main dd39331 with the repository's pinned toolchain.
-        assert_eq!(size_of::<DocumentColdState>(), 24);
+        assert_eq!(size_of::<Option<Vec<DocumentColdData>>>(), 24);
+        assert_eq!(offset_of!(DocumentController, cold), 496);
         assert_eq!(size_of::<DocumentController>(), 592);
         assert_eq!(
             [
@@ -3359,15 +3404,64 @@ mod sparse_backing_tests {
         doc.replace_script_as_import(labelled_script('B'), "import B", "A", None, "B".into())
             .expect("import B");
         let before = doc.commit_id;
-        let backing = doc.cold.script_backings.take();
-        assert!(matches!(doc.undo(), Err(DocumentError::MissingImportedScriptBacking)));
+        let backing = doc
+            .take_script_backings()
+            .expect("retain backing for repair");
+        assert!(matches!(
+            doc.undo(),
+            Err(DocumentError::MissingImportedScriptBacking)
+        ));
         assert_eq!(doc.desc_cursor, 1);
         assert_eq!(doc.undo.undo_len(), 1);
         assert_eq!(doc.commit_id, before);
-        assert_eq!(doc.script().events().next().expect("B").text(), "B".repeat(4096));
-        doc.cold.script_backings = backing;
+        assert_eq!(
+            doc.script().events().next().expect("B").text(),
+            "B".repeat(4096)
+        );
+        doc.set_script_backings(backing);
         doc.undo().expect("recover after returning backing");
-        assert_eq!(doc.script().events().next().expect("A").text(), "A".repeat(4096));
+        assert_eq!(
+            doc.script().events().next().expect("A").text(),
+            "A".repeat(4096)
+        );
+    }
+
+    #[test]
+    fn sparse_cold_slot_keeps_flush_error_and_import_independently_until_reload() {
+        let dir = tempfile::tempdir().expect("temporary test directory");
+        let path = dir.path().join("cold-slot.ass");
+        let mut doc = DocumentController::new(labelled_script('A'));
+        assert!(doc.cold.is_none());
+
+        doc.update_cold_data(|data| data.last_flush_error = Some("pending flush error".into()));
+        doc.replace_script_as_import(labelled_script('B'), "import B", "A", None, "B".into())
+            .expect("import B");
+        assert_eq!(
+            doc.take_last_flush_error().as_deref(),
+            Some("pending flush error")
+        );
+        assert!(doc.take_last_flush_error().is_none());
+        doc.undo().expect("undo import");
+        assert_eq!(
+            doc.script().events().next().expect("A").text(),
+            "A".repeat(4096)
+        );
+        doc.redo().expect("redo import");
+        assert_eq!(
+            doc.script().events().next().expect("B").text(),
+            "B".repeat(4096)
+        );
+
+        doc.save_as(&path).expect("save imported script");
+        doc.update_cold_data(|data| data.last_flush_error = Some("older flush error".into()));
+        doc.reload_from_disk().expect("reload imported script");
+        assert!(doc.cold.is_none());
+        assert_eq!(doc.undo_len(), 0);
+        assert!(doc.take_last_flush_error().is_none());
+        assert_eq!(
+            doc.script().events().next().expect("B").text(),
+            "B".repeat(4096)
+        );
     }
 
     #[test]
@@ -3380,8 +3474,7 @@ mod sparse_backing_tests {
         doc.set_undo_budget(1024, 1);
         assert_eq!(doc.undo_len(), 1);
         assert_eq!(
-            doc.cold.script_backings
-                .as_ref()
+            doc.script_backings()
                 .expect("import backing store")
                 .entries
                 .len(),
@@ -3413,8 +3506,7 @@ mod sparse_backing_tests {
         )
         .expect("branch history");
         assert!(
-            doc.cold.script_backings
-                .as_ref()
+            doc.script_backings()
                 .expect("import map")
                 .entries
                 .is_empty()
