@@ -22,14 +22,17 @@ fn list_recoverable_skips_dirs_empty_and_corrupt_and_accepts_uppercase_ass() {
     )
     .expect("corrupt");
     std::fs::write(
-        dir.path().join("UPPER.AUTOSAVE.1700000000000-1.ASS"),
+        dir.path().join("UPPER.AUTOSAVE.1700000000000-0001.ASS"),
         b"[Script Info]\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Hi\n",
     )
     .expect("upper");
 
     let list = list_recoverable_scripts(dir.path()).expect("list");
     assert_eq!(list.len(), 1);
-    assert_eq!(list[0].display_name, "UPPER.AUTOSAVE.1700000000000-1.ASS");
+    assert_eq!(
+        list[0].display_name,
+        "UPPER.AUTOSAVE.1700000000000-0001.ASS"
+    );
     assert_eq!(list[0].event_line_count, 1);
 
     // atomic_save_with_fsync uses unique temp files and cleans up on real errors.

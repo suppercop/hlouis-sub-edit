@@ -15,6 +15,9 @@ const DECOYS: &[&str] = &[
     "x.AUTOSAVE.ass.bak",
     "AUTOSAVE.ass",
     "mixed.aUtOsAvE.notes.ASS",
+    "owner.AUTOSAVE.-0001.ass",
+    "owner.AUTOSAVE.1700000000000-12x4.ass",
+    "owner.AUTOSAVE.1700000000000-0001.ass.notes.ass",
     "owner.AUTOSAVE.1700000000000-no-sequence.ass",
     "owner.AUTOSAVE.1700000000000-1.ass",
     "owner.AUTOSAVE.1000-0001.ass",
@@ -112,7 +115,26 @@ fn core13_age_prune_preserves_user_filenames_and_removes_real_old_snapshots() {
     let decoys: Vec<_> = DECOYS.iter().map(|name| dir.add(name)).collect();
     let real: Vec<_> = REAL.iter().map(|name| dir.add(name)).collect();
     let now = UNIX_EPOCH + Duration::from_secs(1_700_259_200);
+    let fresh = dir.add("recent.AUTOSAVE.1700259200000-10000.ass");
+    File::options()
+        .write(true)
+        .open(&fresh)
+        .expect("open recent fixture")
+        .set_times(FileTimes::new().set_modified(now - Duration::from_secs(60)))
+        .expect("mark five-digit fixture as current");
+    let before = list_autosave_groups(dir.path()).expect("list before prune");
+    assert!(
+        before
+            .iter()
+            .flat_map(|group| &group.versions)
+            .any(|version| version.path == fresh),
+        "five-digit sequence must be offered before pruning",
+    );
     let removed = prune_expired_autosaves(dir.path(), 1, now).expect("age-based retention");
+    assert_eq!(
+        fs::read(&fresh).expect("recent five-digit snapshot kept"),
+        PAYLOAD
+    );
     let lost: Vec<_> = decoys.iter().filter(|path| !path.exists()).collect();
     assert!(lost.is_empty(), "retention deleted ordinary ASS: {lost:?}");
     assert_eq!(removed, real.len(), "expired genuine snapshots still prune");
