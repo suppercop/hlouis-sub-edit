@@ -664,7 +664,7 @@ fn wait_mkv_idle(app: &mut EditorApp) {
 
 #[test]
 fn mkv_direct_open_mru_waits_for_successful_picker_import() {
-    use mkv_import::MultiTrackMode::{MergeSeparateStyles, SeparateScripts};
+    use mkv_import::MultiTrackMode::SeparateScripts;
 
     let dir = tempdir().expect("tempdir");
     let path = dir.path().join("direct.mkv");
@@ -735,18 +735,55 @@ fn mkv_direct_open_mru_waits_for_successful_picker_import() {
     let with_direct = [std::slice::from_ref(&path), &recent].concat();
     assert_eq!(app.shell.file_menu.recent_files, with_direct);
 
-    // Another successful picker import through the synchronous entry promotes only its own path.
+    // The explicit merge is an edit of Main, not a new session for Second.
     let merge = dir.path().join("merge.mks");
     fs::write(&merge, build_multi_track_mkv(3, 1)).expect("write merge fixture");
-    open_mkv_from_file_menu(&mut app, &ctx, merge.clone());
-    assert_eq!(app.shell.file_menu.recent_files, with_direct);
-    app.shell.pending_mkv_import = Some((vec![1, 2, 3], MergeSeparateStyles));
+    assert_mkv_mru_main_merge_preserves_second(&mut app, &ctx, &merge, &with_direct);
+}
+
+fn assert_mkv_mru_main_merge_preserves_second(
+    app: &mut EditorApp,
+    ctx: &egui::Context,
+    merge: &Path,
+    previous_recent: &[PathBuf],
+) {
+    let second_snapshot = |app: &EditorApp| {
+        let sec = app.second_sub.as_ref().expect("keep existing Second");
+        (
+            sec.doc.instance_id(),
+            sec.path.clone(),
+            sec.doc.path().map(Path::to_path_buf),
+            serialize_ass(sec.doc.script()),
+            sec.doc.is_dirty(),
+            sec.doc.undo_len(),
+            sec.doc.can_redo(),
+        )
+    };
+    let second_before = second_snapshot(app);
+    let main_before = serialize_ass(app.shell.doc.script());
+    let earlier_undo_steps = app.shell.doc.undo_len();
+    open_mkv_from_file_menu(app, ctx, merge.to_path_buf());
+    assert_eq!(app.shell.file_menu.recent_files.as_slice(), previous_recent);
+    app.shell.pending_mkv_import = Some((
+        vec![1, 2, 3],
+        mkv_import::MultiTrackMode::MergeSeparateStyles,
+    ));
     assert_eq!(app.import_selected_mkv_tracks().expect("merge import"), 3);
-    assert!(app.second_sub.is_none());
-    assert_eq!(
-        app.shell.file_menu.recent_files,
-        [[merge].as_slice(), &with_direct].concat()
-    );
+    let expected_recent = [&[merge.to_path_buf()][..], previous_recent].concat();
+    assert_eq!(app.shell.file_menu.recent_files, expected_recent);
+    assert_eq!(app.shell.doc.undo_len(), earlier_undo_steps + 1);
+    assert_eq!(second_snapshot(app), second_before);
+
+    let main_merged = serialize_ass(app.shell.doc.script());
+    app.execute_command("edit/undo").expect("undo Main only");
+    assert_eq!(serialize_ass(app.shell.doc.script()), main_before);
+    assert_eq!(second_snapshot(app), second_before);
+    assert_eq!(app.shell.file_menu.recent_files, expected_recent);
+
+    app.execute_command("edit/redo").expect("redo Main only");
+    assert_eq!(serialize_ass(app.shell.doc.script()), main_merged);
+    assert_eq!(second_snapshot(app), second_before);
+    assert_eq!(app.shell.file_menu.recent_files, expected_recent);
 }
 
 #[test]
