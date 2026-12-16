@@ -800,8 +800,8 @@ pub fn scan_recoverable_scripts(
     Ok(report)
 }
 
-/// Like the full recovery scan, but only inspects files whose name passes the filter.
-/// The filter runs before any metadata or payload read for that file.
+/// Like the full recovery scan, but lets the caller narrow the recognized snapshot set.
+/// Neither name check reads the payload, and a caller cannot make an ordinary ASS a snapshot.
 ///
 /// # Errors
 /// Returns I/O error if the directory cannot be read (missing directories are empty).
@@ -833,7 +833,7 @@ pub fn scan_recoverable_scripts_filtered(
             dir_entry.file_name(),
             &mut read_buf,
             &mut report.warnings,
-            &mut include_name,
+            &mut |name| is_recoverable_autosave_or_crash_filename(name) && include_name(name),
         ) {
             report.entries.push(entry);
         }
@@ -1244,6 +1244,17 @@ fn count_diff_lines_mid(a_tail: &[u8], b_tail: &[u8]) -> usize {
 /// # Errors
 /// Returns [`RecoveryError`] on read or write failure.
 pub fn restore_entry(entry: &RecoverableEntry, destination: &Path) -> Result<(), RecoveryError> {
+    if !entry
+        .autosave_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(is_recoverable_autosave_or_crash_filename)
+    {
+        return Err(RecoveryError::Io(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "not a recognized autosave or crash-recovery snapshot",
+        )));
+    }
     let bytes = fs::read(&entry.autosave_path)?;
     atomic_save_with_fsync(destination, &bytes, FaultMode::None)?;
     Ok(())
@@ -1557,7 +1568,7 @@ mod tests {
         // Autosave file present -> list, diff, restore, discard, clean shutdown
         let auto_dir = dir.path().join("autosave");
         fs::create_dir_all(&auto_dir).expect("mkdir");
-        let auto_file = auto_dir.join("ep01_20261127.ass");
+        let auto_file = auto_dir.join("ep01.AUTOSAVE.1700000000000-0001.ass");
         atomic_save_with_fsync(&auto_file, new_ass.as_bytes(), FaultMode::None).expect("autosave");
 
         let list = list_recoverable_scripts(&auto_dir).expect("list");
@@ -1715,7 +1726,9 @@ mod tests {
     #[test]
     fn g21_stream_scan_handles_large_fonts_section_without_buffering_font_bytes() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let ass_path = dir.path().join("huge_fonts.ass");
+        let ass_path = dir
+            .path()
+            .join("huge_fonts.AUTOSAVE.1700000000000-0001.ass");
         let mut content =
             String::from("[Script Info]\nScriptType: v4.00+\n\n[Fonts]\nfontname: test.ttf\n");
         for _ in 0..2000 {
@@ -1757,19 +1770,11 @@ mod tests {
         assert_eq!(filtered.warnings.len(), 1);
         assert!(filtered.warnings[0].contains("empty.AUTOSAVE."));
         let unfiltered = scan_recoverable_scripts(dir.path()).expect("unfiltered control");
-        // The unfiltered scanner accepts ordinary text as a zero-event entry.
-        assert!(
-            unfiltered
-                .entries
-                .iter()
-                .any(|entry| { entry.autosave_path == unrelated && entry.event_line_count == 0 })
-        );
-        assert!(
-            unfiltered
-                .warnings
-                .iter()
-                .any(|w| w.contains("ordinary-empty.ass"))
-        );
+        // A recovery-list caller cannot interpret ordinary ASS as a snapshot.
+        assert_eq!(unfiltered.entries.len(), 1);
+        assert_eq!(unfiltered.entries[0].autosave_path, keep);
+        assert_eq!(unfiltered.warnings.len(), 1);
+        assert!(unfiltered.warnings[0].contains("empty.AUTOSAVE."));
         assert_eq!(
             fs::read(&unrelated).expect("unrelated unchanged"),
             b"ordinary non-subtitle text"
@@ -1782,8 +1787,16 @@ mod tests {
         let ass = "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Line1\nDialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,Line2\n";
         let little_endian_bytes: Vec<u8> = ass.encode_utf16().flat_map(u16::to_le_bytes).collect();
         let big_endian_bytes: Vec<u8> = ass.encode_utf16().flat_map(u16::to_be_bytes).collect();
-        fs::write(dir.path().join("le.ass"), &little_endian_bytes).expect("write le");
-        fs::write(dir.path().join("be.ass"), &big_endian_bytes).expect("write be");
+        fs::write(
+            dir.path().join("le.AUTOSAVE.1700000000000-0001.ass"),
+            &little_endian_bytes,
+        )
+        .expect("write le");
+        fs::write(
+            dir.path().join("be.AUTOSAVE.1700000000000-0001.ass"),
+            &big_endian_bytes,
+        )
+        .expect("write be");
 
         let report = scan_recoverable_scripts(dir.path()).expect("scan");
         assert!(report.warnings.is_empty(), "{:?}", report.warnings);
@@ -1798,7 +1811,11 @@ mod tests {
         // Include 0x0A followed immediately by 0x0B (SWAR borrow false-positive case),
         // CRLF endings, UTF-8 Vietnamese text, and a final Dialogue line without trailing '\n'.
         let ass = "[Script Info]\r\nTitle: Tiếng Việt\r\n\n\x0B\n[Events]\r\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\r\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Line 1\n\x0BDialogue: not-counted\nDialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,Đẹp quá\r\nComment: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,No trailing nl";
-        fs::write(dir.path().join("edge.ass"), ass.as_bytes()).expect("write edge");
+        fs::write(
+            dir.path().join("edge.AUTOSAVE.1700000000000-0001.ass"),
+            ass.as_bytes(),
+        )
+        .expect("write edge");
 
         let report = scan_recoverable_scripts(dir.path()).expect("scan");
         assert!(report.warnings.is_empty(), "{:?}", report.warnings);
@@ -1813,13 +1830,13 @@ mod tests {
         sentinel.mark_session_started().expect("start session");
 
         let ass = "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Line1\n";
-        let u1 = dir.path().join("untitled.AUTOSAVE.1700000001000-1.ass");
+        let u1 = dir.path().join("untitled.AUTOSAVE.1700000001000-0001.ass");
         let u2 = dir
             .path()
-            .join("untitled.second.AUTOSAVE.1700000002000-1.ass");
+            .join("untitled.second.AUTOSAVE.1700000002000-0001.ass");
         let named = dir
             .path()
-            .join("episode_01.0123456789abcdef.AUTOSAVE.1700000003000-1.ass");
+            .join("episode_01.0123456789abcdef.AUTOSAVE.1700000003000-0001.ass");
         fs::write(&u1, ass).expect("write u1");
         fs::write(&u2, ass).expect("write u2");
         fs::write(&named, ass).expect("write named");

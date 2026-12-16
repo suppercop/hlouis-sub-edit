@@ -1537,14 +1537,14 @@ mod tests {
         assert!(stem_b.ends_with(".second"));
         let untitled_stem = second_sub_autosave_stem(None, 3);
         assert!(autosave::is_second_sub_autosave_filename(&format!(
-            "{untitled_stem}.20260101-000001.AUTOSAVE.ass"
+            "{untitled_stem}.2026-01-01-00-00-01.AUTOSAVE.ass"
         )));
         assert!(untitled_stem.contains(".p"));
 
         let bytes = ass_core::serialize_ass_bytes(&ScriptFile::new_default());
         std::fs::create_dir_all(&autosave_dir).expect("mkdir autosave");
         std::fs::write(
-            autosave_dir.join(format!("{stem_a}.20260101-000001.AUTOSAVE.ass")),
+            autosave_dir.join(format!("{stem_a}.2026-01-01-00-00-01.AUTOSAVE.ass")),
             &bytes,
         )
         .expect("write recovery a");
@@ -1575,7 +1575,7 @@ mod tests {
         let sec_path = dir.join("sec.ass");
         std::fs::write(&sec_path, H06_ASS).expect("write second");
         std::thread::sleep(std::time::Duration::from_millis(30));
-        let snap = autosave_dir.join(format!("{stem}.AUTOSAVE.1000-1.ass"));
+        let snap = autosave_dir.join(format!("{stem}.AUTOSAVE.0000000001000-0001.ass"));
         std::fs::write(&snap, H06_ASS).expect("write autosave");
         if let Some(lock_stem) = stale_lock {
             std::fs::write(
@@ -1658,7 +1658,7 @@ mod tests {
         let second_snap = dir
             .path()
             .join("autosave")
-            .join(format!("{second_stem}.AUTOSAVE.1000-2.ass"));
+            .join(format!("{second_stem}.AUTOSAVE.0000000001000-0002.ass"));
         std::fs::write(&second_snap, H06_ASS).expect("write second autosave");
         let mut app = h06_app(dir.path());
         app.previous_session_unclean = Some(true);

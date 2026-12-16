@@ -26,7 +26,7 @@ fn write_at(path: &Path, seconds: u64) {
 }
 
 fn snapshot_path(dir: &Path, stem: &str) -> PathBuf {
-    dir.join(format!("{stem}.AUTOSAVE.1700000001000-1.ass"))
+    dir.join(format!("{stem}.AUTOSAVE.1700000001000-0001.ass"))
 }
 
 fn snapshot(dir: &Path, stem: &str) -> PathBuf {
@@ -317,4 +317,60 @@ fn w23_core12_own_reclaimed_snapshot_can_still_be_discarded() {
         .expect("discard");
     assert!(!path.exists());
     assert!(app.shell.dialogs.recovery_status.is_none());
+}
+
+#[test]
+fn w23_core13_crash_recovery_only_lists_real_snapshots_with_an_unclean_session() {
+    let temp = tempfile::tempdir().expect("isolated fixture");
+    let dir = temp.path();
+    let mut app = app_in(dir);
+    let main_decoy = dir.join("lab.AUTOSAVE.notes.ass");
+    let orphan_decoy = dir.join("orphan.second.AUTOSAVE.notes.ass");
+    let ordinary = dir.join("ordinary.ass");
+    for path in [&main_decoy, &orphan_decoy, &ordinary] {
+        write_at(path, 1_700_000_000);
+    }
+    let genuine = snapshot(dir, "lab");
+    assert_eq!(
+        app.check_crash_recovery(),
+        1,
+        "{:?}",
+        app.recovery_candidates
+    );
+    assert_eq!(app.recovery_candidates[0].path, genuine);
+    app.execute_command("dialog/recovery/discard")
+        .expect("discard genuine");
+    assert!(!genuine.exists());
+    for path in [&main_decoy, &orphan_decoy, &ordinary] {
+        assert_eq!(
+            fs::read_to_string(path).expect("ordinary ASS survives"),
+            ASS
+        );
+    }
+}
+
+#[test]
+fn w23_core13_open_autosaved_selection_revalidates_identity_before_opening() {
+    let temp = tempfile::tempdir().expect("isolated fixture");
+    let dir = temp.path();
+    let mut app = app_in(dir);
+    let before = ass_core::serialize_ass(app.shell.doc.script());
+    let ordinary = dir.join("lab.AUTOSAVE.notes.ass");
+    write_at(&ordinary, 1_700_000_000);
+    app.shell.file_menu.pending_autosave_open = Some(ordinary.clone());
+    let ctx = egui::Context::default();
+    let result =
+        super::file_menu::run_file_menu_host_command(&mut app, "file/open_autosave_selected", &ctx);
+    assert!(result.is_err(), "ordinary file accepted as snapshot");
+    assert_eq!(ass_core::serialize_ass(app.shell.doc.script()), before);
+    assert_eq!(
+        fs::read_to_string(ordinary).expect("ordinary ASS survives"),
+        ASS
+    );
+
+    let genuine = snapshot(dir, "lab");
+    app.shell.file_menu.pending_autosave_open = Some(genuine);
+    super::file_menu::run_file_menu_host_command(&mut app, "file/open_autosave_selected", &ctx)
+        .expect("open genuine as an unsaved copy");
+    assert!(app.shell.doc.is_dirty());
 }

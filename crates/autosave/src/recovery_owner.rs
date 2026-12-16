@@ -20,12 +20,14 @@ pub enum SnapshotOwner {
     Unclaimed,
     OtherLive,
     Unknown,
+    /// The path does not have an app-generated snapshot identity.
+    NotSnapshot,
 }
 
 impl SnapshotOwner {
     #[must_use]
     pub const fn may_recover(self) -> bool {
-        !matches!(self, Self::OtherLive)
+        !matches!(self, Self::OtherLive | Self::NotSnapshot)
     }
 
     #[must_use]
@@ -176,23 +178,6 @@ impl SessionLock {
     }
 }
 
-fn snapshot_parts(name: &str) -> Option<(&str, &str, Option<u32>)> {
-    if let Some((raw, base, pid, _)) = policy::parse_autosave_or_recovery_parts(name) {
-        return Some((raw, base, pid));
-    }
-    // The standalone recovery API also lists plain .ass files (legacy backups).
-    // Do not reinterpret a malformed generated name as a plain backup.
-    if policy::is_autosave_or_crash_recovery_filename(name) || !super::has_ass_extension(name) {
-        return None;
-    }
-    let raw = &name[..name.len() - 4];
-    let stem = raw
-        .rsplit_once('_')
-        .filter(|(_, date)| date.len() == 8 && date.bytes().all(|c| c.is_ascii_digit()))
-        .map_or(raw, |(stem, _)| stem);
-    (!stem.is_empty()).then_some((stem, stem, None))
-}
-
 fn marker_path(dir: &Path, stem: &str) -> PathBuf {
     dir.join(format!("{stem}.session.lock"))
 }
@@ -257,26 +242,46 @@ impl RecoveryLockIndex {
     /// Read-only offer policy. Without lock markers, only PID-tagged snapshots may belong
     /// to another active process; retain the full classifier for them and partial listings.
     pub fn may_offer_name(&mut self, name: &str, own: Option<&SessionLock>) -> bool {
-        (!self.has_markers && !self.incomplete && !name.contains(".p"))
-            || self.snapshot_owner(name, own).may_recover()
+        let Some(identity) = policy::snapshot_identity(name) else {
+            return false;
+        };
+        (!self.has_markers && !self.incomplete && identity.pid.is_none())
+            || self
+                .snapshot_owner_identity(name, &identity, own)
+                .may_recover()
     }
 
     /// Classify a single raw stem. A held secondary marker is not ownership of
     /// the primary or another secondary, even within the same process.
     pub fn snapshot_owner(&mut self, name: &str, own: Option<&SessionLock>) -> SnapshotOwner {
-        let Some((raw, base, pid)) = snapshot_parts(name) else {
-            return SnapshotOwner::Unknown;
+        let Some(identity) = policy::snapshot_identity(name) else {
+            return SnapshotOwner::NotSnapshot;
         };
-        if (raw != base
-            && (pid.is_none()
-                || raw
-                    .rsplit_once(".p")
-                    .and_then(|(_, tag)| tag.split_once('-'))
-                    .is_none_or(|(_, seq)| seq.parse::<u64>().is_err())))
-            || pid == Some(0)
-        {
-            return SnapshotOwner::Unknown;
+        self.snapshot_owner_identity(name, &identity, own)
+    }
+
+    fn snapshot_owner_identity(
+        &mut self,
+        name: &str,
+        identity: &policy::SnapshotIdentity<'_>,
+        own: Option<&SessionLock>,
+    ) -> SnapshotOwner {
+        let owner = self.snapshot_owner_parts(name, identity.raw, identity.base, identity.pid, own);
+        if identity.recover_only && owner != SnapshotOwner::OtherLive {
+            SnapshotOwner::Unknown
+        } else {
+            owner
         }
+    }
+
+    fn snapshot_owner_parts(
+        &mut self,
+        name: &str,
+        raw: &str,
+        base: &str,
+        pid: Option<u32>,
+        own: Option<&SessionLock>,
+    ) -> SnapshotOwner {
         let marker = self.marker(raw);
         // Confirmed foreign activity wins over quarantine; a malformed/unreadable
         // marker permits reads only. A quarantine note survives claims and restarts.
@@ -352,7 +357,7 @@ pub fn discard_snapshot(
     let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
         return Ok(DiscardOutcome::Protected);
     };
-    let Some((_, base, _)) = snapshot_parts(name) else {
+    let Some(identity) = policy::snapshot_identity(name) else {
         if path.is_dir() {
             return Err(classify_io_err(
                 path.clone(),
@@ -361,13 +366,16 @@ pub fn discard_snapshot(
         }
         return Ok(DiscardOutcome::Protected);
     };
+    if identity.recover_only {
+        return Ok(DiscardOutcome::Protected);
+    }
     if !dir
         .try_exists()
         .map_err(|e| classify_io_err(dir.to_owned(), e))?
     {
         return Ok(DiscardOutcome::Missing);
     }
-    let _guard = lock_session_guard(&marker_path(dir, base))?;
+    let _guard = lock_session_guard(&marker_path(dir, identity.base))?;
     let mut locks = RecoveryLockIndex::scan(dir)?;
     if !locks.snapshot_owner(name, own).may_discard() {
         return Ok(DiscardOutcome::Protected);

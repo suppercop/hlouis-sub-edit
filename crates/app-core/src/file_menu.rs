@@ -1681,6 +1681,7 @@ pub(crate) fn run_file_menu_host_command(
         }
         "file/open_autosave_selected" => {
             if let Some(path) = app.shell.file_menu.pending_autosave_open.take() {
+                app.require_recovery_snapshot(&path)?;
                 let bytes = fs::read(&path)?;
                 let is_second = path
                     .file_name()
@@ -2571,10 +2572,10 @@ mod tests {
     #[test]
     fn opus6_second_sub_autosave_filename_check_ignores_main_with_dot_second_in_name() {
         assert!(!autosave::is_second_sub_autosave_filename(
-            "episode.second.edition.20260101-010101.AUTOSAVE.ass"
+            "episode.second.edition.2026-01-01-01-01-01.AUTOSAVE.ass"
         ));
         assert!(autosave::is_second_sub_autosave_filename(
-            "episode.0123456789abcdef.second.20260101-010101.AUTOSAVE.ass"
+            "episode.0123456789abcdef.second.2026-01-01-01-01-01.AUTOSAVE.ass"
         ));
         let mut s = ScriptFile::new_default();
         s.ensure_events_section_mut().push_event(AssEvent::dialogue(

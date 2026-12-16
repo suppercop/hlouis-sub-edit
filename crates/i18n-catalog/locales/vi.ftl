@@ -2367,6 +2367,7 @@ err-extract-attachment-failed = Trích xuất tệp đính kèm thất bại: { 
 err-flush-main-edit = Không thể lưu tạm thay đổi đang chờ ở phụ đề chính: { $error }
 err-flush-second-sub-edit = Không thể lưu tạm thay đổi đang chờ ở phụ đề phụ: { $error }
 err-paste-over-failed = Dán đè thất bại: { $error }
+err-recovery-invalid-snapshot = Tệp này không phải bản tự lưu hoặc bản khôi phục sau sự cố hợp lệ. Hãy dùng lệnh Mở phụ đề để mở tệp phụ đề thông thường.
 err-recover-would-overwrite-dirty = Vui lòng lưu hoặc hủy các thay đổi chưa lưu hiện tại trước khi khôi phục tài liệu khác; bản chụp tự lưu vẫn được giữ nguyên.
 err-settings-save = Lỗi khi lưu cài đặt: { $error }
 grid-ctx-create-audio-clip = Tạo đoạn âm thanh

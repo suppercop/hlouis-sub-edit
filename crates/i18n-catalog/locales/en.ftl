@@ -2367,6 +2367,7 @@ err-extract-attachment-failed = Extract failed: { $error }
 err-flush-main-edit = Failed to flush pending main edit: { $error }
 err-flush-second-sub-edit = Failed to flush pending second subtitle edit: { $error }
 err-paste-over-failed = Paste Over failed: { $error }
+err-recovery-invalid-snapshot = This file is not a recognized autosave or crash-recovery snapshot. Use Open Subtitles to open a regular subtitle file.
 err-recover-would-overwrite-dirty = Please save or discard current unsaved edits before recovering another document; the snapshot remains preserved.
 err-settings-save = Settings save error: { $error }
 grid-ctx-create-audio-clip = Create audio clip

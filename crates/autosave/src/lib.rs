@@ -1444,7 +1444,8 @@ fn inspect_secondary_markers(dir: &Path, stem: &str) -> Result<SessionMarkerScan
             // not promoted to count-based autosaves.
             let modern = name
                 .strip_prefix(raw)
-                .is_some_and(|suffix| suffix.starts_with(".AUTOSAVE."));
+                .and_then(|rest| rest.as_bytes().get(..b".AUTOSAVE.".len()))
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b".AUTOSAVE."));
             scan.reserve(raw, modern);
         }
     }
@@ -1673,47 +1674,6 @@ pub struct RecoveryReport {
     pub warnings: Vec<String>,
 }
 
-pub(crate) fn has_ass_extension(name: &str) -> bool {
-    name.len() > 4 && name.as_bytes()[name.len() - 4..].eq_ignore_ascii_case(b".ass")
-}
-
-/// Returns `true` if `tag` looks like an Aegisub timestamp (`YYYY-MM-DD-HH-MM-SS`, digits + `-`).
-pub(crate) fn is_aegisub_timestamp(tag: &str) -> bool {
-    !tag.is_empty() && tag.contains('-') && tag.bytes().all(|b| b.is_ascii_digit() || b == b'-')
-}
-
-/// Returns `true` if `file_name` is an autosave for `base_stem`, matching:
-/// - primary `<base_stem>.AUTOSAVE.<ts>.ass`
-/// - secondary-instance `<base_stem>.p<pid>-<seq>.AUTOSAVE.<ts>.ass`
-/// - Aegisub 3.5.1 `<base_stem>.<YYYY-MM-DD-HH-MM-SS>.AUTOSAVE.ass`
-fn matches_autosave_stem(file_name: &str, base_stem: &str) -> bool {
-    let Some(rest) = file_name.strip_prefix(base_stem) else {
-        return false;
-    };
-    if rest.starts_with(".AUTOSAVE.") {
-        return true;
-    }
-    if let Some(after_p) = rest.strip_prefix(".p")
-        && let Some((tag, _)) = after_p.split_once(".AUTOSAVE.")
-        && is_instance_tag(tag)
-    {
-        return true;
-    }
-    // Aegisub 3.5.1 format: `<base_stem>.<YYYY-MM-DD-HH-MM-SS>.AUTOSAVE.ass`
-    if let Some(after_dot) = rest.strip_prefix('.')
-        && after_dot.len() > 13
-    {
-        let suffix_start = after_dot.len() - 13;
-        if after_dot.is_char_boundary(suffix_start)
-            && after_dot[suffix_start..].eq_ignore_ascii_case(".AUTOSAVE.ass")
-            && is_aegisub_timestamp(&after_dot[..suffix_start])
-        {
-            return true;
-        }
-    }
-    false
-}
-
 pub(crate) fn is_instance_tag(tag: &str) -> bool {
     !tag.is_empty() && tag.bytes().all(|b| b.is_ascii_digit() || b == b'-')
 }
@@ -1728,12 +1688,8 @@ fn has_instance_suffix(stem: &str) -> bool {
 /// Parses `(epoch_ms, seq)` from a `<stem>.AUTOSAVE.<epoch_ms>-<seq>.ass` filename when present,
 /// so ordering remains exact even if `seq` crosses a digit-width boundary.
 pub(crate) fn parse_autosave_order_key(name: &str) -> Option<(u64, u64)> {
-    let (_, after) = name.rsplit_once(".AUTOSAVE.")?;
-    let stem = after.get(..after.len().checked_sub(4)?)?;
-    let (ts_str, seq_str) = stem.split_once('-')?;
-    let ts = ts_str.parse::<u64>().ok()?;
-    let seq = seq_str.parse::<u64>().ok()?;
-    Some((ts, seq))
+    let (_, millis, seq) = policy::modern_autosave_parts(name)?;
+    Some((millis, seq?))
 }
 
 pub(crate) fn cmp_autosave_paths(a: &Path, b: &Path) -> CmpOrdering {
@@ -1874,11 +1830,12 @@ fn scan_recovery_entries(
             }
             continue;
         }
-        if name.starts_with('.') || !has_ass_extension(name) {
+        let Some((raw, base, _, _)) = policy::parse_autosave_parts(name) else {
             continue;
-        }
-        let matches = namespaced_stem.is_some_and(|ns| matches_autosave_stem(name, ns))
-            || matches_autosave_stem(name, legacy_stem);
+        };
+        let matches = raw == legacy_stem
+            || base == legacy_stem
+            || namespaced_stem.is_some_and(|ns| raw == ns || base == ns);
         if !matches {
             continue;
         }
@@ -1894,7 +1851,7 @@ fn scan_recovery_entries(
                 path,
                 modified: mtime,
             });
-        } else if let Some((raw, _, _, _)) = parse_autosave_or_recovery_parts(name) {
+        } else {
             // Defer stale/uncertain ownership checks until all lock evidence has been read.
             deferred_older.push((raw.to_owned(), path, mtime));
         }
@@ -2471,13 +2428,18 @@ impl Drop for AutosaveWorker {
     }
 }
 
-#[inline]
-fn cmp_autosave_os_names(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> CmpOrdering {
-    let a_key = a.to_str().and_then(parse_autosave_order_key);
-    let b_key = b.to_str().and_then(parse_autosave_order_key);
-    match (a_key, b_key) {
-        (Some(ak), Some(bk)) => ak.cmp(&bk).then_with(|| a.cmp(b)),
-        _ => a.cmp(b),
+struct CountedSnapshot {
+    name: std::ffi::OsString,
+    order_key: Option<(u64, u64)>,
+}
+
+impl CountedSnapshot {
+    fn cmp_version(&self, other: &Self) -> CmpOrdering {
+        // Keep the existing lexical fallback for sequence-less legacy names.
+        match (self.order_key, other.order_key) {
+            (Some(a), Some(b)) => a.cmp(&b).then_with(|| self.name.cmp(&other.name)),
+            _ => self.name.cmp(&other.name),
+        }
     }
 }
 
@@ -2493,8 +2455,9 @@ fn prune_old_autosaves(
         .map_or(safe_stem, |(base, _)| base);
     let lock_path = autosave_dir.join(format!("{base}.session.lock"));
     let _guard = lock_session_guard(&lock_path)?;
-    let mut files: Vec<std::ffi::OsString> = Vec::new();
+    let mut files: Vec<CountedSnapshot> = Vec::new();
     let mut marker_maybe_present = false;
+    let valid_raw_stem = policy::split_instance_tag(safe_stem).is_some();
 
     for entry in
         fs::read_dir(autosave_dir).map_err(|e| classify_io_err(autosave_dir.to_path_buf(), e))?
@@ -2509,14 +2472,16 @@ fn prune_old_autosaves(
             // These old snapshots are not this writer's retention set.
             return Ok(());
         }
-        if let Some(name) = fname.to_str()
-            && !name.starts_with('.')
-            && name
-                .strip_prefix(safe_stem)
-                .is_some_and(|rest| rest.starts_with(".AUTOSAVE."))
-            && has_ass_extension(name)
+        if valid_raw_stem
+            && let Some(name) = fname.to_str()
+            && name.starts_with(safe_stem)
+            && let Some((raw, millis, seq)) = policy::modern_autosave_parts(name)
+            && raw == safe_stem
         {
-            files.push(fname);
+            files.push(CountedSnapshot {
+                name: fname,
+                order_key: seq.map(|seq| (millis, seq)),
+            });
         } else if !marker_maybe_present && has_session_marker_suffix(&fname) {
             marker_maybe_present = may_name_session_marker(&fname, safe_stem);
         }
@@ -2539,10 +2504,10 @@ fn prune_old_autosaves(
             // Steady-state fast path: find the single oldest file without sorting or allocating paths.
             if let Some(oldest_name) = files
                 .iter()
-                .filter(|name| keep_name.is_none_or(|kn| kn != name.as_os_str()))
-                .min_by(|a, b| cmp_autosave_os_names(a.as_os_str(), b.as_os_str()))
+                .filter(|entry| keep_name.is_none_or(|kn| kn != entry.name.as_os_str()))
+                .min_by(|a, b| a.cmp_version(b))
             {
-                let oldest_path = autosave_dir.join(oldest_name);
+                let oldest_path = autosave_dir.join(&oldest_name.name);
                 match fs::remove_file(&oldest_path) {
                     Ok(()) => {}
                     Err(e) if e.kind() == ErrorKind::NotFound => {}
@@ -2559,17 +2524,17 @@ fn prune_old_autosaves(
 
         // Order oldest first by numeric (epoch_ms, seq) with lexicographical fallback; explicitly
         // skip `keep_target` so a backward clock step can never prune the newly written autosave.
-        files.sort_by(|a, b| cmp_autosave_os_names(a.as_os_str(), b.as_os_str()));
+        files.sort_by(CountedSnapshot::cmp_version);
         let mut first_failure: Option<AutosaveError> = None;
         let mut removed = 0usize;
         for old_name in &files {
             if removed >= to_remove {
                 break;
             }
-            if keep_name.is_some_and(|kn| kn == old_name.as_os_str()) {
+            if keep_name.is_some_and(|kn| kn == old_name.name.as_os_str()) {
                 continue;
             }
-            let old_path = autosave_dir.join(old_name);
+            let old_path = autosave_dir.join(&old_name.name);
             match fs::remove_file(&old_path) {
                 Ok(()) => removed += 1,
                 Err(e) if e.kind() == ErrorKind::NotFound => removed += 1,
@@ -3321,7 +3286,7 @@ mod tests {
 
         let expired = cfg
             .autosave_dir
-            .join("unrelated.AUTOSAVE.1700000000000-1.ass");
+            .join("unrelated.AUTOSAVE.1700000000000-0001.ass");
         fs::write(&expired, b"expired").expect("write expired");
         let stale_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
         fs::File::options()
@@ -3455,7 +3420,7 @@ mod tests {
     fn w23_core12_quarantine_survives_acquisition_count_age_and_clean_exit() {
         let dir = temp_test_dir("core12_quarantine_retention");
         fs::write(dir.join("untitled.session.lock"), b"").expect("corrupt marker");
-        let old = dir.join("untitled.AUTOSAVE.1700000000000-1.ass");
+        let old = dir.join("untitled.AUTOSAVE.1700000000000-0001.ass");
         fs::write(&old, b"old snapshot").expect("old snapshot");
         fs::File::options()
             .write(true)
@@ -3488,10 +3453,10 @@ mod tests {
     #[test]
     fn prune_old_autosaves_only_counts_removed_files_when_oldest_is_locked() {
         let dir = temp_test_dir("prune_counts_removed");
-        let f0 = dir.join("ep.AUTOSAVE.1700000000000-1.ass");
-        let f1 = dir.join("ep.AUTOSAVE.1700000000000-2.ass");
-        let f2 = dir.join("ep.AUTOSAVE.1700000000000-3.ass");
-        let f3 = dir.join("ep.AUTOSAVE.1700000000000-4.ass");
+        let f0 = dir.join("ep.AUTOSAVE.1700000000000-0001.ass");
+        let f1 = dir.join("ep.AUTOSAVE.1700000000000-0002.ass");
+        let f2 = dir.join("ep.AUTOSAVE.1700000000000-0003.ass");
+        let f3 = dir.join("ep.AUTOSAVE.1700000000000-0004.ass");
         // A directory squatting on the oldest autosave name fails fs::remove_file on all OSes.
         fs::create_dir_all(&f0).expect("mkdir f0");
         for f in [&f1, &f2, &f3] {
