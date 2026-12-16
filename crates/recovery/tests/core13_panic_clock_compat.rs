@@ -166,10 +166,9 @@ fn core13_suspect_clock_panic_uses_live_pid_gate_and_protects_owned_sentinel() {
             .expect("Crash Recovery listing")
             .is_empty()
     );
-    assert!(
-        list_autosave_groups(dir.path())
-            .expect("Open Autosaved listing")
-            .is_empty()
+    assert_eq!(
+        list_autosave_groups(dir.path()).expect("Open Autosaved listing"),
+        [] as [autosave::AutosaveFileGroup; 0]
     );
     assert_eq!(
         discard_snapshot(&candidate(&zero_path), Some(&marker)).expect("owned sentinel discard"),
