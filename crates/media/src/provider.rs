@@ -2074,4 +2074,166 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    struct FixedColorProvider {
+        kind: ProviderKind,
+        info: VideoInfo,
+    }
+
+    impl VideoProvider for FixedColorProvider {
+        fn kind(&self) -> ProviderKind {
+            self.kind
+        }
+
+        fn info(&self) -> &VideoInfo {
+            &self.info
+        }
+
+        fn decode_frame_into(
+            &mut self,
+            frame_index: usize,
+            out_rgba: &mut Vec<u8>,
+        ) -> Result<i64, MediaError> {
+            let bytes = crate::checked_rgba_frame_bytes(self.info.width, self.info.height)?;
+            out_rgba.resize(bytes, 255);
+            Ok(self.info.frame_pts_ms.get(frame_index).copied().unwrap_or(0))
+        }
+    }
+
+    fn dummy_test_video_info(width: u32, height: u32, frame_pts_ms: Vec<i64>) -> VideoInfo {
+        let num_frames = frame_pts_ms.len();
+        VideoInfo {
+            width,
+            height,
+            num_frames,
+            fps_num: 24,
+            fps_den: 1,
+            fps: 24.0,
+            duration_ms: f64::from(u32::try_from(num_frames).unwrap_or(1)) * (1000.0 / 24.0),
+            keyframes: vec![0],
+            frame_pts_ms,
+            sar_num: 1,
+            sar_den: 1,
+            source: crate::SourceVideoMetadata::default(),
+        }
+    }
+
+    fn dummy_hybrid_video(
+        active: Box<dyn VideoProvider>,
+        path: PathBuf,
+        cancel: Arc<AtomicBool>,
+    ) -> HybridVideo {
+        HybridVideo {
+            active,
+            verified_timeline_matches: true,
+            verified_frame_numbers_match: true,
+            packet_pending: None,
+            activity: Arc::new(crate::verify_scheduler::VerifyActivity::default()),
+            scene_tap: Arc::new(SceneTap::default()),
+            video_pending: None,
+            audio_pending: None,
+            audio_indexing: Arc::new(AtomicBool::new(false)),
+            audio: None,
+            audio_status: AudioState::NoAudio,
+            worker: None,
+            cancel,
+            progress: Arc::new(Shared {
+                audio: PhaseProgress::new(),
+                video: PhaseProgress::new(),
+            }),
+            first_frame_gate: Arc::new(FirstFrameGate::new()),
+            path,
+            video_track: -1,
+            partial: None,
+            limits: None,
+            fallback_notice: None,
+            runtime_fallback_error: None,
+            hw_accel_d3d11va: false,
+        }
+    }
+
+    #[test]
+    fn media_04_mid_decode_and_open_fallback_honor_cancellation() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir =
+            std::env::temp_dir().join(format!("hlouis-media04-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let invalid_clip = dir.join("corrupt.mkv");
+        std::fs::write(&invalid_clip, b"not-a-valid-video").expect("write dummy clip");
+
+        let partial = PartialIndex::new().expect("partial index");
+        let pre_cancelled = AtomicBool::new(true);
+        let open_res = open_fast_provider(
+            &invalid_clip,
+            FastOpen::Quick,
+            -1,
+            1,
+            &partial,
+            &pre_cancelled,
+            |_, _| {},
+        );
+        assert!(
+            matches!(open_res, Err(MediaError::Cancelled)),
+            "open_fast_provider fallback must honor pre-set cancellation flag"
+        );
+
+        let primary_info = dummy_test_video_info(64, 48, vec![0, 42, 83, 125]);
+        let cancel = Arc::new(AtomicBool::new(true));
+        let mut hybrid = dummy_hybrid_video(
+            Box::new(FailingDecodeProvider {
+                kind: ProviderKind::BestSource,
+                info: primary_info,
+            }),
+            invalid_clip,
+            cancel,
+        );
+        let mut rgba = Vec::new();
+        let decode_res = hybrid.decode_frame_with_options_into(0, &mut rgba, false);
+        assert!(
+            matches!(decode_res, Err(MediaError::Cancelled)),
+            "mid-decode fallback must abort with Cancelled (got {decode_res:?})"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn media_16_dimension_matched_fallback_resets_stale_timeline_compatibility_flags() {
+        let primary_info = dummy_test_video_info(64, 48, vec![0, 40, 80, 120]);
+        let fallback_info = dummy_test_video_info(64, 48, vec![0, 42, 84, 126, 168]);
+        let mut hybrid = dummy_hybrid_video(
+            Box::new(FailingDecodeProvider {
+                kind: ProviderKind::BestSource,
+                info: primary_info,
+            }),
+            PathBuf::from("nonexistent.mkv"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert!(hybrid.verified_timeline_matches());
+        assert!(hybrid.verified_frame_numbers_match());
+
+        let candidate: Box<dyn VideoProvider> = Box::new(FixedColorProvider {
+            kind: ProviderKind::Ffms2,
+            info: fallback_info,
+        });
+        let mut rgba = Vec::new();
+        let pts = hybrid.try_accept_fallback(
+            candidate,
+            "BestSource decode failed; fell back to FFMS2.".to_owned(),
+            0,
+            &mut rgba,
+            false,
+        );
+        assert_eq!(pts, Some(0));
+        assert!(
+            !hybrid.verified_timeline_matches(),
+            "fallback with changed PTS must invalidate verified_timeline_matches"
+        );
+        assert!(
+            !hybrid.verified_frame_numbers_match(),
+            "fallback with changed frame count/PTS must invalidate verified_frame_numbers_match"
+        );
+    }
 }

@@ -509,3 +509,96 @@ fn layout_mismatch_is_not_made_safe_by_equal_playres() {
         );
     }
 }
+
+#[test]
+fn media_15_unsupported_or_encrypted_default_track_not_selected_or_selectable() {
+    use mkv_subs::{CompressionAlgo, ContentEncodingInfo};
+
+    let tracks = vec![
+        TrackInfo {
+            number: 1,
+            track_type: TrackType::Subtitle,
+            codec_id: "S_TEXT/ASS".to_owned(),
+            subtitle_codec: SubtitleCodec::Ass,
+            language: Some("eng".to_owned()),
+            language_bcp47: None,
+            name: Some("Encrypted/Unsupported".to_owned()),
+            is_default: true,
+            is_forced: false,
+            codec_private: None,
+            encodings: vec![ContentEncodingInfo {
+                order: 0,
+                scope: 1,
+                algo: CompressionAlgo::Unsupported(99),
+            }],
+        },
+        TrackInfo {
+            number: 2,
+            track_type: TrackType::Subtitle,
+            codec_id: "S_TEXT/UTF8".to_owned(),
+            subtitle_codec: SubtitleCodec::Srt,
+            language: Some("vie".to_owned()),
+            language_bcp47: None,
+            name: Some("Plain SRT".to_owned()),
+            is_default: false,
+            is_forced: false,
+            codec_private: None,
+            encodings: Vec::new(),
+        },
+    ];
+
+    for mut picker in [
+        TrackPickerModel::from_tracks(&tracks),
+        TrackPickerModel::from_tracks_owned(tracks.clone()),
+    ] {
+        assert!(!picker.rows()[0].selectable);
+        assert!(picker.rows()[0].unselectable_reason.is_some());
+        assert!(!picker.rows()[0].selected);
+        assert!(!picker.toggle_select(1));
+        assert!(picker.rows()[1].selectable);
+        assert!(picker.rows()[1].selected);
+    }
+
+    // End-to-end EBML track listing with encrypted default track (ContentEncodingType = 1).
+    let mut enc = elem_uint(id::CONTENT_ENCODING_ORDER, 0);
+    enc.extend(elem_uint(id::CONTENT_ENCODING_SCOPE, 1));
+    enc.extend(elem_uint(id::CONTENT_ENCODING_TYPE, 1));
+    let mut te1 = elem_uint(id::TRACK_NUMBER, 1);
+    te1.extend(elem_uint(id::TRACK_TYPE, 17));
+    te1.extend(elem_uint(id::FLAG_DEFAULT, 1));
+    te1.extend(elem_str(id::CODEC_ID, "S_TEXT/ASS"));
+    te1.extend(elem(
+        id::CONTENT_ENCODINGS,
+        &elem(id::CONTENT_ENCODING, &enc),
+    ));
+
+    let mut te2 = elem_uint(id::TRACK_NUMBER, 2);
+    te2.extend(elem_uint(id::TRACK_TYPE, 17));
+    te2.extend(elem_uint(id::FLAG_DEFAULT, 0));
+    te2.extend(elem_str(id::CODEC_ID, "S_TEXT/UTF8"));
+
+    let mut tracks_body = elem(id::TRACK_ENTRY, &te1);
+    tracks_body.extend(elem(id::TRACK_ENTRY, &te2));
+    let mut seg = elem(id::INFO, &elem_uint(id::TIMESTAMP_SCALE, 1_000_000));
+    seg.extend(elem(id::TRACKS, &tracks_body));
+    let mut mkv = elem(id::EBML, &elem_str(0x4282, "matroska"));
+    mkv.extend(elem(id::SEGMENT, &seg));
+
+    let parsed = mkv_subs::list_tracks(Cursor::new(&mkv)).expect("list encrypted mkv");
+    for picker in [
+        TrackPickerModel::from_tracks(&parsed),
+        TrackPickerModel::from_tracks_owned(parsed),
+    ] {
+        assert!(
+            !picker.rows()[0].selectable,
+            "encrypted default ASS track must not be selectable"
+        );
+        assert!(picker.rows()[0].unselectable_reason.is_some());
+        assert!(
+            !picker.rows()[0].selected,
+            "encrypted default ASS track must not be default-selected"
+        );
+        assert!(picker.rows()[1].selectable);
+        assert!(picker.rows()[1].selected);
+    }
+}

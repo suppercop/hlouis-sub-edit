@@ -6729,4 +6729,193 @@ mod tests {
             crate::ProviderPreference::FfmpegSource
         ));
     }
+
+    #[test]
+    fn media_08_addendum_should_start_pending_play_never_forces_start_on_absent_pcm_timeout() {
+        const SR: u32 = 48_000;
+        let total = (BLOCK_FRAMES * 4) as u64;
+        let mut cfg = AudioCacheConfig::new(SR, 1, total, 8 << 20);
+        cfg.block_frames = BLOCK_FRAMES;
+        let cache = Arc::new(AudioCache::<i16>::new(cfg).expect("cache"));
+        cache
+            .put_block(0, vec![1_000i16; BLOCK_FRAMES].into_boxed_slice())
+            .expect("seed block 0");
+
+        let priority = Arc::new(PriorityDecode::default());
+        let (spec_tx, _spec_rx) = mpsc::channel();
+        let spectrum_pcm: spectrum::TilePcmReader = Arc::new(|_, _, out| out.clear());
+        let loaded = Loaded {
+            cache,
+            spectrum_pcm,
+            spectrum_tx: Mutex::new(Some(spec_tx)),
+            spectrum_worker: std::sync::OnceLock::new(),
+            ui_pyramid: Arc::new(WaveformPyramid::new(SR, 1).expect("pyr")),
+            pyramid_pub: Arc::new(PyramidPublisher::new()),
+            pyramid_generation: 0,
+            sample_rate: SR,
+            src_layout: ChannelLayout::Mono,
+            downmix: DownmixLevels::default(),
+            total_frames: total,
+            expected_frames: total,
+            decoded_frames: BLOCK_FRAMES as u64,
+            fully_decoded: false,
+            priority: Some(priority),
+        };
+
+        let start = (BLOCK_FRAMES * 2) as u64;
+        let end = start + (BLOCK_FRAMES as u64) / 2;
+        let now = Instant::now();
+        let pending = PendingPlay {
+            id: 1,
+            start,
+            end,
+            deadline: now,
+            hard_deadline: now,
+        };
+        assert_ne!(decide_play_start(&loaded, start, end), PlayStartDecision::PlayNow);
+        assert!(
+            !should_start_pending_play(&pending, &loaded, now + Duration::from_secs(5)),
+            "must NEVER force playback start on timeout when requested PCM block is absent"
+        );
+    }
+
+    #[test]
+    fn media_02_truncated_pcm_payload_never_marks_audio_done() {
+        let info = test_audio_info(2, (BLOCK_FRAMES * 2) as u64);
+        let blocks = prepare_cache(&info).expect("cache");
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let output_gen = Arc::new(AtomicU64::new(0));
+        let ctx = egui::Context::default();
+        let progress = DecodeProgress {
+            cancel: &cancel,
+            output_gen: &output_gen,
+            tx: &tx,
+            ctx: &ctx,
+            spatial_mode: SpatialMode::Off,
+            notifier: DataNotifier::new(),
+        };
+
+        let mut call_idx = 0usize;
+        let res = fill_with_track_probe(&info, &blocks, None, None, &progress, |_, _, bytes| {
+            call_idx += 1;
+            if call_idx == 1 {
+                // Claim 10 stereo i16 frames (40 bytes required) while providing only 2 bytes.
+                bytes.clear();
+                bytes.resize(2, 0);
+                Ok(10)
+            } else {
+                bytes.clear();
+                Ok(0)
+            }
+        });
+        assert!(
+            res.is_err(),
+            "truncated decoded PCM buffer must return Err instead of treating short write as EOF"
+        );
+        while let Ok(msg) = rx.try_recv() {
+            assert!(
+                !matches!(msg, Msg::Done(_)),
+                "truncated PCM payload must never emit Msg::Done"
+            );
+        }
+    }
+
+    #[test]
+    fn media_08_priority_zero_frame_read_past_eof_does_not_arm_ready_play() {
+        const SR: u32 = 48_000;
+        let total = (BLOCK_FRAMES * 4) as u64;
+        let info = test_audio_info(1, total);
+        let blocks = prepare_cache(&info).expect("cache");
+        let b0 = vec![500i16; BLOCK_FRAMES];
+        blocks
+            .write(0, &b0, BlockState::Exact)
+            .expect("seed block 0");
+
+        let dir = tempfile::tempdir().expect("wav dir");
+        let wav_path = dir.path().join("short_eof.wav");
+        let actual_samples = BLOCK_FRAMES * 2;
+        let claimed_data_bytes = u32::try_from(total * 2).expect("data size");
+        let mut wav = Vec::with_capacity(44 + actual_samples * 2);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&claimed_data_bytes.saturating_add(36).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&SR.to_le_bytes());
+        wav.extend_from_slice(&(SR * 2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&claimed_data_bytes.to_le_bytes());
+        for s in 0..actual_samples {
+            let v = i16::try_from(s % 256).unwrap_or(0) - 128;
+            wav.extend_from_slice(&v.to_le_bytes());
+        }
+        std::fs::write(&wav_path, &wav).expect("write wav");
+
+        let priority = Arc::new(PriorityDecode::default());
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let output_gen = Arc::new(AtomicU64::new(0));
+        let ctx = egui::Context::default();
+
+        let src: Arc<dyn PcmSource> =
+            Arc::new(LayoutPcmSource::new(Arc::clone(&blocks.cache), ChannelLayout::Mono));
+        let maybe_out =
+            AudioOutput::open_default_with_options(src, OutputOptions::from_mode(SpatialMode::Off));
+        let armed_id = maybe_out.as_ref().ok().map(|out| {
+            priority.arm_play(
+                2,
+                (BLOCK_FRAMES * 2) as u64,
+                (BLOCK_FRAMES * 3) as u64,
+                out.trigger(),
+            )
+        });
+
+        let priority_bg = Arc::clone(&priority);
+        let wav_bg = wav_path.clone();
+        let blocks_ref = &blocks;
+        let tx_bg = tx.clone();
+        let ctx_bg = ctx.clone();
+        let cancel_bg = Arc::clone(&cancel);
+        let output_gen_bg = Arc::clone(&output_gen);
+        std::thread::scope(|scope| {
+            let handle = scope.spawn(|| {
+                let progress = DecodeProgress {
+                    cancel: &cancel_bg,
+                    output_gen: &output_gen_bg,
+                    tx: &tx_bg,
+                    ctx: &ctx_bg,
+                    spatial_mode: SpatialMode::Off,
+                    notifier: DataNotifier::new(),
+                };
+                fill_priority(&wav_bg, -1, blocks_ref, &priority_bg, &progress);
+            });
+            // Window spans center=2 (past EOF -> got == 0) and block 1 (present in WAV).
+            priority.submit(PriorityRequest::new(2, 1, 0));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut got_block_1 = false;
+            while Instant::now() < deadline {
+                if blocks.cache.has_block(1).unwrap_or(false) {
+                    got_block_1 = true;
+                    break;
+                }
+                while rx.try_recv().is_ok() {}
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            priority.finish();
+            handle.join().expect("join fill_priority");
+            assert!(got_block_1, "priority loop should still decode valid block 1");
+        });
+
+        assert!(!blocks.cache.has_block(2).unwrap_or(true));
+        if let Some(id) = armed_id {
+            assert!(
+                !priority.was_triggered(id),
+                "fill_priority must NEVER fire ready play on an empty EOF block"
+            );
+        }
+    }
 }

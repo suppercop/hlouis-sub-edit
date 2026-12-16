@@ -718,3 +718,40 @@ fn rejects_chained_header_stripping_amplification() {
         .expect_err("oversized HeaderStripping ContentCompSettings must be rejected");
     assert!(matches!(err2, MkvError::InvalidFormat(_)), "got {err2:?}");
 }
+
+#[test]
+fn media_15_encrypted_default_track_records_encoding_and_rejects_extraction() {
+    let mut enc = elem_uint(ebml_id::CONTENT_ENCODING_ORDER, 0);
+    enc.extend(elem_uint(ebml_id::CONTENT_ENCODING_SCOPE, 1));
+    enc.extend(elem_uint(ebml_id::CONTENT_ENCODING_TYPE, 1));
+    let mut te1 = elem_uint(ebml_id::TRACK_NUMBER, 1);
+    te1.extend(elem_uint(ebml_id::TRACK_TYPE, 17));
+    te1.extend(elem_uint(ebml_id::FLAG_DEFAULT, 1));
+    te1.extend(elem_str(ebml_id::CODEC_ID, "S_TEXT/ASS"));
+    te1.extend(elem(
+        ebml_id::CONTENT_ENCODINGS,
+        &elem(ebml_id::CONTENT_ENCODING, &enc),
+    ));
+
+    let mut te2 = elem_uint(ebml_id::TRACK_NUMBER, 2);
+    te2.extend(elem_uint(ebml_id::TRACK_TYPE, 17));
+    te2.extend(elem_uint(ebml_id::FLAG_DEFAULT, 0));
+    te2.extend(elem_str(ebml_id::CODEC_ID, "S_TEXT/UTF8"));
+
+    let mut tracks_body = elem(ebml_id::TRACK_ENTRY, &te1);
+    tracks_body.extend(elem(ebml_id::TRACK_ENTRY, &te2));
+    let mkv = wrap_mkv(&elem(ebml_id::TRACKS, &tracks_body));
+
+    let tracks = list_tracks(Cursor::new(&mkv)).expect("list tracks");
+    assert_eq!(tracks.len(), 2);
+    assert!(tracks[0].is_default);
+    assert!(
+        !tracks[0].encodings.is_empty(),
+        "encrypted track must preserve an encoding entry in TrackInfo::encodings"
+    );
+    assert!(tracks[1].encodings.is_empty());
+
+    let err = extract_tracks(Cursor::new(&mkv), &[1], None, |_, _| {})
+        .expect_err("encrypted track extraction must be rejected");
+    assert!(matches!(err, MkvError::InvalidFormat(_)), "got {err:?}");
+}

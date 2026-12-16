@@ -1602,4 +1602,63 @@ mod tests {
         );
         assert_eq!(pf.read_f32(2528, &mut out), 480);
     }
+
+    #[test]
+    fn media_08_cold_seek_ring_never_buffers_uncached_zeros_and_keeps_genuine_silence() {
+        let bf = 4_096usize;
+        let ch = 2u16;
+        let mut cfg = AudioCacheConfig::new(48_000, ch, (bf * 4) as u64, 4 << 20);
+        cfg.block_frames = bf;
+        let cache = Arc::new(AudioCache::<i16>::new(cfg).expect("cache"));
+        cache
+            .put_block(0, vec![1_000i16; bf * 2].into_boxed_slice())
+            .expect("put b0");
+
+        let seek_target = (bf * 2) as u64;
+        let pf = PrefetchingPcmSource::new(Arc::clone(&cache) as Arc<dyn PcmSource>);
+
+        // Before block 2 is decoded, ring must NOT buffer fake zero placeholders.
+        assert!(
+            !pf.prime_for_play(seek_target, Duration::from_millis(30)),
+            "uncached cold seek block must not prime as ready with zero placeholders"
+        );
+        assert!(
+            !pf.has_buffered_frame(seek_target),
+            "ring must not mark uncached cold seek frame buffered"
+        );
+
+        // Once block 2 arrives in cache, prime_for_play and read_f32 must deliver real PCM.
+        cache
+            .put_block(2, vec![16_384i16; bf * 2].into_boxed_slice())
+            .expect("put b2 real pcm");
+        assert!(
+            pf.prime_for_play(seek_target, Duration::from_millis(200)),
+            "cached cold seek block must prime once decoded"
+        );
+        let mut out = vec![0.0f32; 256 * 2];
+        let got = pf.read_f32(seek_target, &mut out);
+        assert_eq!(got, 256);
+        assert!(
+            (out[0] - 0.5).abs() < 1e-4,
+            "cold seek ring retained stale zeros instead of real PCM: {}",
+            out[0]
+        );
+
+        // Control: genuine decoded silence (BlockState::Exact) MUST remain valid.
+        let mut sil_cfg = AudioCacheConfig::new(48_000, ch, (bf * 4) as u64, 4 << 20);
+        sil_cfg.block_frames = bf;
+        let sil_cache = Arc::new(AudioCache::<i16>::new(sil_cfg).expect("silence cache"));
+        sil_cache
+            .put_block(2, vec![0i16; bf * 2].into_boxed_slice())
+            .expect("put b2 genuine silence");
+        let sil_pf = PrefetchingPcmSource::new(sil_cache as Arc<dyn PcmSource>);
+        assert!(
+            sil_pf.prime_for_play(seek_target, Duration::from_millis(200)),
+            "genuine decoded silence block must be treated as valid playable audio"
+        );
+        out.fill(1.0);
+        let got_sil = sil_pf.read_f32(seek_target, &mut out);
+        assert_eq!(got_sil, 256);
+        assert!(out.iter().all(|&s| s == 0.0));
+    }
 }

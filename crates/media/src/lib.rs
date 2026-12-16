@@ -1482,4 +1482,179 @@ mod tests {
         drop(v);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    fn find_media_test_ffmpeg() -> Option<std::path::PathBuf> {
+        std::env::var_os("HLOUIS_FFMPEG")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                let native = std::env::var("HLOUIS_NATIVE_DIR").map_or_else(
+                    |_| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.native"),
+                    std::path::PathBuf::from,
+                );
+                let exe = native.join("tools").join("ffmpeg.exe");
+                exe.exists().then_some(exe)
+            })
+    }
+
+    #[test]
+    fn media_05_and_12_ffms2_selected_track_hdr_and_field_order() {
+        let Some(ffmpeg) = find_media_test_ffmpeg() else {
+            return;
+        };
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "hlouis-media12-05-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+
+        let clip_mkv = dir.join("multi_hdr_interlaced.mkv");
+        let s_mkv = std::process::Command::new(&ffmpeg)
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=64x48:r=24:d=0.15",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=80x60:r=24:d=0.15",
+                "-map",
+                "0:v",
+                "-map",
+                "1:v",
+                "-c:v:0",
+                "ffv1",
+                "-c:v:1",
+                "ffv1",
+                "-level:v:1",
+                "3",
+                "-vf:v:1",
+                "setfield=tff",
+                "-flags:v:1",
+                "+ilme+ildct",
+                "-field_order:v:1",
+                "tt",
+                "-color_primaries:v:1",
+                "bt2020",
+                "-color_trc:v:1",
+                "smpte2084",
+                "-colorspace:v:1",
+                "bt2020nc",
+                "-color_range:v:1",
+                "tv",
+                "-disposition:v:0",
+                "-default",
+                "-disposition:v:1",
+                "default",
+            ])
+            .arg(&clip_mkv)
+            .status()
+            .expect("mux multi-track mkv");
+        assert!(s_mkv.success(), "ffmpeg failed generating multi-track mkv");
+
+        let tracks = crate::list_video_tracks(&clip_mkv).expect("list mkv tracks");
+        assert_eq!(tracks.len(), 2);
+        let cancel = AtomicBool::new(false);
+        let mut ffms = crate::open_video(
+            crate::ProviderKind::Ffms2,
+            &clip_mkv,
+            &crate::BestSourceOptions {
+                track: tracks[1].stream_index,
+                cache: crate::IndexCache::Disabled,
+                ..crate::BestSourceOptions::default()
+            },
+            &cancel,
+            |_, _| {},
+        )
+        .expect("open explicit FFMS2 track");
+
+        assert_eq!((ffms.info().width, ffms.info().height), (80, 60));
+        assert_eq!(ffms.selected_track(), Some(tracks[1].stream_index));
+        let stream_meta = ffms.stream_metadata();
+        assert_eq!(stream_meta.colorspace, bestsource_sys::AVCOL_SPC_BT2020_NCL);
+        assert_eq!(stream_meta.primaries, bestsource_sys::AVCOL_PRI_BT2020);
+        assert_eq!(stream_meta.transfer, bestsource_sys::AVCOL_TRC_SMPTE2084);
+        assert!(stream_meta.is_hdr());
+
+        let mut rgba = Vec::new();
+        let _ = ffms
+            .decode_frame_into(0, &mut rgba)
+            .expect("decode ffms2 frame 0");
+        let frame_props = ffms.last_frame_props();
+        assert!(frame_props.interlaced_frame);
+        assert!(frame_props.top_field_first);
+        assert_eq!(frame_props.primaries, bestsource_sys::AVCOL_PRI_BT2020);
+        assert_eq!(frame_props.transfer, bestsource_sys::AVCOL_TRC_SMPTE2084);
+        drop(ffms);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn media_12_ffms2_mp4_display_rotation() {
+        let Some(ffmpeg) = find_media_test_ffmpeg() else {
+            return;
+        };
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir =
+            std::env::temp_dir().join(format!("hlouis-media12-rot-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+
+        let base_mp4 = dir.join("base.mp4");
+        let rot_mp4 = dir.join("rot_90.mp4");
+        let s_base = std::process::Command::new(&ffmpeg)
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=48x32:r=24:d=0.15",
+                "-c:v",
+                "mpeg4",
+            ])
+            .arg(&base_mp4)
+            .status()
+            .expect("encode base mp4");
+        assert!(s_base.success());
+        let s_rot = std::process::Command::new(&ffmpeg)
+            .args(["-y", "-v", "error", "-display_rotation:v:0", "-90", "-i"])
+            .arg(&base_mp4)
+            .args(["-c", "copy"])
+            .arg(&rot_mp4)
+            .status()
+            .expect("mux rotated mp4");
+        assert!(s_rot.success());
+
+        let cancel = AtomicBool::new(false);
+        let mut rgba = Vec::new();
+        let mut ffms_rot = crate::open_video(
+            crate::ProviderKind::Ffms2,
+            &rot_mp4,
+            &crate::BestSourceOptions {
+                cache: crate::IndexCache::Disabled,
+                ..crate::BestSourceOptions::default()
+            },
+            &cancel,
+            |_, _| {},
+        )
+        .expect("open rotated mp4 with FFMS2");
+        assert_eq!(ffms_rot.stream_metadata().rotation_deg, 90);
+        let _ = ffms_rot
+            .decode_frame_into(0, &mut rgba)
+            .expect("decode rotated frame");
+        assert_eq!(ffms_rot.last_frame_props().rotation_deg, 90);
+        assert_eq!(ffms_rot.selected_track(), Some(0));
+        drop(ffms_rot);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

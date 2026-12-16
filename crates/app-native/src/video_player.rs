@@ -6497,4 +6497,98 @@ mod tests {
         assert_eq!(snap.1, 2);
         assert_eq!(&snap.2[..4], &[9, 8, 7, 255]);
     }
+
+    #[test]
+    fn media_05_ffms2_default_open_publishes_actual_decoded_track_index() {
+        let exe = std::env::var_os("HLOUIS_FFMPEG").map_or_else(
+            || {
+                let root = std::env::var_os("HLOUIS_NATIVE_DIR").map_or_else(
+                    || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.native"),
+                    PathBuf::from,
+                );
+                root.join("tools/ffmpeg.exe")
+            },
+            PathBuf::from,
+        );
+        if !exe.is_file() {
+            return;
+        }
+
+        let dir = tempfile::tempdir().expect("fixture dir");
+        let clip = dir.path().join("two_tracks_default_second.mkv");
+        let ok = std::process::Command::new(&exe)
+            .args([
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=64x48:r=24:d=0.2",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=80x60:r=24:d=0.2",
+                "-map",
+                "0:v",
+                "-map",
+                "1:v",
+                "-c:v",
+                "ffv1",
+                "-disposition:v:0",
+                "-default",
+                "-disposition:v:1",
+                "default",
+            ])
+            .arg(&clip)
+            .status()
+            .expect("generate two-track mkv")
+            .success();
+        assert!(ok, "ffmpeg failed creating two-track mkv");
+
+        let mut state = test_state();
+        state.video_provider = crate::ProviderPreference::FfmpegSource;
+        state.instant_open = true;
+        let (tx, rx) = mpsc::channel();
+        let latest = AtomicU64::new(1);
+        let queued = AtomicUsize::new(0);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let ctx = egui::Context::default();
+
+        handle_open_video(&clip, -1, 1, &cancel, &mut state, &tx, &latest, &queued, &ctx);
+
+        let mut ready_info = None;
+        let mut published_tracks = None;
+        while let Ok(evt) = rx.try_recv() {
+            match evt {
+                PlayerEvent::VideoReady { info, .. } => ready_info = Some(info),
+                PlayerEvent::VideoTracks {
+                    entries,
+                    active_stream_index,
+                } => published_tracks = Some((entries, active_stream_index)),
+                _ => {}
+            }
+        }
+
+        let ready_info = ready_info.expect("VideoReady emitted");
+        let (entries, active_stream_index) = published_tracks.expect("VideoTracks emitted");
+        let selected = state
+            .video
+            .as_ref()
+            .expect("video opened")
+            .selected_track();
+        assert_eq!(
+            selected, active_stream_index,
+            "VideoTracks active_stream_index must equal the actual FFMS2 selected_track"
+        );
+        let active_entry = entries
+            .iter()
+            .find(|e| Some(e.stream_index) == active_stream_index)
+            .expect("active VideoTracks entry present");
+        assert_eq!(
+            (active_entry.width, active_entry.height),
+            (ready_info.width, ready_info.height),
+            "published VideoTracks entry dimensions must match VideoReady"
+        );
+    }
 }
