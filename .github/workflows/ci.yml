@@ -157,7 +157,8 @@ jobs:
           fetch-depth: 0
       - uses: ./.github/actions/setup-rust-native
         with:
-          cache-prefix: bench-s${{ matrix.shard }}
+          cache-prefix: bench-registry-s${{ matrix.shard }}
+          cache-output: "false"
       - name: Run shard ${{ matrix.shard }} benchmarks
         shell: pwsh
         env:

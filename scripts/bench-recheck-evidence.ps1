@@ -16,7 +16,7 @@ function Get-RecheckPublicBuild($Entry) {
     $fresh = Get-BenchProperty $build "cargoFresh"
     $cacheRole = [string](Get-BenchProperty $build "targetCache")
     if ($recipe -notmatch '\A[0-9a-fA-F]{64}\z' -or $fresh -isnot [bool] -or
-        $cacheRole -cnotin @("runner-workspace", "isolated-base")) { throw "Measured build provenance is incomplete." }
+        $cacheRole -cnotin @("isolated-pr", "isolated-base")) { throw "Measured build provenance is incomplete." }
     $features = @(Get-BenchProperty $build "features" | ForEach-Object { Get-RecheckPublicLabel ([string]$_) } | Sort-Object)
     $profile = Get-BenchProperty $build "profile"
     if ($null -eq $profile) { throw "Measured Cargo profile is absent." }
@@ -105,7 +105,7 @@ function Save-BenchRecheckEvidence {
                 throw "Benchmark evidence path does not match its measured manifest."
             }
         }
-        if (!$validated.ContainsKey($prKey)) { $validated[$prKey] = Get-RecheckMeasuredExe $row.prExe $PrTarget $row.prEntry "runner-workspace" }
+        if (!$validated.ContainsKey($prKey)) { $validated[$prKey] = Get-RecheckMeasuredExe $row.prExe $PrTarget $row.prEntry "isolated-pr" }
         if (!$validated.ContainsKey($baseKey)) { $validated[$baseKey] = Get-RecheckMeasuredExe $row.baseExe $BaseTarget $row.baseEntry "isolated-base" }
         $a = $validated[$prKey]
         $b = $validated[$baseKey]

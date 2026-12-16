@@ -226,12 +226,21 @@ function Assert-FreshFixture([bool]$ReturnArchive) {
     $script:measuredFixturePaths = @()
     $script:fixtureRoundOrder = @()
     $script:fixtureMedians = @{ pr = 120.0 }
-    function Build-BenchManifest([string[]]$CargoPkgArgs,[string]$WorkDir,[string]$TargetDirOverride) {
+    $prTarget = Join-Path $case "isolated-pr"
+    New-Item -ItemType Directory -Path $prTarget | Out-Null
+    $prFakeExe = Join-Path $prTarget "fixture__fixture.exe"
+    Copy-Item -LiteralPath $sameExe -Destination $prFakeExe
+    $prov = @{rustcSha = 'B' * 64; recipeEnvironmentSha = 'C' * 64}
+    $prBuild = @{targetCache = "isolated-pr"; cargoFresh = $false; recipeSha = 'D' * 64; provenance = $prov}
+    $prFakeManifest = [PSCustomObject]@{executables = @([PSCustomObject]@{crate = "fixture"; target = "fixture"; exe = $prFakeExe; build = $prBuild})}
+    function Initialize-BenchListings($Manifest) {}
+    function Build-BenchManifest([string[]]$CargoPkgArgs,[string]$WorkDir,[string]$TargetDirOverride,[string]$SourceRole,[switch]$DeferListing) {
         $script:fixtureBuilds++
         if ($WorkDir -cne $baseWt -or $TargetDirOverride -cne $baseTarget -or
             ($CargoPkgArgs -join ' ') -cne "-p sibling -p fixture") { throw "Base did not use the exact worktree, isolated target or complete group." }
         $candidate = if ($ReturnArchive) { $archiveExe } else { $freshExe }
-        $artifact = [PSCustomObject]@{ crate = "fixture"; target = "fixture"; exe = $candidate }
+        $baseBuild = @{targetCache = "isolated-base"; cargoFresh = $false; recipeSha = 'D' * 64; provenance = $prov}
+        $artifact = [PSCustomObject]@{ crate = "fixture"; target = "fixture"; exe = $candidate; build = $baseBuild }
         return [PSCustomObject]@{ executables = @($artifact); benchmarks = @{test = $artifact} }
     }
     function Invoke-BenchExe([string]$ExePath,[string]$Baseline,[string]$CriterionHome,[string]$ExactId) {
@@ -255,7 +264,11 @@ function Assert-FreshFixture([bool]$ReturnArchive) {
     $rejected = $false
     Push-Location -LiteralPath $case
     try {
-        $result = Invoke-FreshBenchBaseline -PackageArgs @("-p","sibling","-p","fixture") -Worktree $baseWt -TargetDir $baseTarget -RequiredKeys $keys -CriterionHome $case
+        $call = @{
+            PackageArgs = @("-p","sibling","-p","fixture"); Worktree = $baseWt; TargetDir = $baseTarget
+            RequiredKeys = $keys; CriterionHome = $case; PrManifest = $prFakeManifest; PrTarget = $prTarget
+        }
+        $result = Invoke-FreshBenchBaseline @call
     } catch {
         if ($_.Exception.Message -notmatch "was not produced in this shard's fresh target") { throw }
         $rejected = $true
@@ -362,7 +375,7 @@ function New-RecheckArtifactFixture([string]$Name) {
         Set-Content -LiteralPath (Join-Path $prTarget $decoy) -Value "never-stage-this"
         Set-Content -LiteralPath (Join-Path $baseTarget $decoy) -Value "never-stage-this"
     }
-    $prBuild = @{targetCache = "runner-workspace"; cargoFresh = $true; recipeSha = 'D' * 64; profile = @{opt_level = "3"}; features = @("fixture"); privateEnvironment = "never-stage-this"}
+    $prBuild = @{targetCache = "isolated-pr"; cargoFresh = $true; recipeSha = 'D' * 64; profile = @{opt_level = "3"}; features = @("fixture"); privateEnvironment = "never-stage-this"}
     $baseBuild = @{targetCache = "isolated-base"; cargoFresh = $false; recipeSha = 'D' * 64; profile = @{opt_level = "3"}; features = @()}
     $current = @{exe = $p; crate = "fixture"; target = "fixture"; build = $prBuild; sourcePath = $case}
     $reference = @{exe = $b; crate = "fixture"; target = "fixture"; build = $baseBuild; sourcePath = $case}
@@ -554,5 +567,146 @@ Check "rich_valid_block_at_different_offset_remains_different" {
 Check "rich_missing_in_one_image_remains_different" {
     Assert-RichDecision $richCount $mainExe DIFFERENT rich-not-comparable
 }
+function Assert-SymmetricBuildFixture([string]$Case, [string]$PrInput, [string]$BaseInput, [string]$Failure = "", [switch]$StalePr) {
+    $root = Join-Path $fixture $Case
+    $prTarget = Join-Path $root "t-pr"
+    $baseTarget = Join-Path $root "t-ba"
+    New-Item -ItemType Directory -Force -Path $prTarget,$baseTarget | Out-Null
+    $p = Join-Path $prTarget "bench.exe"; $b = Join-Path $baseTarget "bench.exe"
+    Copy-Item -LiteralPath $PrInput -Destination $p
+    Copy-Item -LiteralPath $BaseInput -Destination $b
+    $shared = @{rustcSha = ('C' * 64); recipeEnvironmentSha = ('A' * 64); compilerArtifactFresh = 0}
+    $prBuild = @{targetCache = "isolated-pr"; cargoFresh = [bool]$StalePr; recipeSha = 'B' * 64; provenance = $shared}
+    $baseBuild = @{targetCache = "isolated-base"; cargoFresh = $false; recipeSha = 'B' * 64; provenance = $shared}
+    $prItem = [PSCustomObject]@{crate = "fixture"; target = "fixture"; exe = $p; build = $prBuild}
+    $baseItem = [PSCustomObject]@{crate = "fixture"; target = "fixture"; exe = $b; build = $baseBuild}
+    $pr = [PSCustomObject]@{executables = @($prItem); benchmarks = [ordered]@{}}
+    $script:preflightProbeCalls = 0
+    $script:preflightBenchCalls = 0
+    function Build-BenchManifest([string[]]$CargoPkgArgs,[string]$WorkDir,[string]$TargetDirOverride,[string]$SourceRole,[switch]$DeferListing) {
+        if ($TargetDirOverride -cne $baseTarget -or $SourceRole -cne "isolated-base" -or !$DeferListing) {
+            throw "Preflight must receive a fresh unlisted base build."
+        }
+        return [PSCustomObject]@{executables = @($baseItem); benchmarks = [ordered]@{}}
+    }
+    function Initialize-BenchListings($Manifest) {
+        $script:preflightProbeCalls++
+        $Manifest.benchmarks["sample"] = $baseItem
+    }
+    function Invoke-BenchExe([string]$ExePath,[string]$Baseline,[string]$CriterionHome) {
+        if ($ExePath -cne $b -or $Baseline -cne "main") { throw "Unexpected timed executable." }
+        $script:preflightBenchCalls++
+    }
+    $required = [System.Collections.Generic.HashSet[string]]::new()
+    [void]$required.Add("fixture::fixture")
+    $listed = $null; $errorText = ""
+    try {
+        $listed = Invoke-FreshBenchBaseline -PackageArgs @("-p","fixture") -Worktree $root -TargetDir $baseTarget -RequiredKeys $required -CriterionHome $root -PrManifest $pr -PrTarget $prTarget
+    } catch { $errorText = $_.Exception.Message }
+    if ($Failure) {
+        if ($errorText -notmatch ('build-asymmetry:.*'+[regex]::Escape($Failure)) -or $script:preflightProbeCalls -ne 0 -or $script:preflightBenchCalls -ne 0){
+            throw "$Case must reject before any executable is called. Got: $errorText"
+        }
+    } elseif ($errorText -or $script:preflightProbeCalls -ne 1 -or $script:preflightBenchCalls -ne 1 -or $listed["sample"].exe -cne $b) {
+        throw "$Case should permit ordinary benchmark execution, not assume equivalence. Got: $errorText"
+    }
+}
+
+Check "symmetry_preflight_blocks_build_mismatch_before_any_exec" {
+    $rich = New-RichFixture "pf-build" 0x66554433 26 -Tool 0x010490A8
+    Assert-SymmetricBuildFixture "pf-build-flow" $rich $richBase toolchain-mismatch
+}
+Check "symmetry_preflight_allows_count_only_to_be_measured" {
+    Assert-SymmetricBuildFixture "pf-count-flow" $richCount $richBase
+}
+Check "symmetry_preflight_allows_a_pe_without_rich" {
+    Assert-SymmetricBuildFixture "pf-absent-flow" $mainExe $sameExe
+}
+Check "symmetry_preflight_rejects_bad_rich_with_no_exec" {
+    $rich = New-RichFixture "pf-malformed" 0x66554433 26 -Fault padding
+    Assert-SymmetricBuildFixture "pf-malformed-flow" $rich $richBase invalid-rich
+}
+Check "symmetry_preflight_leaves_an_unsupported_pe_to_the_strict_gate" {
+    Assert-SymmetricBuildFixture "pf-unsupported-flow" $unknownExe $richBase
+}
+Check "symmetry_preflight_does_not_waive_changes_outside_rich" {
+    $rich = New-RichFixture "pf-outside" 0x66554433 26 -Fault outside
+    Assert-SymmetricBuildFixture "pf-outside-flow" $rich $richBase
+    Assert-RichDecision $rich $richBase DIFFERENT runtime-fingerprint-mismatch
+}
+Check "symmetry_preflight_refuses_reused_workspace_artifact" {
+    Assert-SymmetricBuildFixture "pf-reused-flow" $richCount $richBase reused-compiler-artifact -StalePr
+}
+
+Check "symmetry_workflow_caches_registry_only_for_bench" {
+    $root = Split-Path -Parent $PSScriptRoot
+    $workflow = [IO.File]::ReadAllText((Join-Path $root ".github/workflows/ci.yml"))
+    $composite = [IO.File]::ReadAllText((Join-Path $root ".github/actions/setup-rust-native/action.yml"))
+    $bench = [regex]::Match($workflow,'(?ms)^  bench-shard:[\r\n].*?(?=^  bench:)').Value
+    if ($bench -notmatch 'cache-prefix: bench-registry-s' -or $bench -notmatch 'cache-output: "false"' -or
+        $composite -notmatch 'cache-targets: .*inputs\.cache-output' -or $composite -notmatch 'cache-bin: .*inputs\.cache-output') {
+        throw "Benchmark workflow retained a compiled-output cache path."
+    }
+}
+Check "symmetric_build_uses_two_empty_targets_and_the_same_cargo_recipe" {
+    $case = Join-Path $fixture "symmetric-cargo-invocations"
+    $repoRoot = Join-Path $case "repo"; $baseTree = Join-Path $case "base-src"
+    $targetPr = Join-Path $case "t-pr"; $targetBase = Join-Path $case "t-ba"
+    New-Item -ItemType Directory -Force -Path $repoRoot,$baseTree,$targetPr,$targetBase | Out-Null
+    foreach ($dir in @($repoRoot,$baseTree)) {
+        Set-Content -LiteralPath (Join-Path $dir "Cargo.toml") -Value @("[profile.release]", "opt-level = 3")
+    }
+    $root = Split-Path -Parent $PSScriptRoot
+    $tok = $null; $parseErrors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot "run-bench-shard.ps1"), [ref]$tok, [ref]$parseErrors)
+    if ($parseErrors.Count) { throw "Cannot parse the real build function." }
+    $buildFn = $ast.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq "Build-BenchManifest"}, $true)
+    if (!$buildFn) { throw "Build function missing." }
+    . ([scriptblock]::Create($buildFn.Extent.Text))
+    function Get-OptionalProperty($Obj,[string]$Name) { return Get-BenchProperty $Obj $Name }
+    function Get-CrateNameFromPackageId([string]$PackageId,[string]$ManifestPath) { return "fixture" }
+    function Initialize-BenchListings($Manifest) { throw "unexpected attempt to execute a mock benchmark" }
+    $script:mockCargoLaunches = [System.Collections.Generic.List[object]]::new()
+    function rustc {
+        $global:LASTEXITCODE = 0
+        "rustc 1.100.1 (fixture)"
+    }
+    function cargo {
+        if ($env:CARGO_TARGET_DIR -cne $env:CARGO_BUILD_BUILD_DIR) { throw "Cargo build-dir and target-dir were not isolated together." }
+        $script:mockCargoLaunches.Add([PSCustomObject]@{target = $env:CARGO_TARGET_DIR; argv = @($args)})
+        $binary = Join-Path $env:CARGO_TARGET_DIR "bench.exe"
+        Copy-Item -LiteralPath $mainExe -Destination $binary
+        $global:LASTEXITCODE = 0
+        [ordered]@{
+            reason="compiler-artifact"; package_id="fixture"; manifest_path="fixture"; executable=$binary
+            target=@{kind=@("bench");name="fixture"}; profile=@{opt_level="3"}; features=@("fixture"); fresh=$false
+        } | ConvertTo-Json -Depth 5 -Compress
+    }
+    $oldTarget = $env:CARGO_TARGET_DIR; $oldBuildDir = $env:CARGO_BUILD_BUILD_DIR
+    $env:CARGO_TARGET_DIR = "unused-preexisting-target"; $env:CARGO_BUILD_BUILD_DIR = "unused-preexisting-build"
+    try {
+        $first = Build-BenchManifest -CargoPkgArgs @("-p","fixture") -WorkDir $repoRoot -TargetDirOverride $targetPr -SourceRole isolated-pr -DeferListing
+        $second = Build-BenchManifest -CargoPkgArgs @("-p","fixture") -WorkDir $baseTree -TargetDirOverride $targetBase -SourceRole isolated-base -DeferListing
+        if ($env:CARGO_TARGET_DIR -cne "unused-preexisting-target" -or $env:CARGO_BUILD_BUILD_DIR -cne "unused-preexisting-build") {
+            throw "Target environment was not restored."
+        }
+        $p = $first.executables[0].build; $b = $second.executables[0].build
+        if ($script:mockCargoLaunches.Count -ne 2 -or $script:mockCargoLaunches[0].target -cne $targetPr -or
+            $script:mockCargoLaunches[1].target -cne $targetBase -or
+            ($script:mockCargoLaunches[0].argv[3..9] -join " ") -cne ($script:mockCargoLaunches[1].argv[3..9] -join " ") -or
+            $p.targetCache -cne "isolated-pr" -or $b.targetCache -cne "isolated-base" -or $p.recipeSha -cne $b.recipeSha -or
+            $p.cargoFresh -or $b.cargoFresh -or $first.benchmarks.Count -or $second.benchmarks.Count) {
+            throw "Build sides were not symmetric or listed before preflight."
+        }
+        $rejected = $false
+        try { [void](Build-BenchManifest -CargoPkgArgs @("-p","fixture") -WorkDir $repoRoot -TargetDirOverride $targetPr -SourceRole isolated-pr -DeferListing) }
+        catch { if($_.Exception.Message -notmatch "target directory was not empty"){throw}; $rejected = $true }
+        if (!$rejected -or $script:mockCargoLaunches.Count -ne 2) { throw "A populated PR target was not rejected before Cargo." }
+    } finally {
+        $env:CARGO_TARGET_DIR = $oldTarget
+        $env:CARGO_BUILD_BUILD_DIR = $oldBuildDir
+    }
+}
+
 Write-Host "Synthetic fixtures: $fixture"
 if ($failures.Count) { throw "$($failures.Count) benchmark parity tests failed." }

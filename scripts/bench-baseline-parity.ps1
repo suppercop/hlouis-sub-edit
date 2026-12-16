@@ -64,10 +64,90 @@ function Assert-BenchArtifactInFreshTarget([string]$ExePath, [string]$TargetDir)
     }
 }
 
-function Invoke-FreshBenchBaseline {
-    param([string[]]$PackageArgs, [string]$Worktree, [string]$TargetDir, $RequiredKeys, [string]$CriterionHome)
+function Get-BenchRichBuildProbe([string]$Path) {
+    try { $raw = [IO.File]::ReadAllBytes($Path) } catch { return (New-BenchRichStatus "invalid" "image-unreadable") }
+    if ($raw.Length -lt 64 -or [BitConverter]::ToUInt16($raw, 0) -ne 0x5a4d) {
+        return (New-BenchRichStatus "unavailable" "unsupported-dos-envelope")
+    }
+    $pe = [BitConverter]::ToInt32($raw, 0x3c)
+    if ($pe -lt 0x40 -or $pe -gt $raw.Length - 24 -or [BitConverter]::ToUInt32($raw, $pe) -ne 0x00004550 -or
+        [BitConverter]::ToUInt16($raw, $pe + 4) -ne 0x8664) {
+        return (New-BenchRichStatus "unavailable" "unsupported-pe-envelope")
+    }
+    try { return Get-BenchRichMetadata $raw $pe }
+    catch { return (New-BenchRichStatus "invalid" "rich-parser-error") }
+}
 
-    $manifest = Build-BenchManifest -CargoPkgArgs $PackageArgs -WorkDir $Worktree -TargetDirOverride $TargetDir
+function Get-BenchBuildAsymmetry($Pr, $Base, $PrRich, $BaseRich) {
+    foreach ($entry in @($Pr, $Base)) {
+        $build = Get-BenchProperty $entry "build"
+        $provenance = Get-BenchProperty $build "provenance"
+        $fresh = Get-BenchProperty $build "cargoFresh"
+        if ($fresh -isnot [bool] -or [string](Get-BenchProperty $build "recipeSha") -notmatch '\A[0-9a-fA-F]{64}\z' -or
+            [string](Get-BenchProperty $provenance "rustcSha") -notmatch '\A[0-9a-fA-F]{64}\z' -or
+            [string](Get-BenchProperty $provenance "recipeEnvironmentSha") -notmatch '\A[0-9a-fA-F]{64}\z') {
+            return "missing-compiler-provenance"
+        }
+        if ($fresh) { return "reused-compiler-artifact" }
+    }
+    if ($Pr.build.targetCache -cne "isolated-pr" -or $Base.build.targetCache -cne "isolated-base") {
+        return "unexpected-target-role"
+    }
+    if ($Pr.build.provenance.rustcSha -cne $Base.build.provenance.rustcSha -or
+        $Pr.build.provenance.recipeEnvironmentSha -cne $Base.build.provenance.recipeEnvironmentSha -or
+        [string](Get-BenchProperty $Pr.build.provenance "linkerSha") -cne [string](Get-BenchProperty $Base.build.provenance "linkerSha")) {
+        return "compiler-invocation-mismatch"
+    }
+    if ($PrRich.status -ceq "invalid" -or $BaseRich.status -ceq "invalid") {
+        return "invalid-rich"
+    }
+    if ($PrRich.status -ceq "valid" -and $BaseRich.status -ceq "valid") {
+        if ($PrRich.records.Count -ne $BaseRich.records.Count) { return "toolchain-mismatch" }
+        for ($i = 0; $i -lt $PrRich.records.Count; $i++) {
+            $prTool = $PrRich.records[$i]; $baseTool = $BaseRich.records[$i]
+            if ($prTool.prodId -ne $baseTool.prodId -or $prTool.build -ne $baseTool.build) { return "toolchain-mismatch" }
+        }
+    }
+    # Absent metadata or an unsupported general PE fingerprint is not positive
+    # evidence of different tool identities. Keep the ordinary strict gate.
+    return ""
+}
+
+function Assert-BenchBuildPreflight($PrManifest, $BaseItems, [string]$PrTarget, [string]$BaseTarget) {
+    $failures = @()
+    foreach ($reference in $BaseItems) {
+        $key = "$($reference.crate)::$($reference.target)"
+        $candidates = @($PrManifest.executables | Where-Object { $_.crate -ceq $reference.crate -and $_.target -ceq $reference.target })
+        if ($candidates.Count -ne 1) {
+            $failures += "$key ambiguous-pr-target"
+            continue
+        }
+        $current = $candidates[0]
+        try {
+            Assert-BenchArtifactInFreshTarget -ExePath $current.exe -TargetDir $PrTarget
+            Assert-BenchArtifactInFreshTarget -ExePath $reference.exe -TargetDir $BaseTarget
+        } catch { $failures += "$key outside-isolated-target"; continue }
+
+        $prRich = Get-BenchRichBuildProbe $current.exe
+        $baseRich = Get-BenchRichBuildProbe $reference.exe
+        $reason = Get-BenchBuildAsymmetry $current $reference $prRich $baseRich
+        $status = if ($reason) { "build-asymmetry" } else { "measure-with-unchanged-gates" }
+        $evidence = [ordered]@{
+            target = $key; verdict = $status; reason = $reason
+            prBuild = $current.build; baseBuild = $reference.build
+            prRich = $prRich; baseRich = $baseRich
+        }
+        Write-Host ("BENCH_BUILD_PREFLIGHT " + ($evidence | ConvertTo-Json -Depth 8 -Compress))
+        if ($reason) { $failures += "$key $reason" }
+    }
+    if ($failures.Count) { throw ("build-asymmetry: " + ($failures -join "; ")) }
+}
+
+function Invoke-FreshBenchBaseline {
+    param([string[]]$PackageArgs, [string]$Worktree, [string]$TargetDir, $RequiredKeys, [string]$CriterionHome,
+          $PrManifest, [string]$PrTarget)
+
+    $manifest = Build-BenchManifest -CargoPkgArgs $PackageArgs -WorkDir $Worktree -TargetDirOverride $TargetDir -SourceRole "isolated-base" -DeferListing
     $readyKeys = [System.Collections.Generic.HashSet[string]]::new()
     $freshExecutables = [System.Collections.Generic.HashSet[string]]::new()
     $toMeasure = @()
@@ -80,6 +160,8 @@ function Invoke-FreshBenchBaseline {
         $toMeasure += $item
     }
     if (!$readyKeys.SetEquals($RequiredKeys)) { throw "The fresh main build did not produce all required benchmark targets." }
+    Assert-BenchBuildPreflight -PrManifest $PrManifest -BaseItems $toMeasure -PrTarget $PrTarget -BaseTarget $TargetDir
+    Initialize-BenchListings $manifest
 
     foreach ($item in $toMeasure) {
         Write-Host "Running freshly rebuilt main bench: $($item.crate) :: $($item.target)"

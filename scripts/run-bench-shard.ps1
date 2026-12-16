@@ -124,9 +124,35 @@ function Build-BenchManifest {
     param(
         [string[]]$CargoPkgArgs,
         [string]$WorkDir,
-        [string]$TargetDirOverride = ""
+        [string]$TargetDirOverride = "",
+        [ValidateSet("main-workspace", "isolated-pr", "isolated-base")][string]$SourceRole = "main-workspace",
+        [switch]$DeferListing
     )
     $prevTarget = $env:CARGO_TARGET_DIR
+    $prevBuildDir = $env:CARGO_BUILD_BUILD_DIR
+    $isolated = $SourceRole -ne "main-workspace"
+    if ($isolated) {
+        $target = Get-Item -LiteralPath $TargetDirOverride -Force
+        if (!$target.PSIsContainer -or ($target.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            @(Get-ChildItem -LiteralPath $target.FullName -Force).Count) {
+            throw "build-asymmetry: the runner target directory was not empty before compilation."
+        }
+    }
+    $verboseRust = @(rustc -vV)
+    $rustStatus = $LASTEXITCODE
+    if ($rustStatus -ne 0 -or !$verboseRust.Count) { throw "build-asymmetry: exact rustc provenance unavailable." }
+    $rustcSha = Get-BenchSha256 ([Text.Encoding]::UTF8.GetBytes(($verboseRust -join [char]10)))
+    # This probe is not a claim to observe a rustc child process. Auto-selection
+    # can resolve link.exe separately; the paired PE Rich records are actual
+    # linked-image provenance. Never print raw linker paths or flags.
+    $linkName = if ($env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER) { $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER } else { "link.exe" }
+    $linker = @(Get-Command $linkName -CommandType Application -ErrorAction SilentlyContinue) | Select-Object -First 1
+    $linkerSha = $null
+    $linkerProbe = "not-observed"
+    if ($linker -and $linker.Source) {
+        $linkerSha = (Get-FileHash -LiteralPath $linker.Source -Algorithm SHA256).Hash
+        $linkerProbe = if ($env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER) { "configured-candidate" } else { "path-candidate" }
+    }
     # Shared Cargo CWD/config and effective overrides are diagnostic only.
     # Do not include the deliberately different target or manifest path.
     $flags = [ordered]@{}
@@ -138,21 +164,28 @@ function Build-BenchManifest {
         $path = Join-Path $repoRoot $file
         if (Test-Path -LiteralPath $path -PathType Leaf) { $config[$file] = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash }
     }
-    $recipe = [ordered]@{
+    $environment = [ordered]@{
         toolchain = $env:RUSTUP_TOOLCHAIN
+        rustcSha  = $rustcSha
+        linkerSha = $linkerSha
         command   = @("bench", "--locked", "--bench", "*", "--no-run", "--message-format=json")
-        packages  = $CargoPkgArgs
         profile   = Get-BenchProfileHash (Join-Path $WorkDir "Cargo.toml")
         config    = $config
         flags     = $flags
     }
-    $recipeHash = Get-BenchSha256 ([Text.Encoding]::UTF8.GetBytes(($recipe | ConvertTo-Json -Compress -Depth 6)))
+    $environmentHash = Get-BenchSha256 ([Text.Encoding]::UTF8.GetBytes(($environment | ConvertTo-Json -Compress -Depth 6)))
+    $recipeHash = Get-BenchSha256 ([Text.Encoding]::UTF8.GetBytes(((@($environmentHash) + $CargoPkgArgs) -join [char]10)))
+    $provenance = [PSCustomObject]@{
+        rustcSha = $rustcSha; linkerProbe = $linkerProbe; linkerSha = $linkerSha; recipeEnvironmentSha = $environmentHash
+        compilerArtifactFresh = 0; compilerArtifactBuilt = 0; compilerArtifactUnknown = 0
+    }
     # Cargo loads configuration from CWD. Point it at the exact baseline
     # manifest without taking a sibling worktree's Cargo flags/config.
     Push-Location $repoRoot
     try {
-        if (-not [string]::IsNullOrWhiteSpace($TargetDirOverride)) {
+        if ($isolated) {
             $env:CARGO_TARGET_DIR = $TargetDirOverride
+            $env:CARGO_BUILD_BUILD_DIR = $TargetDirOverride
         }
         $manifestPath = Join-Path $WorkDir "Cargo.toml"
         $lines = & cargo bench --manifest-path $manifestPath @CargoPkgArgs --locked --bench '*' --no-run --message-format=json
@@ -166,15 +199,23 @@ function Build-BenchManifest {
         } else {
             $env:CARGO_TARGET_DIR = $prevTarget
         }
+        if ($null -eq $prevBuildDir) {
+            Remove-Item Env:CARGO_BUILD_BUILD_DIR -ErrorAction SilentlyContinue
+        } else {
+            $env:CARGO_BUILD_BUILD_DIR = $prevBuildDir
+        }
     }
 
     $executables = @()
-    $benchmarks = [ordered]@{}
     foreach ($line in $lines) {
         if ([string]::IsNullOrWhiteSpace($line) -or -not $line.StartsWith("{")) { continue }
         $msg = $null
         try { $msg = $line | ConvertFrom-Json } catch { continue }
         if ($msg.reason -ne "compiler-artifact") { continue }
+        $fresh = Get-OptionalProperty $msg "fresh"
+        if ($fresh -isnot [bool]) { $provenance.compilerArtifactUnknown++ }
+        elseif ($fresh) { $provenance.compilerArtifactFresh++ }
+        else { $provenance.compilerArtifactBuilt++ }
         if ($null -eq $msg.executable -or [string]::IsNullOrWhiteSpace($msg.executable)) { continue }
         $kinds = @($msg.target.kind)
         if (-not ($kinds -contains "bench")) { continue }
@@ -183,38 +224,34 @@ function Build-BenchManifest {
         $targetName = [string]$msg.target.name
         $exePath = [string]$msg.executable
         $build = [PSCustomObject]@{
-            targetCache = if ($TargetDirOverride) { "isolated-base" } else { "runner-workspace" }
+            targetCache = $SourceRole
             recipeSha   = $recipeHash
-            cargoFresh  = Get-OptionalProperty $msg "fresh"
+            cargoFresh  = $fresh
+            provenance  = $provenance
             profile     = Get-OptionalProperty $msg "profile"
             features    = @(Get-OptionalProperty $msg "features" | Sort-Object)
         }
+        if ($isolated) { Assert-BenchArtifactInFreshTarget -ExePath $exePath -TargetDir $TargetDirOverride }
         $executables += [PSCustomObject]@{
-            crate  = $crateName
-            target = $targetName
-            exe    = $exePath
-        }
-
-        if ($TargetDirOverride) { Assert-BenchArtifactInFreshTarget -ExePath $exePath -TargetDir $TargetDirOverride }
-        $listOut = & $exePath --bench --list 2>$null
-        if ($LASTEXITCODE -eq 0) {
-            foreach ($entry in $listOut) {
-                if ($entry -match '^(.+):\s+benchmark\s*$') {
-                    $benchId = $Matches[1].Trim()
-                    $benchmarks[$benchId] = [PSCustomObject]@{
-                        crate  = $crateName
-                        target = $targetName
-                        exe    = $exePath
-                        build  = $build
-                    }
-                }
-            }
+            crate = $crateName; target = $targetName; exe = $exePath; build = $build
         }
     }
 
-    return [PSCustomObject]@{
-        executables = @($executables)
-        benchmarks  = $benchmarks
+    $manifest = [PSCustomObject]@{ executables = @($executables); benchmarks = [ordered]@{} }
+    if (!$DeferListing) { Initialize-BenchListings $manifest }
+    return $manifest
+}
+
+function Initialize-BenchListings($Manifest) {
+    foreach ($item in $Manifest.executables) {
+        $exePath = $item.exe
+        $listOut = & $exePath --bench --list 2>$null
+        if ($LASTEXITCODE -ne 0) { continue }
+        foreach ($entry in $listOut) {
+            if ($entry -match '^(.+):\s+benchmark\s*$') {
+                $Manifest.benchmarks[$Matches[1].Trim()] = $item
+            }
+        }
     }
 }
 
@@ -469,16 +506,28 @@ $currentLock = git rev-parse --verify "HEAD:Cargo.lock"
 if ($LASTEXITCODE -ne 0) { throw "The benchmark source has no committed Cargo.lock." }
 Write-Host "Benchmark recipe commit=$currentCommit lock=$currentLock toolchain=$toolchain packages=$($pkgArgList -join ' ')"
 
-# 1. Build current (main or PR) bench binaries and record manifest.
-$curManifest = Build-BenchManifest -CargoPkgArgs $pkgArgList -WorkDir $repoRoot
 $curManifestPath = Join-Path $OutDir "pr-manifest.json"
-$curManifest | ConvertTo-Json -Depth 5 | Set-Content -Path $curManifestPath -Encoding UTF8
-
 $baseManifestMap = @{}
 $baseScratch = $null
+$prTarget = ""
 $baseTarget = ""
 
 try {
+    if ($IsMain) {
+        $curManifest = Build-BenchManifest -CargoPkgArgs $pkgArgList -WorkDir $repoRoot
+        $curManifest | ConvertTo-Json -Depth 8 | Set-Content -Path $curManifestPath -Encoding UTF8
+    } else {
+        $parentDir = Split-Path -Parent $repoRoot
+        $unique = [guid]::NewGuid().ToString("N").Substring(0, 12)
+        $baseScratch = Join-Path $parentDir "base-bench-s$ShardId-$unique"
+        New-Item -ItemType Directory -Path $baseScratch | Out-Null
+        $baseScratch = (Resolve-Path -LiteralPath $baseScratch).ProviderPath
+        if ([IO.Path]::GetDirectoryName($baseScratch) -ne $parentDir) { throw "Unexpected baseline scratch directory." }
+        $prTarget = Join-Path $baseScratch "t-pr"
+        $baseTarget = Join-Path $baseScratch "t-ba"
+        New-Item -ItemType Directory -Path $prTarget,$baseTarget | Out-Null
+        $curManifest = Build-BenchManifest -CargoPkgArgs $pkgArgList -WorkDir $repoRoot -TargetDirOverride $prTarget -SourceRole "isolated-pr" -DeferListing
+    }
     $crateTimesSec = @{}
     if ($IsMain) {
         foreach ($item in $curManifest.executables) {
@@ -581,14 +630,7 @@ try {
 
         if ($needBuildKeySet.Count -gt 0) {
             Write-Host "Shard $ShardId building $($needBuildKeySet.Count) baseline target(s) on this runner from $resolvedBase."
-            $parentDir = Split-Path -Parent $repoRoot
-            $unique = [guid]::NewGuid().ToString("N").Substring(0, 12)
-            $baseScratch = Join-Path $parentDir "base-bench-s$ShardId-$unique"
-            New-Item -ItemType Directory -Path $baseScratch | Out-Null
-            $baseScratch = (Resolve-Path -LiteralPath $baseScratch).ProviderPath
-            if ([IO.Path]::GetDirectoryName($baseScratch) -ne $parentDir) { throw "Unexpected baseline scratch directory." }
             $baseWorktree = Join-Path $baseScratch "wt"
-            $baseTarget = Join-Path $baseScratch "target"
             $nativeJunction = $null
             try {
                 git worktree add --detach $baseWorktree $resolvedBase
@@ -609,7 +651,12 @@ try {
                 Write-Host "Shard $ShardId base scope: $($basePkgArgs -join ' ')"
                 # Downloaded sources/toolchains can be reused. No compiled
                 # executable may replace the fresh result from this target.
-                $baseManifestMap = Invoke-FreshBenchBaseline -PackageArgs $basePkgArgs -Worktree $baseWorktree -TargetDir $baseTarget -RequiredKeys $needBuildKeySet -CriterionHome $criterionDir
+                $baselineArgs = @{
+                    PackageArgs = $basePkgArgs; Worktree = $baseWorktree; TargetDir = $baseTarget
+                    RequiredKeys = $needBuildKeySet; CriterionHome = $criterionDir
+                    PrManifest = $curManifest; PrTarget = $prTarget
+                }
+                $baseManifestMap = Invoke-FreshBenchBaseline @baselineArgs
             } finally {
                 if ($nativeJunction -and (Test-Path -LiteralPath $nativeJunction)) {
                     $link = Get-Item -LiteralPath $nativeJunction -Force
@@ -623,7 +670,9 @@ try {
             }
         }
 
-        # Run PR benches on THIS same runner.
+        Initialize-BenchListings $curManifest
+        $curManifest | ConvertTo-Json -Depth 8 | Set-Content -Path $curManifestPath -Encoding UTF8
+        # Run PR benches on THIS same runner after paired build preflight.
         foreach ($item in $curManifest.executables) {
             Write-Host "Running PR bench: $($item.crate) :: $($item.target)"
             $sw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -645,7 +694,7 @@ try {
         # (outside slow-runner), run symmetric alternating interleaved median-of-N-pairs on ONLY breached benches.
         $recheckedIds = @()
         $baseManifestPath = Join-Path $OutDir "main-manifest.json"
-        [PSCustomObject]@{ benchmarks = $baseManifestMap } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $baseManifestPath -Encoding UTF8
+        [PSCustomObject]@{ benchmarks = $baseManifestMap } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $baseManifestPath -Encoding UTF8
         $failedPath = Join-Path $OutDir "failed.json"
         for ($attempt = 1; $attempt -le 2; $attempt++) {
             try {
@@ -694,11 +743,10 @@ try {
 } finally {
     if ($stagePublicEvidence -and $measuredPairs.Count -gt 0) {
         try {
-            # PR source must be inside the checked-out runner target; the base
-            # source must be inside the isolated target built by this shard.
+            # Exact measured sources must be in the shard's two fresh targets.
             $evidence = @{
                 RepoRoot = $repoRoot; ShardId = $ShardId; Pairs = @($measuredPairs.ToArray())
-                PrTarget = Join-Path $repoRoot "target"; BaseTarget = $baseTarget
+                PrTarget = $prTarget; BaseTarget = $baseTarget
                 PrCommit = $currentCommit; BaseCommit = $resolvedBase
                 PrLock = $currentLock; BaseLock = $baselineLock; Toolchain = $toolchain
             }
