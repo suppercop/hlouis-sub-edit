@@ -1730,7 +1730,8 @@ Dialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,{\\rndStyle}Beta
 
 mod collector;
 pub use collector::{
-    CheckOnlyFontFileProvider, CollectorAction, CollectorLogEntry, CollectorLogSeverity,
-    CollectorResult, FontFileProvider, FontsCollectorError, MockFontFileProvider,
-    run_fonts_collector, run_fonts_collector_localized, run_fonts_collector_localized_cancellable,
+    CheckOnlyFontFileProvider, CollectorAction, CollectorIoOperation, CollectorLogEntry,
+    CollectorLogSeverity, CollectorResult, FontFileProvider, FontsCollectorError,
+    MockFontFileProvider, run_fonts_collector, run_fonts_collector_localized,
+    run_fonts_collector_localized_cancellable,
 };

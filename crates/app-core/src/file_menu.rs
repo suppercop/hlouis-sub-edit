@@ -1354,7 +1354,7 @@ fn run_standard_fonts_collect<P: CoreFontProvider + FontFileProvider>(
                 cancelled: true,
             });
         }
-        Err(err) => return Err(err.to_string()),
+        Err(err) => return Err(err.localized_message(is_vi)),
     };
     let out_dir = match mode {
         FontsCollectorMode::CopyToFolder | FontsCollectorMode::SymlinkToFolder => {
@@ -1841,7 +1841,7 @@ pub(crate) fn run_file_menu_host_command(
                 {
                     app.shell.fonts_check.destination = dest.to_string_lossy().into_owned();
                 }
-            } else {
+            } else if app.shell.fonts_check.mode == FontsCollectorMode::CopyToZip {
                 let title = app
                     .shell
                     .catalog
@@ -1853,10 +1853,10 @@ pub(crate) fn run_file_menu_host_command(
                     .catalog
                     .get("dlg-fmt-zip")
                     .unwrap_or("ZIP Archive (*.zip)");
-                if let Some(dest) = app
-                    .file_dialogs
-                    .as_mut()
-                    .and_then(|d| d.pick_save_filtered(&title, "fonts.zip", &[(zip_lbl, &["zip"])]))
+                if let Some(dialogs) = app.file_dialogs.as_mut()
+                    && let Some(dest) = dialogs
+                        .pick_fonts_zip_destination(&title, "fonts.zip", zip_lbl)
+                        .map_err(AppError::Document)?
                 {
                     app.shell.fonts_check.destination = dest.to_string_lossy().into_owned();
                 }
@@ -2119,6 +2119,181 @@ mod tests {
     use ass_core::{AssEvent, AssTime};
     use tempfile::tempdir;
 
+    struct FontsZipPicker {
+        title: &'static str,
+        filter_label: &'static str,
+        result: Option<Result<Option<PathBuf>, String>>,
+    }
+
+    impl crate::media::FileDialogs for FontsZipPicker {
+        fn pick_file(&mut self, _kind: PickKind) -> Option<PathBuf> {
+            panic!("ZIP Browse must preserve a filename, not open an existing file")
+        }
+
+        fn pick_save(&mut self, _suggested_name: &str) -> Option<PathBuf> {
+            panic!(
+                "ZIP Browse must not use the overwrite-capable Save picker: {} / {} / {:?}",
+                self.title, self.filter_label, self.result
+            )
+        }
+
+        fn pick_folder(&mut self) -> Option<PathBuf> {
+            panic!("ZIP Browse must keep the filename picker")
+        }
+
+        fn pick_fonts_zip_destination(
+            &mut self,
+            title: &str,
+            suggested_name: &str,
+            filter_label: &str,
+        ) -> Result<Option<PathBuf>, String> {
+            assert_eq!(title, self.title);
+            assert_eq!(suggested_name, "fonts.zip");
+            assert_eq!(filter_label, self.filter_label);
+            self.result.take().expect("one picker call per Browse")
+        }
+    }
+
+    #[test]
+    fn ass05_zip_browse_keeps_a_filename_without_using_the_replace_picker() {
+        let dir = tempdir().expect("create fake ZIP folder");
+        let selected = dir.path().join("Phông chữ.zip");
+        fs::write(&selected, b"existing ZIP fixture").expect("seed old bytes");
+        let ctx = egui::Context::default();
+        for locale in [Locale::En, Locale::Vi] {
+            let mut app = EditorApp::new_without_demo_media(ScriptFile::new_default());
+            app.shell.catalog = Catalog::for_locale(locale);
+            app.shell.fonts_check.mode = FontsCollectorMode::CopyToZip;
+            let title = app
+                .shell
+                .catalog
+                .get("dlg-pick-save-fonts-zip")
+                .expect("localized picker title");
+            let filter_label = app
+                .shell
+                .catalog
+                .get("dlg-fmt-zip")
+                .expect("localized ZIP filter");
+            let original = dir
+                .path()
+                .join("previous.zip")
+                .to_string_lossy()
+                .into_owned();
+            let selected_display = selected.to_string_lossy();
+            for (answer, expected, error) in [
+                (Ok(Some(selected.clone())), selected_display.as_ref(), None),
+                (Ok(None), original.as_str(), None),
+                (
+                    Err("picker setup failed".to_owned()),
+                    original.as_str(),
+                    Some("picker setup failed"),
+                ),
+            ] {
+                app.shell.fonts_check.destination.clone_from(&original);
+                app.file_dialogs = Some(Box::new(FontsZipPicker {
+                    title,
+                    filter_label,
+                    result: Some(answer),
+                }));
+                let actual =
+                    run_file_menu_host_command(&mut app, "file/fonts_collector/browse", &ctx);
+                if let Some(expected_error) = error {
+                    assert!(
+                        matches!(actual, Err(AppError::Document(message)) if message == expected_error)
+                    );
+                } else {
+                    actual.expect("ZIP Browse succeeded or was cancelled");
+                }
+                assert_eq!(app.shell.fonts_check.destination, expected);
+                assert_eq!(
+                    fs::read(&selected).expect("read original ZIP bytes after browsing"),
+                    b"existing ZIP fixture"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ass05_g7_missing_font_is_localized_in_notice_and_collector_log() {
+        struct MissingFontFile(PathBuf);
+
+        impl fonts::FontProvider for MissingFontFile {
+            fn has_font(&self, _spec: &fonts::FontSpec) -> bool {
+                true
+            }
+
+            fn missing_glyphs(
+                &self,
+                _spec: &fonts::FontSpec,
+                _glyphs: &BTreeSet<char>,
+            ) -> Vec<char> {
+                Vec::new()
+            }
+        }
+
+        impl FontFileProvider for MissingFontFile {
+            fn font_files(&self, _spec: &fonts::FontSpec) -> Vec<PathBuf> {
+                vec![self.0.clone()]
+            }
+        }
+
+        let fixture = tempdir().expect("isolated fake collector paths");
+        let missing = fixture.path().join("Phông không có.ttf");
+        let detail = fs::read(&missing).expect_err("fake font is missing");
+        let provider = MissingFontFile(missing.clone());
+        let mut script = ScriptFile::new_default();
+        script
+            .ensure_events_section_mut()
+            .set_entries(vec![ass_core::EventEntry::Event(AssEvent::dialogue(
+                AssTime::from_cs(0),
+                AssTime::from_cs(100),
+                "Fake collector fixture".to_owned(),
+            ))]);
+        let path = missing.display();
+        let zip = fixture.path().join("fonts.zip");
+        for vi in [true, false] {
+            let expected = if vi {
+                format!("Không đọc được '{path}': không tìm thấy tệp hoặc thư mục. ({detail})")
+            } else {
+                format!("Cannot read '{path}': the file or folder was not found. ({detail})")
+            };
+            for (mode, dest) in [
+                (FontsCollectorMode::CopyToFolder, Some(fixture.path())),
+                (FontsCollectorMode::CopyToZip, Some(zip.as_path())),
+                (FontsCollectorMode::AttachToSubtitles, None),
+            ] {
+                let Err(message) =
+                    run_standard_fonts_collect(mode, &script, &provider, dest, None, vi, None)
+                else {
+                    panic!("missing font must fail for {mode:?}");
+                };
+                let mut app = EditorApp::new_without_demo_media(script.clone());
+                let (_progress, progress_rx) = mpsc::channel();
+                let (done, done_rx) = mpsc::channel();
+                app.transport.fonts_collect_job = Some(FontsCollectJob {
+                    doc_instance_id: app.shell.doc.instance_id(),
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    progress_rx,
+                    done_rx,
+                });
+                done.send(Err(message)).expect("forward worker result");
+                poll_fonts_collector(&mut app);
+                assert_eq!(app.notice.as_deref(), Some(expected.as_str()), "{mode:?}");
+                let log = &app.shell.fonts_check.log_lines;
+                assert_eq!(log.len(), 1);
+                assert_eq!(log[0].text, expected);
+                assert!(log[0].is_error);
+                assert!(!zip.exists(), "missing input cannot publish the ZIP");
+            }
+        }
+        assert_eq!(
+            fs::read_dir(fixture.path())
+                .expect("list fake output")
+                .count(),
+            0,
+            "failed collection leaves no staged file"
+        );
+    }
     #[test]
     fn f12_fonts_collector_defers_duplicate_before_document_write() {
         let mut script = ass_core::ScriptFile::new_default();

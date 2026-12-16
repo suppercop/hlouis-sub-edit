@@ -5,6 +5,11 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+#[cfg(windows)]
+mod fonts_zip_picker;
+#[cfg(windows)]
+pub(crate) use fonts_zip_picker::pick_fonts_zip_destination;
+
 /// Snapshot of a display monitor's Windows HDR & luminance configuration.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct MonitorHdrRaw {

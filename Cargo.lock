@@ -1969,6 +1969,8 @@ version = "0.1.0"
 dependencies = [
  "ass-core",
  "criterion",
+ "i18n-catalog",
+ "tempfile",
  "thiserror 2.0.21",
 ]
 

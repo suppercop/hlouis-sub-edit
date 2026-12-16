@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 ass-core = { path = "../ass-core" }
+i18n-catalog = { path = "../i18n-catalog" }
+tempfile = "3"
 thiserror.workspace = true
 
 [dev-dependencies]

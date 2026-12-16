@@ -560,6 +560,21 @@ impl FileDialogs for NativeFileDialogs {
         self.pick_save_in_dir(title, None, suggested_name, filters)
     }
 
+    #[cfg(windows)]
+    fn pick_fonts_zip_destination(
+        &mut self,
+        title: &str,
+        suggested_name: &str,
+        filter_label: &str,
+    ) -> Result<Option<PathBuf>, String> {
+        let modal = crate::ffi::FileModal::begin(
+            FILE_DIALOG_OWNER_HWND.load(Ordering::Acquire),
+            FILE_DIALOG_SIBLING_HWND.load(Ordering::Acquire),
+        );
+        crate::ffi::pick_fonts_zip_destination(modal.owner, title, suggested_name, filter_label)
+            .map_err(|err| err.to_string())
+    }
+
     fn pick_save_in_dir(
         &mut self,
         title: &str,
