@@ -1558,10 +1558,13 @@ impl UndoHistory {
             EditCommand::ModifyEventTime(ch) => {
                 apply_single_time_change(script, *ch, false)?;
             }
-            EditCommand::Batch(_) if entry.text_prefix_flags & ENTRY_SCRIPT_SWAP != 0 => {
-                self.swap_script_at(script, self.cursor - 1)?;
+            cmd => {
+                if entry.text_prefix_flags & ENTRY_SCRIPT_SWAP != 0 {
+                    self.swap_script_at(script, self.cursor - 1)?;
+                } else {
+                    cmd.revert(script)?;
+                }
             }
-            cmd => cmd.revert(script)?,
         }
         self.cursor -= 1;
         Ok(true)
@@ -1590,10 +1593,13 @@ impl UndoHistory {
             EditCommand::ModifyEventTime(ch) => {
                 apply_single_time_change(script, *ch, true)?;
             }
-            EditCommand::Batch(_) if entry.text_prefix_flags & ENTRY_SCRIPT_SWAP != 0 => {
-                self.swap_script_at(script, self.cursor)?;
+            cmd => {
+                if entry.text_prefix_flags & ENTRY_SCRIPT_SWAP != 0 {
+                    self.swap_script_at(script, self.cursor)?;
+                } else {
+                    cmd.apply(script)?;
+                }
             }
-            cmd => cmd.apply(script)?,
         }
         self.cursor += 1;
         Ok(true)

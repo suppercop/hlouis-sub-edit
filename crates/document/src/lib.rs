@@ -475,7 +475,24 @@ struct ScriptHistoryIdentity {
 
 #[derive(Default)]
 struct ScriptBackingHistory {
+    // Absolute front of the bounded description history, measured from the first import.
+    // Inactive save points use these coordinates so eviction cannot make a new state look saved.
+    base: usize,
+    active_identity: Option<ScriptHistoryIdentity>,
     entries: BTreeMap<usize, ScriptSwapBacking>,
+}
+
+impl ScriptBackingHistory {
+    fn truncate_redo(&mut self, cursor: usize) {
+        let keep_before = self.base + cursor;
+        while self
+            .entries
+            .last_key_value()
+            .is_some_and(|(&key, _)| key >= keep_before)
+        {
+            self.entries.pop_last();
+        }
+    }
 }
 
 struct ScriptSwapBacking {
@@ -515,10 +532,7 @@ pub struct DocumentController {
     undo: UndoHistory,
     descs: VecDeque<DescEntry>,
     desc_cursor: usize,
-    // Absolute position of the front of the bounded history. Dormant file save points use this
-    // coordinate so eviction cannot make an unrelated state look saved.
-    history_base: usize,
-    script_history_identity: Option<ScriptHistoryIdentity>,
+    // Ordinary documents never allocate or carry an inline imported identity.
     script_backings: Option<Box<ScriptBackingHistory>>,
     selection: Vec<usize>,
     selection_revision: u64,
@@ -571,8 +585,6 @@ impl DocumentController {
             undo: UndoHistory::with_budget(DEFAULT_MAX_HISTORY_BYTES, DEFAULT_MIN_HISTORY_STEPS),
             descs: VecDeque::with_capacity(64),
             desc_cursor: 0,
-            history_base: 0,
-            script_history_identity: None,
             script_backings: None,
             selection,
             selection_revision: 0,
@@ -1613,7 +1625,8 @@ impl DocumentController {
         }
         let has_bom = incoming.has_bom;
         let active_line = incoming.events().next().map(|_| 0);
-        self.script_history_identity = Some(ScriptHistoryIdentity {
+        let mut history = self.script_backings.take().unwrap_or_default();
+        history.active_identity = Some(ScriptHistoryIdentity {
             display_name: old_name.to_owned(),
             host_path: old_host_path.map(Path::to_path_buf),
             document_path_at_capture: self.path.clone(),
@@ -1635,12 +1648,13 @@ impl DocumentController {
             active_line,
             selection: active_line.into_iter().collect(),
         };
-        self.swap_script_backing(&mut inactive);
-        self.truncate_redo_descriptions();
-        self.script_backings
-            .get_or_insert_with(Box::default)
+        self.swap_script_backing(&mut history.active_identity, history.base, &mut inactive);
+        self.descs.truncate(self.desc_cursor);
+        history.truncate_redo(self.desc_cursor);
+        history
             .entries
-            .insert(self.history_base + self.desc_cursor, inactive);
+            .insert(history.base + self.desc_cursor, inactive);
+        self.script_backings = Some(history);
         self.descs.push_back(DescEntry {
             desc: UndoDescription::from_str_slice(description),
             commit_type: CommitType::EVERYTHING,
@@ -1662,7 +1676,7 @@ impl DocumentController {
     /// File identity of the current side of a script import; after Save As use its actual new path.
     #[must_use]
     pub fn imported_script_identity(&self) -> Option<(&str, Option<&Path>)> {
-        let identity = self.script_history_identity.as_ref()?;
+        let identity = self.script_backings.as_ref()?.active_identity.as_ref()?;
         let path = self.path();
         if path == identity.document_path_at_capture.as_deref() {
             return Some((&identity.display_name, identity.host_path.as_deref()));
@@ -1674,16 +1688,21 @@ impl DocumentController {
         Some((title, path))
     }
 
-    fn swap_script_backing(&mut self, inactive: &mut ScriptSwapBacking) {
-        let departing_position = self.saved_undo_depth.map(|d| self.history_base + d);
+    fn swap_script_backing(
+        &mut self,
+        active_identity: &mut Option<ScriptHistoryIdentity>,
+        history_base: usize,
+        inactive: &mut ScriptSwapBacking,
+    ) {
+        let departing_position = self.saved_undo_depth.map(|d| history_base + d);
         self.saved_undo_depth = inactive
             .saved_undo_position
-            .and_then(|pos| pos.checked_sub(self.history_base));
+            .and_then(|pos| pos.checked_sub(history_base));
         inactive.saved_undo_position = departing_position;
         // Never revive a previous instance ID while a stale async result can still refer to it.
         self.instance_id = NEXT_DOC_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
         self.selection_revision = self.selection_revision.wrapping_add(1);
-        std::mem::swap(&mut self.script_history_identity, &mut inactive.identity);
+        std::mem::swap(active_identity, &mut inactive.identity);
         std::mem::swap(&mut self.path, &mut inactive.path);
         std::mem::swap(&mut self.encoding, &mut inactive.encoding);
         std::mem::swap(&mut self.detected_encoding, &mut inactive.detected_encoding);
@@ -1697,12 +1716,12 @@ impl DocumentController {
     #[cold]
     #[inline(never)]
     fn advance_history_base(&mut self, evicted: usize) {
-        self.history_base += evicted;
         if let Some(history) = self.script_backings.as_mut() {
+            history.base += evicted;
             while history
                 .entries
                 .first_key_value()
-                .is_some_and(|(&key, _)| key < self.history_base)
+                .is_some_and(|(&key, _)| key < history.base)
             {
                 history.entries.pop_first();
             }
@@ -1714,27 +1733,22 @@ impl DocumentController {
     fn truncate_redo_descriptions(&mut self) {
         self.descs.truncate(self.desc_cursor);
         if let Some(history) = self.script_backings.as_mut() {
-            let keep_before = self.history_base + self.desc_cursor;
-            while history
-                .entries
-                .last_key_value()
-                .is_some_and(|(&key, _)| key >= keep_before)
-            {
-                history.entries.pop_last();
-            }
+            history.truncate_redo(self.desc_cursor);
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn swap_history_backing(&mut self, index: usize) {
-        let Some(mut history) = self.script_backings.take() else {
-            return;
-        };
-        if let Some(inactive) = history.entries.get_mut(&(self.history_base + index)) {
-            self.swap_script_backing(inactive);
+    fn finish_structural_history_step(&mut self, redo: bool) {
+        if let Some(mut history) = self.script_backings.take() {
+            // On redo the cursor is already one step past the entry just replayed.
+            let index = self.desc_cursor.saturating_sub(usize::from(redo));
+            if let Some(inactive) = history.entries.get_mut(&(history.base + index)) {
+                self.swap_script_backing(&mut history.active_identity, history.base, inactive);
+            }
+            self.script_backings = Some(history);
         }
-        self.script_backings = Some(history);
+        self.clamp_selection();
     }
 
     /// Undoes the most recent edit (flushing any active amend first) and returns its description.
@@ -1754,8 +1768,7 @@ impl DocumentController {
             (UndoDescription::EMPTY, CommitType::EVERYTHING)
         };
         if commit_type.contains(CommitType::ORDER) {
-            self.swap_history_backing(self.desc_cursor);
-            self.clamp_selection();
+            self.finish_structural_history_step(false);
         }
         self.commit_id = self.commit_id.wrapping_add(1);
         self.non_text_revision = self.non_text_revision.wrapping_add(1);
@@ -1777,7 +1790,6 @@ impl DocumentController {
         if !self.undo.redo(&mut self.script)? {
             return Ok(None);
         }
-        let index = self.desc_cursor;
         let (desc, commit_type) = if self.desc_cursor < self.descs.len() {
             let e = &self.descs[self.desc_cursor];
             self.desc_cursor += 1;
@@ -1786,8 +1798,7 @@ impl DocumentController {
             (UndoDescription::EMPTY, CommitType::EVERYTHING)
         };
         if commit_type.contains(CommitType::ORDER) {
-            self.swap_history_backing(index);
-            self.clamp_selection();
+            self.finish_structural_history_step(true);
         }
         self.commit_id = self.commit_id.wrapping_add(1);
         self.non_text_revision = self.non_text_revision.wrapping_add(1);
@@ -2145,8 +2156,6 @@ impl DocumentController {
         self.undo = UndoHistory::with_budget(max_bytes, self.undo_min_steps);
         self.descs.clear();
         self.desc_cursor = 0;
-        self.history_base = 0;
-        self.script_history_identity = None;
         self.script_backings = None;
         self.amend_text_idx = usize::MAX;
         self.amend_state = None;
