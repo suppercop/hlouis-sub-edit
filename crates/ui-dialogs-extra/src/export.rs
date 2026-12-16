@@ -1859,7 +1859,9 @@ fn write_export_under_lock(
             "This file changed on disk. Choose a different file to preserve both versions.",
         ));
     }
-    crate::write_bytes_atomic(dest, bytes).map_err(|err| export_file_error(dest, &err, catalog))
+    // Export does not need a new disk stamp after durability and rename succeed.
+    autosave::write_atomic(dest, bytes)
+        .map_err(|err| export_file_error(dest, &err.to_string(), catalog))
 }
 
 #[derive(Clone, Copy)]
