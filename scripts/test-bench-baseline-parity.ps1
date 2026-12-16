@@ -712,5 +712,150 @@ Check "symmetric_build_uses_two_empty_targets_and_the_same_cargo_recipe" {
     }
 }
 
+Check "workflow_twelve_shards_preserve_the_main_and_pr_bench_inventories" {
+    $root = Split-Path -Parent $PSScriptRoot
+    $workflow = [IO.File]::ReadAllText((Join-Path $root ".github/workflows/ci.yml"))
+    $plan = [regex]::Match($workflow, '(?ms)^  bench-plan:.*?(?=^  bench-shard:)').Value
+    $mainCall = [regex]::Matches($plan, '(?m)^[ \t]*\$matrixJson = \./scripts/select-bench-crates\.ps1 -All -ShardCount (\d+) -TimesPath \$timesPath[ \t]*\r?$')
+    $prCall = [regex]::Matches($plan, '(?m)^[ \t]*\$matrixJson = \./scripts/select-bench-crates\.ps1 -BaseSha \$baseSha -BaseRef \$baseRef -ShardCount (\d+) -MinShardSeconds 120 -TimesPath \$timesPath[ \t]*\r?$')
+    if ($mainCall.Count -ne 1 -or $prCall.Count -ne 1) { throw "Expected one main and one PR benchmark planning call." }
+    $mainShardCount = [int]$mainCall[0].Groups[1].Value
+    $prShardCount = [int]$prCall[0].Groups[1].Value
+
+    $targets = @{}
+    $times = [ordered]@{}
+    $expected = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($file in Get-ChildItem -Path (Join-Path $root "crates") -Filter "Cargo.toml" -Depth 1) {
+        $toml = [IO.File]::ReadAllText($file.FullName)
+        $benches = [regex]::Matches($toml, '(?ms)^[ \t]*\[\[bench\]\][ \t]*\r?\n(.*?)(?=^[ \t]*\[|\z)')
+        if ($benches.Count -eq 0) { continue }
+        $crate = [regex]::Match($toml, '(?m)^[ \t]*name[ \t]*=[ \t]*"([^"]+)"').Groups[1].Value
+        if (!$crate -or $targets.ContainsKey($crate)) { throw "Missing or repeated benched package in the Cargo manifests." }
+        $targets[$crate] = @(
+            foreach ($bench in $benches) {
+                $name = [regex]::Match($bench.Groups[1].Value, '(?m)^[ \t]*name[ \t]*=[ \t]*"([^"]+)"').Groups[1].Value
+                if (!$name -or !$expected.Add("${crate}::$name")) { throw "Missing or repeated benchmark target in $crate." }
+                $name
+            }
+        )
+        $times[$crate] = 180
+    }
+    if ($targets.Count -lt 12) { throw "Too few benched packages to exercise all 12 shards." }
+    $timesPath = Join-Path $fixture "shard-planner-times.json"
+    $times | ConvertTo-Json | Set-Content -LiteralPath $timesPath -Encoding utf8
+    $selector = Join-Path $PSScriptRoot "select-bench-crates.ps1"
+    $cases = @(
+        @{name="main before"; size=8; options=@{All=$true}}
+        @{name="main configured"; size=$mainShardCount; options=@{All=$true}}
+        @{name="PR before"; size=8; options=@{ChangedFiles=@("scripts/test-bench-baseline-parity.ps1"); MinShardSeconds=120}}
+        @{name="PR configured"; size=$prShardCount; options=@{ChangedFiles=@("scripts/test-bench-baseline-parity.ps1"); MinShardSeconds=120}}
+    )
+    Push-Location -LiteralPath $root
+    try {
+        foreach ($case in $cases) {
+            $options = $case.options
+            $matrix = @((& $selector @options -ShardCount $case.size -TimesPath $timesPath) | ConvertFrom-Json)
+            if ($matrix.Count -ne $case.size) { throw "$($case.name): unexpected shard count $($matrix.Count)." }
+            $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+            foreach ($row in $matrix) {
+                $argsFromCrates = ($row.crates | ForEach-Object { "-p $_" }) -join " "
+                if (!$argsFromCrates -or $row.pkg_args -cne $argsFromCrates) { throw "$($case.name): inconsistent benchmark arguments." }
+                foreach ($crate in $row.crates) {
+                    if (!$targets.ContainsKey($crate)) { throw "$($case.name): unknown package $crate." }
+                    foreach ($target in $targets[$crate]) {
+                        if (!$seen.Add("${crate}::$target")) { throw "$($case.name): duplicate target ${crate}::$target." }
+                    }
+                }
+            }
+            if (!$seen.SetEquals($expected)) { throw "$($case.name): flattened target inventory differs from the Cargo manifests." }
+        }
+    } finally {
+        Pop-Location
+    }
+    if ($mainShardCount -ne 12 -or $prShardCount -ne 12) {
+        throw "Expected 12 shards in both workflow branches, got main=$mainShardCount and PR=$prShardCount."
+    }
+}
+
+Check "workspace_test_partitions_match_cargo_metadata_once_each" {
+    . (Join-Path $PSScriptRoot "run-workspace-test-partition.ps1")
+    $metadata = [PSCustomObject]@{
+        workspace_members = @("id-alpha","id-beta","id-gamma")
+        packages = @(
+            @{ id="id-alpha"; name="alpha" }, @{ id="id-beta"; name="beta" }
+            @{ id="id-gamma"; name="gamma" }, @{ id="external"; name="excluded" }
+        )
+    }
+    $workspace = Get-CiWorkspaceById $metadata
+    if ($workspace.Count -ne 3 -or $workspace.ContainsKey("external")) { throw "Non-workspace package included." }
+    $groups = New-CiPackagePartitions @($workspace.Values) @{alpha=50; beta=30; gamma=20}
+    if ($groups[0].weight -ne 50 -or $groups[1].weight -ne 50) { throw "Plan ignored measured package weights." }
+    $cases = @(
+        @{ groups=@(@{packages=@("alpha","beta")},@{packages=@("beta","gamma")}); error="Duplicate" }
+        @{ groups=@(@{packages=@("alpha")},@{packages=@("gamma")}); error="Missing" }
+        @{ groups=@(@{packages=@("alpha","beta")},@{packages=@("gamma","excluded")}); error="Unknown" }
+    )
+    foreach ($case in $cases) {
+        $rejected = $false
+        try { Assert-CiPackagePartitionCoverage @($workspace.Values) $case.groups }
+        catch { if ($_.Exception.Message -notmatch "^$($case.error)") { throw }; $rejected = $true }
+        if (!$rejected) { throw "Partition coverage accepted $($case.error) membership." }
+    }
+}
+
+Check "workspace_test_inventory_covers_runnable_and_ignored_tests_at_the_same_head" {
+    . (Join-Path $PSScriptRoot "run-workspace-test-partition.ps1")
+    $workspace = Get-CiWorkspaceById ([PSCustomObject]@{
+        workspace_members=@("id-alpha","id-beta")
+        packages=@(@{id="id-alpha";name="alpha"},@{id="id-beta";name="beta"})
+    })
+    $alpha = @{
+        'package-id'="id-alpha"; 'package-name'="alpha"; status="listed"
+        testcases=@{
+            checks=@{ignored=$false; 'filter-match'=@{status="matches"}}
+            ignored_fixture=@{ignored=$true; 'filter-match'=@{status="matches"}}
+        }
+    }
+    $beta = @{
+        'package-id'="id-beta"; 'package-name'="beta"; status="listed"
+        testcases=@{ checks=@{ignored=$false; 'filter-match'=@{status="matches"}} }
+    }
+    $all = Get-CiNextestInventory @{'rust-suites'=@{alpha=$alpha; beta=$beta}} $workspace
+    $part = Get-CiNextestInventory @{'rust-suites'=@{alpha=$alpha}} $workspace
+    $counts = Assert-CiNextestPartitionInventory $all $part @("alpha")
+    if ($counts.expectedRun -ne 1 -or $counts.ignored -ne 1) { throw "Partition counts dropped the ignored test." }
+    $rejected = $false
+    try { [void](Assert-CiNextestPartitionInventory $all $all @("alpha")) }
+    catch { if ($_.Exception.Message -notmatch "^Unexpected Nextest partition inventory") { throw }; $rejected = $true }
+    if (!$rejected) { throw "Partition inventory accepted tests from a second worker." }
+    [void]$part.Remove("alpha::ignored_fixture")
+    $rejected = $false
+    try { [void](Assert-CiNextestPartitionInventory $all $part @("alpha")) }
+    catch { if ($_.Exception.Message -notmatch "^Missing or changed Nextest partition test") { throw }; $rejected = $true }
+    if (!$rejected) { throw "Partition inventory accepted the lost ignored test." }
+}
+
+Check "workflow_preserves_the_single_required_test_check_and_supplemental_checks" {
+    $workflow = [IO.File]::ReadAllText((Join-Path (Split-Path -Parent $PSScriptRoot) ".github/workflows/ci.yml"))
+    $test = [regex]::Match($workflow, '(?ms)^  test:.*?(?=^  test-supplemental:)').Value
+    $extras = [regex]::Match($workflow, '(?ms)^  test-supplemental:.*?(?=^  test-aggregate:)').Value
+    $aggregate = [regex]::Match($workflow, '(?ms)^  test-aggregate:.*?(?=^  bench-plan:)').Value
+    if ($test -notmatch 'partition:\s*\[1,\s*2\]' -or $test -notmatch 'fail-fast:\s*false' -or
+        $test -notmatch 'run-workspace-test-partition\.ps1' -or $test -notmatch '(?m)^          cache-prefix: test[ \t]*\r?$' -or
+        [regex]::Matches($workflow, '(?m)^    name: test[ \t]*\r?$').Count -ne 1 -or
+        $aggregate -notmatch 'needs:\s*\[test,\s*test-supplemental\]' -or $aggregate -notmatch 'always\(\)' -or
+        $aggregate -notmatch 'needs\.test\.result' -or $aggregate -notmatch 'needs\.test-supplemental\.result') {
+        throw "The two workers must feed one required test check even on failures."
+    }
+    foreach ($command in @(
+        'cargo test --workspace --doc', 'cargo test --manifest-path fuzz/Cargo.toml --test smoke_fuzz',
+        'cargo test --release -p ass-core -p media --lib', 'cargo test --release -p hlouis-sub-edit --lib --bin hlouis-sub-edit'
+    )) {
+        if (!$extras.Contains($command) -or $extras -match 'continue-on-error:\s*true') {
+            throw "A supplemental test is missing or no longer blocking: $command"
+        }
+    }
+}
+
 Write-Host "Synthetic fixtures: $fixture"
 if ($failures.Count) { throw "$($failures.Count) benchmark parity tests failed." }
