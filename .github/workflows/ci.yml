@@ -63,8 +63,14 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
   test:
+    # Retain the existing job identifier/cache prefix for whole-workspace Nextest builds.
+    name: Workspace tests (${{ matrix.partition }}/2)
     if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.calibrate_ceilings) }}
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        partition: [1, 2]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-rust-native
@@ -74,8 +80,21 @@ jobs:
         uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-nextest
-      - name: Run workspace tests (nextest)
-        run: cargo nextest run --workspace --no-fail-fast
+      - name: Run workspace tests (nextest partition)
+        shell: pwsh
+        env:
+          TEST_PARTITION: ${{ matrix.partition }}
+        run: ./scripts/run-workspace-test-partition.ps1 -Partition $env:TEST_PARTITION
+
+  test-supplemental:
+    name: Workspace doctests, fuzz smoke and release safety
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.calibrate_ceilings) }}
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-rust-native
+        with:
+          cache-prefix: test
       - name: Run workspace doc tests
         run: cargo test --workspace --doc
       - name: Run fuzz smoke tests
@@ -84,6 +103,21 @@ jobs:
         run: |
           cargo test --release -p ass-core -p media --lib
           cargo test --release -p hlouis-sub-edit --lib --bin hlouis-sub-edit
+
+  test-aggregate:
+    name: test
+    if: ${{ always() && !(github.event_name == 'workflow_dispatch' && inputs.calibrate_ceilings) }}
+    needs: [test, test-supplemental]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require all workspace and supplemental test jobs
+        shell: bash
+        env:
+          WORKSPACE_RESULT: ${{ needs.test.result }}
+          SUPPLEMENTAL_RESULT: ${{ needs.test-supplemental.result }}
+        run: |
+          echo "Workspace: $WORKSPACE_RESULT; supplemental: $SUPPLEMENTAL_RESULT"
+          test "$WORKSPACE_RESULT" = success && test "$SUPPLEMENTAL_RESULT" = success
 
   bench-plan:
     if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.calibrate_ceilings) }}
@@ -121,11 +155,11 @@ jobs:
           $timesPath = ".bench-crate-times/crate-times.json"
           if ($isMain) {
               $baseSha = "${{ github.sha }}"
-              $matrixJson = ./scripts/select-bench-crates.ps1 -All -ShardCount 8 -TimesPath $timesPath
+              $matrixJson = ./scripts/select-bench-crates.ps1 -All -ShardCount 12 -TimesPath $timesPath
           } else {
               . ./scripts/bench-baseline-parity.ps1
               $baseSha = Resolve-ExactBenchMergeBase "refs/remotes/origin/$baseRef"
-              $matrixJson = ./scripts/select-bench-crates.ps1 -BaseSha $baseSha -BaseRef $baseRef -ShardCount 8 -MinShardSeconds 120 -TimesPath $timesPath
+              $matrixJson = ./scripts/select-bench-crates.ps1 -BaseSha $baseSha -BaseRef $baseRef -ShardCount 12 -MinShardSeconds 120 -TimesPath $timesPath
           }
 
           if ([string]::IsNullOrWhiteSpace($matrixJson)) {
