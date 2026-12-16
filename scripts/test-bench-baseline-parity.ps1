@@ -14,7 +14,6 @@ if ([IO.Path]::GetDirectoryName($fixture) -ne $fixtureParent.TrimEnd('\', '/')) 
 $compare = Join-Path $PSScriptRoot "compare-benches.ps1"
 $helpers = Join-Path $PSScriptRoot "bench-baseline-parity.ps1"
 if (Test-Path -LiteralPath $helpers) { . $helpers }
-. (Join-Path $PSScriptRoot "bench-recheck-evidence.ps1")
 $hasReferenceManifest = (Get-Command $compare).Parameters.ContainsKey("ReferenceManifestPath")
 $hasSuppression = (Get-Command $compare).Parameters.ContainsKey("SuppressIdenticalCodeRegression")
 
@@ -298,17 +297,10 @@ function Assert-FreshFixture([bool]$ReturnArchive) {
         if (!$recheck) { throw "real recheck function missing" }
         . ([scriptblock]::Create($recheck.Extent.Text))
         $failure = [PSCustomObject]@{id = "test"; relName = "test"; exe = $sameExe}
-        $measured = [System.Collections.Generic.List[object]]::new()
-        $prManifest = @{test = @{exe = $sameExe; crate = "fixture"; target = "fixture"}}
         $recheckArgs = @{
             FailedEntries = @($failure); BaseManifestMap = $result; CriterionHome = $case; Rounds = 5
-            CurrentBenchManifest = $prManifest; MeasuredPairs = $measured
         }
         Invoke-SymmetricRecheck @recheckArgs
-        if ($measured.Count -ne 1 -or $measured[0].prExe -cne $sameExe -or $measured[0].baseExe -cne $freshExe -or
-            $measured[0].prEntry.exe -cne $sameExe -or $measured[0].baseEntry.exe -cne $freshExe) {
-            throw "The real recheck did not record only the exact matched executable paths."
-        }
         if (($script:fixtureRoundOrder -join " ") -cne "pr2 base2 base3 pr3 pr4 base4 base5 pr5" -or
             $script:fixtureMedians["main"] -ne 100 -or $script:fixtureMedians["pr"] -ne 105) {
             throw "The exact outputs did not reach a full alternating recheck with the expected paired median."
@@ -362,90 +354,22 @@ Check "merge_base_output_fails_closed" {
         if (!$rejected) { throw "accepted $($case.name) Git output" }
     }
 }
-function New-RecheckArtifactFixture([string]$Name) {
-    $case = Join-Path $fixture $Name
-    $prTarget = Join-Path $case "target"
-    $baseTarget = Join-Path $case "base/target"
-    New-Item -ItemType Directory -Force -Path $prTarget,$baseTarget | Out-Null
-    $p = Join-Path $prTarget "ci-pr.exe"
-    $b = Join-Path $baseTarget "ci-base.exe"
-    Copy-Item -LiteralPath $codeExe -Destination $p
-    Copy-Item -LiteralPath $mainExe -Destination $b
-    foreach($decoy in @("ci.pdb", "fixture.ass", "native.dll", "notes.txt")) {
-        Set-Content -LiteralPath (Join-Path $prTarget $decoy) -Value "never-stage-this"
-        Set-Content -LiteralPath (Join-Path $baseTarget $decoy) -Value "never-stage-this"
-    }
-    $prBuild = @{targetCache = "isolated-pr"; cargoFresh = $true; recipeSha = 'D' * 64; profile = @{opt_level = "3"}; features = @("fixture"); privateEnvironment = "never-stage-this"}
-    $baseBuild = @{targetCache = "isolated-base"; cargoFresh = $false; recipeSha = 'D' * 64; profile = @{opt_level = "3"}; features = @()}
-    $current = @{exe = $p; crate = "fixture"; target = "fixture"; build = $prBuild; sourcePath = $case}
-    $reference = @{exe = $b; crate = "fixture"; target = "fixture"; build = $baseBuild; sourcePath = $case}
-    return @{
-        RepoRoot = $case; ShardId = 3; PrTarget = $prTarget; BaseTarget = $baseTarget
-        PrCommit = 'c' * 40; BaseCommit = 'd' * 40; PrLock = 'e' * 40; BaseLock = 'e' * 40; Toolchain = "1.100.1-x86_64-pc-windows-msvc"
-        Pairs = @([PSCustomObject]@{id = "media/one"; prExe = $p; baseExe = $b; prEntry = $current; baseEntry = $reference})
-    }
-}
-
-Check "no_remeasure_has_no_artifact_or_stage_directory" {
-    $a = New-RecheckArtifactFixture "archive-empty"
-    $a.Pairs = @()
-    if ($null -ne (Save-BenchRecheckEvidence @a) -or (Test-Path -LiteralPath (Join-Path $a.RepoRoot "dist"))) {
-        throw "an empty remeasure tried to publish evidence"
-    }
-}
-Check "identical_pairs_dedup_to_only_two_exes_and_filtered_manifest" {
-    $a = New-RecheckArtifactFixture "archive-paired"
-    $one = $a.Pairs[0]
-    $a.Pairs += [PSCustomObject]@{id = "media/two"; prExe = $one.prExe; baseExe = $one.baseExe; prEntry = $one.prEntry; baseEntry = $one.baseEntry}
-    [void](Save-BenchRecheckEvidence @a)
-    $o = Join-Path $a.RepoRoot "dist/bench-recheck/shard-3"
-    $files = @(Get-ChildItem -LiteralPath $o -File -Recurse -Force)
-    if ($files.Count -ne 3 -or @($files | Where-Object Extension -eq ".exe").Count -ne 2) { throw "archive allowlist or dedup failed" }
-    $text = [IO.File]::ReadAllText((Join-Path $o "manifest.json"))
-    if ($text.Contains("never-stage-this") -or $text.Contains("sourcePath") -or $text.Contains("ci-pr.exe") -or
-        $text -match '[A-Za-z]:\\\\|\.pdb|fixture\.ass|native\.dll|notes\.txt') { throw "archive leaked input metadata" }
-    $receipt = $text | ConvertFrom-Json
-    if ($receipt.pairs.Count -ne 1 -or ($receipt.pairs[0].benchmarks -join "&") -cne "media/one&media/two" -or
-        $receipt.pr.commit -cne $a.PrCommit -or $receipt.base.commit -cne $a.BaseCommit -or
-        !$receipt.pairs[0].pr.build.cargoFresh -or $receipt.pairs[0].base.build.cargoFresh) { throw "wrong pair receipt" }
-    foreach($side in @(@($receipt.pairs[0].pr,$one.prExe),@($receipt.pairs[0].base,$one.baseExe))) {
-        if ((Get-FileHash -LiteralPath (Join-Path $o $side[0].file)).Hash -cne $side[0].sha256 -or
-            (Get-FileHash -LiteralPath $side[1]).Hash -cne $side[0].sha256) { throw "staged EXE differs from its measured side" }
-    }
-}
-Check "unmeasured_manifest_path_cannot_enter_public_artifact" {
-    $a = New-RecheckArtifactFixture "archive-path-mismatch"
-    $a.Pairs[0].prExe = $codeExe
-    $rejected = $false
-    try { [void](Save-BenchRecheckEvidence @a) } catch { if($_.Exception.Message -notmatch 'path does not match'){throw}; $rejected=$true }
-    if (!$rejected -or (Test-Path -LiteralPath (Join-Path $a.RepoRoot "dist"))) { throw "unmeasured path reached staging" }
-}
-Check "matching_manifest_but_outside_runner_targets_cannot_enter_archive" {
-    $a = New-RecheckArtifactFixture "archive-outside"
-    $a.Pairs[0].baseExe = $mainExe
-    $a.Pairs[0].baseEntry.exe = $mainExe
-    $rejected = $false
-    try { [void](Save-BenchRecheckEvidence @a) } catch { if($_.Exception.Message -notmatch "not produced in this shard's fresh target"){throw}; $rejected=$true }
-    if (!$rejected -or (Test-Path -LiteralPath (Join-Path $a.RepoRoot "dist"))) { throw "outside target reached staging" }
-}
-Check "failed_artifact_hash_does_not_publish_partial_files" {
-    $a = New-RecheckArtifactFixture "archive-invalid-hash"
-    function Get-FileHash([string]$LiteralPath,[string]$Algorithm) {
-        if ($LiteralPath -match '[/\\]pending-') { return @{Hash = '0' * 64} }
-        return Microsoft.PowerShell.Utility\Get-FileHash -LiteralPath $LiteralPath -Algorithm $Algorithm
-    }
-    $rejected = $false
-    try { [void](Save-BenchRecheckEvidence @a) } catch { if($_.Exception.Message -notmatch 'exact benchmark byte check failed'){throw}; $rejected=$true }
-    if (!$rejected -or (Test-Path -LiteralPath (Join-Path $a.RepoRoot "dist/bench-recheck/shard-3"))) { throw "failed bytes could be uploaded" }
-}
-Check "only_approved_hosted_pr_uploads_allowlist_even_when_bench_is_red" {
+Check "workflow_does_not_publish_benchmark_executables_for_specific_prs" {
     $workflow = [IO.File]::ReadAllText((Join-Path (Split-Path -Parent $PSScriptRoot) ".github/workflows/ci.yml"))
-    $step = [regex]::Match($workflow, '(?ms)^      - name: Upload public CI recheck EXE pairs .*?(?=^      - name: Upload shard )').Value
-    if ($step -notmatch 'always\(\).*pull_request\.number == 170.*runner\.environment == ''github-hosted''' -or
-        $step -notmatch 'if-no-files-found: ignore' -or $step -notmatch 'retention-days: 7' -or
-        @($step -split '\r?\n' | Where-Object { $_ -match '^\s+dist/' }).Count -ne 2 -or
-        $step -notmatch '/manifest\.json' -or $step -notmatch '/bin/\*\.exe') {
-        throw "missing no-artifact/red-bench behavior, PR scope, or artifact allowlist"
+    $prNumber = 'github(?:\.event|\[[''"]event[''"]\])(?:\.pull_request|\[[''"]pull_request[''"]\])(?:\.number|\[[''"]number[''"]\])'
+    $literalNumber = '(?<![\w.])(?:\d+|''\d+''|"\d+")(?![\w.])'
+    $comparison = '(?:==|!=|<=|>=|<|>)'
+    if ($workflow -match "$prNumber\s*$comparison\s*$literalNumber|$literalNumber\s*$comparison\s*$prNumber" -or
+        $workflow -match 'ARCHIVE_RECHECK_EVIDENCE|StageRecheckEvidence|bench-recheck|Upload public CI recheck EXE pairs') {
+        throw "Unexpected PR-number condition or temporary benchmark EXE publishing."
+    }
+    $step = [regex]::Match($workflow, '(?ms)^      - name: Upload shard [^\r\n]+\r?\n.*?(?=^      - |^  [\w-]+:|\z)').Value
+    if ($step -notmatch '(?m)^        if: always\(\)[ \t]*\r?$' -or
+        $step -notmatch '(?m)^        uses: actions/upload-artifact@' -or
+        $step -notmatch '(?m)^          name: bench-shard-\$\{\{ matrix\.shard \}\}[ \t]*\r?$' -or
+        $step -notmatch '(?m)^          path: dist/shard-\$\{\{ matrix\.shard \}\}/[ \t]*\r?$' -or
+        $step -notmatch '(?m)^          retention-days: 1[ \t]*\r?$') {
+        throw "Ordinary benchmark result upload was removed or changed."
     }
 }
 

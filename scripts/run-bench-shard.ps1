@@ -8,23 +8,16 @@ param(
     [double]$MaxRegressionPct = 10.0,
     [string]$OutDir = "dist/bench-results",
     [string]$StageMainCacheDir = "",
-    [switch]$StageRecheckEvidence,
     [int]$RecheckRounds = 5
 )
 
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot "bench-baseline-parity.ps1")
-. (Join-Path $PSScriptRoot "bench-recheck-evidence.ps1")
 
 if ($RecheckRounds -lt 1) { $RecheckRounds = 1 }
 
 $repoRoot = (Get-Location).Path
-$stagePublicEvidence = !$IsMain -and $StageRecheckEvidence -and $env:GITHUB_ACTIONS -eq "true" -and
-    $env:RUNNER_ENVIRONMENT -eq "github-hosted" -and $env:GITHUB_EVENT_NAME -eq "pull_request" -and
-    $env:GITHUB_WORKSPACE -and $repoRoot -eq [IO.Path]::GetFullPath($env:GITHUB_WORKSPACE)
-$measuredPairs = $null
-if ($stagePublicEvidence) { $measuredPairs = [System.Collections.Generic.List[object]]::new() }
 $pkgArgList = @($PkgArgs -split '\s+' | Where-Object { $_ -ne '' })
 if ($pkgArgList.Count -eq 0) {
     throw "No package arguments supplied to run-bench-shard.ps1"
@@ -341,9 +334,7 @@ function Invoke-SymmetricRecheck {
         [hashtable]$BaseManifestMap,
         [string]$CriterionHome,
         [int]$Rounds,
-        [switch]$MainOnly,
-        $CurrentBenchManifest = @{},
-        [System.Collections.Generic.List[object]]$MeasuredPairs
+        [switch]$MainOnly
     )
     # Symmetric alternating interleaved median-of-N-pairs re-measurement:
     # Taking min-of-3 independently for base and PR is fooled by a single lucky fast base run
@@ -472,14 +463,6 @@ function Invoke-SymmetricRecheck {
             Write-Host "Paired median-of-$($pairedRounds.Count) for '$id': selected r$($chosen.round) ($([Math]::Round($chosenPct, 2))%) from [$pairSummary]"
             [void](Copy-BaselineDir -BenchDir $benchDir -FromBaseline $chosen.baseBaseline -ToBaseline "main")
             [void](Copy-BaselineDir -BenchDir $benchDir -FromBaseline $chosen.prBaseline -ToBaseline "pr")
-            if ($null -ne $MeasuredPairs -and $Rounds -ge 2 -and $pairedRounds.Count -eq $Rounds) {
-                $prEntry = $CurrentBenchManifest[$id]
-                if (!$prEntry) { $prEntry = $CurrentBenchManifest[$relName] }
-                # Record the actual launch paths; no hashing/copying during the timing.
-                $MeasuredPairs.Add([PSCustomObject]@{
-                    id = $id; prExe = $prExe; baseExe = $baseExe; prEntry = $prEntry; baseEntry = $baseEntry
-                })
-            }
         } elseif ($prOnlyRounds.Count -gt 0) {
             $sortedPr = @($prOnlyRounds | Sort-Object ns)
             $midIdx = [int][Math]::Floor($sortedPr.Count / 2)
@@ -726,8 +709,6 @@ try {
                             BaseManifestMap = $baseManifestMap
                             CriterionHome = $criterionDir
                             Rounds = $RecheckRounds
-                            CurrentBenchManifest = $curManifest.benchmarks
-                            MeasuredPairs = $measuredPairs
                         }
                         Invoke-SymmetricRecheck @recheck
                         $recheckedIds = @($failed | ForEach-Object {
@@ -741,23 +722,6 @@ try {
         }
     }
 } finally {
-    if ($stagePublicEvidence -and $measuredPairs.Count -gt 0) {
-        try {
-            # Exact measured sources must be in the shard's two fresh targets.
-            $evidence = @{
-                RepoRoot = $repoRoot; ShardId = $ShardId; Pairs = @($measuredPairs.ToArray())
-                PrTarget = $prTarget; BaseTarget = $baseTarget
-                PrCommit = $currentCommit; BaseCommit = $resolvedBase
-                PrLock = $currentLock; BaseLock = $baselineLock; Toolchain = $toolchain
-            }
-            $saved = Save-BenchRecheckEvidence @evidence
-            Write-Host "Public CI evidence staged: $($saved.pairs.Count) verified EXE pair(s)."
-        } catch {
-            # Never replace the original benchmark verdict, or publish a partial
-            # bundle. Do not print filesystem paths from an evidence exception.
-            Write-Host "::warning::Public CI benchmark evidence withheld by validation ($($_.Exception.GetType().Name))."
-        }
-    }
     if ($baseScratch -and (Test-Path -LiteralPath $baseScratch -PathType Container)) {
         $scratch = Get-Item -LiteralPath $baseScratch -Force
         if ($scratch.FullName -ne $baseScratch -or $scratch.Parent.FullName -ne (Split-Path -Parent $repoRoot) -or
