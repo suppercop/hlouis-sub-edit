@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-use autosave::{AutosaveFileGroup, list_autosave_groups};
+use autosave::{AutosaveFileGroup, list_autosave_groups, list_autosave_groups_in_dirs};
 use egui::{Key, RichText, ScrollArea, Ui};
 use i18n_catalog::Catalog;
 
@@ -21,6 +21,7 @@ pub enum OpenAutosaveAction {
 pub struct OpenAutosaveDialogState {
     pub open: bool,
     pub autosave_dir: Option<PathBuf>,
+    pub fallback_dir: Option<PathBuf>,
     pub groups: Vec<AutosaveFileGroup>,
     pub selected_file: Option<usize>,
     pub selected_version: Option<usize>,
@@ -35,6 +36,7 @@ impl OpenAutosaveDialogState {
         Self {
             open: false,
             autosave_dir: Some(autosave_dir),
+            fallback_dir: None,
             groups: Vec::new(),
             selected_file: None,
             selected_version: None,
@@ -46,6 +48,17 @@ impl OpenAutosaveDialogState {
     /// Opens the dialog for `autosave_dir` and marks it to populate lazily on the next render.
     pub fn open_for_dir(&mut self, autosave_dir: PathBuf) {
         self.autosave_dir = Some(autosave_dir);
+        self.fallback_dir = None;
+        self.open = true;
+        self.loaded = false;
+        self.load_error = None;
+    }
+
+    /// Opens the dialog for primary `autosave_dir` and optional `fallback_dir`, marking it to
+    /// populate lazily on the next render.
+    pub fn open_for_dirs(&mut self, autosave_dir: PathBuf, fallback_dir: Option<PathBuf>) {
+        self.autosave_dir = Some(autosave_dir);
+        self.fallback_dir = fallback_dir;
         self.open = true;
         self.loaded = false;
         self.load_error = None;
@@ -60,17 +73,26 @@ impl OpenAutosaveDialogState {
         self.reset_selection();
     }
 
-    /// Reloads document groups from `self.autosave_dir` using [`autosave::list_autosave_groups`].
+    /// Reloads document groups from `self.autosave_dir` (and `self.fallback_dir`, if configured).
     pub fn refresh(&mut self) {
         self.loaded = true;
         self.load_error = None;
-        let Some(dir) = self.autosave_dir.as_deref() else {
+        let groups_res = if self.fallback_dir.is_some() {
+            let dirs = self
+                .autosave_dir
+                .iter()
+                .chain(self.fallback_dir.iter())
+                .map(PathBuf::as_path);
+            list_autosave_groups_in_dirs(dirs).map(|report| report.groups)
+        } else if let Some(dir) = self.autosave_dir.as_deref() {
+            list_autosave_groups(dir)
+        } else {
             self.groups.clear();
             self.selected_file = None;
             self.selected_version = None;
             return;
         };
-        match list_autosave_groups(dir) {
+        match groups_res {
             Ok(groups) => {
                 self.groups = groups;
                 self.reset_selection();
@@ -86,7 +108,7 @@ impl OpenAutosaveDialogState {
 
     /// Lazily populates `groups` if the dialog has not loaded yet.
     pub fn ensure_loaded(&mut self) {
-        if !self.loaded && self.autosave_dir.is_some() {
+        if !self.loaded && (self.autosave_dir.is_some() || self.fallback_dir.is_some()) {
             self.refresh();
         }
     }
@@ -432,5 +454,35 @@ mod tests {
             open_btn.top() - sel_r.top() >= 150.0,
             "empty Versions scroll well collapsed: sel={sel_r:?} open={open_btn:?}"
         );
+    }
+
+    #[test]
+    fn open_autosave_open_for_dirs_merges_fallback_when_primary_unreadable() {
+        let primary = tempfile::tempdir().expect("primary parent");
+        let broken_primary = primary.path().join("broken_primary");
+        std::fs::write(&broken_primary, b"not a directory").expect("write blocking file");
+
+        let fallback = tempfile::tempdir().expect("fallback");
+        let fb_snap = fallback
+            .path()
+            .join("fb_ep.AUTOSAVE.1700000000100-00000001.ass");
+        std::fs::write(
+            &fb_snap,
+            b"[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Fallback\n",
+        )
+        .expect("write fallback snap");
+
+        let mut state = OpenAutosaveDialogState::default();
+        state.open_for_dirs(broken_primary, Some(fallback.path().to_path_buf()));
+        state.ensure_loaded();
+
+        assert!(
+            state.load_error.is_none(),
+            "expected fallback rescue: {:?}",
+            state.load_error
+        );
+        assert_eq!(state.groups.len(), 1);
+        assert_eq!(state.groups[0].display_name, "fb_ep");
+        assert_eq!(state.selected_version_path(), Some(fb_snap.as_path()));
     }
 }

@@ -10,9 +10,14 @@ use autosave::{
     is_autosave_or_crash_recovery_filename, is_crash_recovery_filename, remove_lock_file_if_owned,
     rename_replacing_with_retry, write_lock_file,
 };
+pub use autosave::{
+    StaleTempCleanupReport, cleanup_stale_temp_files_in_dirs_report, is_process_confirmed_dead,
+    parse_stale_temp_pid,
+};
 use egui::{Color32, RichText, ScrollArea, Ui};
 use i18n_catalog::Catalog;
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{ErrorKind, Write};
@@ -159,11 +164,96 @@ pub fn atomic_save_with_fsync(
     Ok(())
 }
 
+/// Subdirectory name under `std::env::temp_dir()` used when the primary recovery directory is
+/// unavailable or unwritable.
+pub const FALLBACK_RECOVERY_DIR_NAME: &str = "hlouis-sub-edit-recovery";
+
+/// Returns the isolated fallback recovery directory (`<temp_dir>/hlouis-sub-edit-recovery`).
+///
+/// Using an owned subdirectory instead of bare `%TEMP%` keeps crash recovery isolated from
+/// unrelated system temporary files.
+#[must_use]
+pub fn fallback_recovery_dir() -> PathBuf {
+    std::env::temp_dir().join(FALLBACK_RECOVERY_DIR_NAME)
+}
+
+/// Result of [`write_recovery_with_fallback_report`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FallbackWriteOutcome {
+    /// Exact path where the recovery file was atomically written.
+    pub path: PathBuf,
+    /// `true` if `primary_target` failed and `fallback_dir` was used instead.
+    pub used_fallback: bool,
+    /// Error encountered writing `primary_target` when `used_fallback` is `true`.
+    pub primary_error: Option<String>,
+}
+
+/// Atomically writes `bytes` to `primary_target`, falling back to `fallback_dir/<file_name>`
+/// if writing the primary target fails, and reports whether fallback storage was required.
+///
+/// # Errors
+/// Returns [`RecoveryError`] if `primary_target` has no filename or both the primary and fallback
+/// writes fail (never silently dropping either error).
+pub fn write_recovery_with_fallback_report(
+    primary_target: &Path,
+    fallback_dir: &Path,
+    bytes: &[u8],
+) -> Result<FallbackWriteOutcome, RecoveryError> {
+    let Some(file_name) = primary_target.file_name() else {
+        return Err(RecoveryError::Io(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "recovery target path must include a filename",
+        )));
+    };
+    match atomic_save_with_fsync(primary_target, bytes, FaultMode::None) {
+        Ok(()) => Ok(FallbackWriteOutcome {
+            path: primary_target.to_path_buf(),
+            used_fallback: false,
+            primary_error: None,
+        }),
+        Err(primary_err) => {
+            if fallback_dir.as_os_str().is_empty() {
+                return Err(primary_err);
+            }
+            let fallback_target = fallback_dir.join(file_name);
+            if recovery_dedup_key(&fallback_target) == recovery_dedup_key(primary_target) {
+                return Err(primary_err);
+            }
+            match atomic_save_with_fsync(&fallback_target, bytes, FaultMode::None) {
+                Ok(()) => Ok(FallbackWriteOutcome {
+                    path: fallback_target,
+                    used_fallback: true,
+                    primary_error: Some(primary_err.to_string()),
+                }),
+                Err(fallback_err) => Err(RecoveryError::Io(std::io::Error::other(format!(
+                    "primary recovery write to {} failed ({primary_err}); fallback write to {} failed ({fallback_err})",
+                    primary_target.display(),
+                    fallback_target.display()
+                )))),
+            }
+        }
+    }
+}
+
+/// Atomically writes `bytes` to `primary_target`, falling back to `fallback_dir/<file_name>`
+/// on error, and returns the exact path written.
+///
+/// # Errors
+/// Returns [`RecoveryError`] if `primary_target` has no filename or both writes fail.
+pub fn write_recovery_with_fallback(
+    primary_target: &Path,
+    fallback_dir: &Path,
+    bytes: &[u8],
+) -> Result<PathBuf, RecoveryError> {
+    Ok(write_recovery_with_fallback_report(primary_target, fallback_dir, bytes)?.path)
+}
+
 /// Converts an [`autosave::AutosaveError`] into a [`RecoveryError`].
 fn map_autosave_err(err: autosave::AutosaveError) -> RecoveryError {
     match err {
         autosave::AutosaveError::Io { source, .. }
         | autosave::AutosaveError::ReadOnlyTarget { source, .. }
+        | autosave::AutosaveError::TargetInUse { source, .. }
         | autosave::AutosaveError::DiskFull { source, .. }
         | autosave::AutosaveError::PruneFailed { source, .. }
         | autosave::AutosaveError::WorkerSpawn(source) => RecoveryError::Io(source),
@@ -678,8 +768,25 @@ fn stream_validate_and_count_ass_events(
     Ok(count)
 }
 
+#[inline]
+fn is_candidate_ass_name_bytes(bytes: &[u8]) -> bool {
+    if bytes.first() == Some(&b'.') {
+        return false;
+    }
+    let Some(ext) = bytes.last_chunk::<4>() else {
+        return false;
+    };
+    if !ext.eq_ignore_ascii_case(b".ass") {
+        return false;
+    }
+    if bytes.len() >= 8 && bytes[bytes.len() - 8..bytes.len() - 4].eq_ignore_ascii_case(b".tmp") {
+        return false;
+    }
+    !bytes.windows(5).any(|w| w.eq_ignore_ascii_case(b".tmp-"))
+}
+
 /// Inspects an eligible script, appending non-fatal warnings for unreadable, empty,
-/// or corrupt files. Reject names before getting metadata or opening a payload.
+/// or corrupt files. Reject names before converting strings, getting metadata, or opening a payload.
 fn inspect_recoverable_entry(
     dir_entry: &fs::DirEntry,
     file_name: OsString,
@@ -687,25 +794,13 @@ fn inspect_recoverable_entry(
     warnings: &mut Vec<String>,
     include_name: &mut impl FnMut(&str) -> bool,
 ) -> Option<RecoverableEntry> {
+    if !is_candidate_ass_name_bytes(file_name.as_encoded_bytes()) {
+        return None;
+    }
     let file_name = file_name
         .into_string()
         .unwrap_or_else(|name| name.to_string_lossy().into_owned());
-    let name_path = Path::new(&file_name);
-    if file_name.starts_with('.')
-        || !name_path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("ass"))
-        || name_path.file_stem().is_some_and(|stem| {
-            Path::new(stem)
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("tmp"))
-        })
-        || file_name
-            .as_bytes()
-            .windows(5)
-            .any(|w| w.eq_ignore_ascii_case(b".tmp-"))
-        || !include_name(&file_name)
-    {
+    if !include_name(&file_name) {
         return None;
     }
     let path = dir_entry.path();
@@ -850,6 +945,146 @@ fn sort_recovery_entries(entries: &mut [RecoverableEntry]) {
     });
 }
 
+fn recovery_dedup_key(path: &Path) -> PathBuf {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(windows)]
+    {
+        PathBuf::from(resolved.to_string_lossy().to_uppercase())
+    }
+    #[cfg(not(windows))]
+    {
+        resolved
+    }
+}
+
+/// Combined startup recovery scan across primary and fallback directories from a single
+/// `read_dir` enumeration per directory.
+#[derive(Debug, Clone, Default)]
+pub struct MultiDirRecoveryScan {
+    /// Deduplicated valid recoverable `.ass` snapshots sorted newest-first.
+    pub entries: Vec<RecoverableEntry>,
+    /// `true` if any scanned directory contained a stale `.hlouis_session*.lock` sentinel.
+    pub unclean_session_detected: bool,
+    /// Non-fatal warnings for unreadable directories/entries or skipped corrupt snapshots.
+    pub warnings: Vec<String>,
+}
+
+fn scan_one_recovery_dir(
+    dir: &Path,
+    read_buf: &mut Vec<u8>,
+    seen_files: &mut HashSet<PathBuf>,
+    report: &mut MultiDirRecoveryScan,
+) -> Result<bool, RecoveryError> {
+    let (mut locks, scripts) =
+        autosave::RecoveryLockIndex::scan_with_script_entries(dir).map_err(map_autosave_err)?;
+    let dir_present = !locks.dir_missing();
+    if locks.has_stale_session_sentinel() {
+        report.unclean_session_detected = true;
+    }
+    for (entry, name) in scripts {
+        if let Some(recovered) = inspect_recoverable_entry(
+            &entry,
+            name,
+            read_buf,
+            &mut report.warnings,
+            &mut |file_name| {
+                locks.may_offer_name(file_name, None)
+                    && seen_files.insert(recovery_dedup_key(&entry.path()))
+            },
+        ) {
+            report.entries.push(recovered);
+        }
+    }
+    report.warnings.extend_from_slice(locks.warnings());
+    Ok(dir_present)
+}
+
+/// Scans every unique non-empty directory in `dirs` in a single `read_dir` pass per directory,
+/// collecting lock markers, stale `.hlouis_session*.lock` sentinels, and deduplicated snapshots.
+///
+/// Missing directories are skipped cleanly. If one directory is unreadable while another succeeds,
+/// the error is recorded in [`MultiDirRecoveryScan::warnings`] and recovery continues with the
+/// readable directory.
+///
+/// # Errors
+/// Returns [`RecoveryError`] only if no directory could be read and at least one directory failed.
+pub fn scan_recovery_dirs_single_pass<I, P>(dirs: I) -> Result<MultiDirRecoveryScan, RecoveryError>
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<Path>,
+{
+    let mut scan = MultiDirRecoveryScan::default();
+    let mut seen_dirs = HashSet::new();
+    let mut seen_files = HashSet::new();
+    let mut read_buf = Vec::new();
+    let mut any_readable = false;
+    let mut first_err: Option<RecoveryError> = None;
+
+    for dir_ref in dirs {
+        let dir = dir_ref.as_ref();
+        if dir.as_os_str().is_empty() || !seen_dirs.insert(recovery_dedup_key(dir)) {
+            continue;
+        }
+        match scan_one_recovery_dir(dir, &mut read_buf, &mut seen_files, &mut scan) {
+            Ok(dir_present) => {
+                if dir_present {
+                    any_readable = true;
+                }
+            }
+            Err(err) => {
+                scan.warnings.push(format!(
+                    "could not scan recovery directory {}: {err}",
+                    dir.display()
+                ));
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+    }
+
+    if !any_readable && let Some(err) = first_err {
+        return Err(err);
+    }
+
+    sort_recovery_entries(&mut scan.entries);
+    Ok(scan)
+}
+
+/// Scans multiple directories (e.g. primary `autosave_dir` and [`fallback_recovery_dir()`]) and
+/// returns deduplicated recoverable `.ass` entries sorted newest-first plus accumulated warnings.
+///
+/// # Errors
+/// Returns [`RecoveryError`] if no directory could be read and at least one failed.
+pub fn scan_recoverable_scripts_in_dirs<I, P>(
+    dirs: I,
+) -> Result<RecoverableScanReport, RecoveryError>
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<Path>,
+{
+    let scan = scan_recovery_dirs_single_pass(dirs)?;
+    Ok(RecoverableScanReport {
+        entries: scan.entries,
+        warnings: scan.warnings,
+    })
+}
+
+/// Convenience wrapper over [`scan_recoverable_scripts_in_dirs`] returning only the deduplicated
+/// recoverable entries.
+///
+/// # Errors
+/// Returns [`RecoveryError`] if no directory could be read and at least one failed.
+pub fn list_recoverable_scripts_in_dirs<I, P>(
+    dirs: I,
+) -> Result<Vec<RecoverableEntry>, RecoveryError>
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<Path>,
+{
+    Ok(scan_recoverable_scripts_in_dirs(dirs)?.entries)
+}
+
 /// Scans `autosave_dir` for `.ass` autosave files (ignoring `.tmp` crash remnants), returning
 /// entries sorted newest-first with event counts and timestamps.
 ///
@@ -876,6 +1111,7 @@ pub fn list_recoverable_scripts(
 pub fn purge_clean_untitled_markers(autosave_dir: &Path) -> Result<usize, RecoveryError> {
     cleanup_untitled_autosaves(autosave_dir).map_err(|err| match err {
         AutosaveError::ReadOnlyTarget { source, .. }
+        | AutosaveError::TargetInUse { source, .. }
         | AutosaveError::DiskFull { source, .. }
         | AutosaveError::Io { source, .. }
         | AutosaveError::PruneFailed { source, .. }
@@ -884,33 +1120,27 @@ pub fn purge_clean_untitled_markers(autosave_dir: &Path) -> Result<usize, Recove
     })
 }
 
-/// Removes orphaned temporary crash-remnant files (`.*.tmp-*`) in `autosave_dir`, returning how
-/// many were removed.
+/// Removes confirmed-dead temporary `.tmp-*`, `.tmp.*`, and font-staging files in
+/// `autosave_dir`, preserving live processes' temporary files and unrelated files.
 ///
 /// # Errors
-/// Returns [`RecoveryError::Io`] if the directory cannot be read or a temp file cannot be removed.
+/// Returns [`RecoveryError::Io`] if the directory cannot be read or removal fails.
 pub fn cleanup_stale_temp_files(autosave_dir: &Path) -> Result<usize, RecoveryError> {
-    let read_dir = match fs::read_dir(autosave_dir) {
-        Ok(rd) => rd,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
-        Err(e) => return Err(RecoveryError::Io(e)),
-    };
-    let mut removed = 0usize;
-    for dir_entry in read_dir {
-        let dir_entry = dir_entry?;
-        let path = dir_entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if name.starts_with('.') && name.contains(".tmp-") {
-            match fs::remove_file(&path) {
-                Ok(()) => removed += 1,
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(e) => return Err(RecoveryError::Io(e)),
-            }
-        }
-    }
-    Ok(removed)
+    autosave::cleanup_stale_temp_files(autosave_dir).map_err(map_autosave_err)
+}
+
+/// Removes confirmed-dead temporary files across all unique directories in `dirs` (for example
+/// primary `autosave_dir`, `backup_dir`, and [`fallback_recovery_dir()`]).
+///
+/// # Errors
+/// Returns the first [`RecoveryError`] encountered while scanning or removing confirmed-dead
+/// temporary files after sweeping all readable directories.
+pub fn cleanup_stale_temp_files_in_dirs<I, P>(dirs: I) -> Result<usize, RecoveryError>
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<Path>,
+{
+    autosave::cleanup_stale_temp_files_in_dirs(dirs).map_err(map_autosave_err)
 }
 
 /// One line in a unified diff preview between the on-disk file and the recovered autosave.
@@ -1276,6 +1506,48 @@ pub fn discard_entry(entry: &RecoverableEntry) -> Result<(), RecoveryError> {
             "recovery snapshot ownership or modification time changed",
         ))),
     }
+}
+
+/// Discards `entry.autosave_path` from disk only if its parent directory matches one of
+/// `allowed_dirs` (e.g., primary `autosave_dir` or [`fallback_recovery_dir()`]), refusing to delete
+/// files in arbitrary directories such as bare `%TEMP%`.
+///
+/// # Errors
+/// Returns [`RecoveryError`] if the path is outside `allowed_dirs`, ownership changed, or
+/// deletion fails.
+pub fn discard_entry_in_allowed_dirs(
+    entry: &RecoverableEntry,
+    allowed_dirs: &[&Path],
+) -> Result<(), RecoveryError> {
+    let candidate = autosave::RecoveryCandidate {
+        path: entry.autosave_path.clone(),
+        modified: entry.modified,
+    };
+    match autosave::discard_snapshot_in_allowed_dirs(&candidate, None, allowed_dirs)
+        .map_err(map_autosave_err)?
+    {
+        autosave::DiscardOutcome::Removed | autosave::DiscardOutcome::Missing => Ok(()),
+        autosave::DiscardOutcome::Protected => Err(RecoveryError::Io(std::io::Error::new(
+            ErrorKind::PermissionDenied,
+            "recovery snapshot ownership changed or sits outside allowed recovery directories",
+        ))),
+    }
+}
+
+/// Discards every entry in `entries` whose parent belongs to `allowed_dirs`, collecting per-file
+/// failures instead of stopping early or unlinking outside owned recovery directories.
+#[must_use]
+pub fn discard_all_entries_in_allowed_dirs(
+    entries: &[RecoverableEntry],
+    allowed_dirs: &[&Path],
+) -> Vec<(PathBuf, RecoveryError)> {
+    let mut errors = Vec::new();
+    for entry in entries {
+        if let Err(err) = discard_entry_in_allowed_dirs(entry, allowed_dirs) {
+            errors.push((entry.autosave_path.clone(), err));
+        }
+    }
+    errors
 }
 
 /// Discards every entry in `entries`, returning any per-file failures instead of stopping early

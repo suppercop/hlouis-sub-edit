@@ -619,27 +619,28 @@ fn display_name_from_stem_key(stem_key: &str) -> String {
     }
 }
 
-/// Lists all valid autosaves in `autosave_dir` grouped by document, newest document first and
-/// newest version first within each document group.
-///
-/// Supports hlouis primary/path-namespaced, secondary-instance, legacy, and Aegisub 3.5.1
-/// `<stem>.<YYYY-MM-DD-HH-MM-SS>.AUTOSAVE.ass` filenames. Ignores dotfiles, temp remnants,
-/// session lock files, directories, and zero-byte files.
-///
-/// # Errors
-/// Returns [`AutosaveError`] if `autosave_dir` exists but cannot be read.
-pub fn list_autosave_groups(autosave_dir: &Path) -> Result<Vec<AutosaveFileGroup>, AutosaveError> {
-    if !autosave_dir.exists() {
-        return Ok(Vec::new());
-    }
+/// Result of scanning multiple autosave/recovery directories for grouped versions.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AutosaveGroupsReport {
+    pub groups: Vec<AutosaveFileGroup>,
+    pub warnings: Vec<String>,
+}
 
-    let entries =
-        fs::read_dir(autosave_dir).map_err(|e| classify_io_err(autosave_dir.to_path_buf(), e))?;
-    let mut grouped: HashMap<String, (String, Vec<AutosaveVersionEntry>)> = HashMap::new();
+fn collect_autosave_groups_dir(
+    dir: &Path,
+    grouped: &mut HashMap<String, (String, Vec<AutosaveVersionEntry>)>,
+    mut seen_files: Option<&mut std::collections::HashSet<PathBuf>>,
+    ignore_missing: bool,
+) -> Result<bool, AutosaveError> {
+    let entries = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if ignore_missing && e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(classify_io_err(dir.to_path_buf(), e)),
+    };
     let mut suspect_clock_locks = None;
 
     for entry in entries {
-        let entry = entry.map_err(|e| classify_io_err(autosave_dir.to_path_buf(), e))?;
+        let entry = entry.map_err(|e| classify_io_err(dir.to_path_buf(), e))?;
         let fname = entry.file_name();
         let Some(name) = fname.to_str() else {
             continue;
@@ -651,7 +652,7 @@ pub fn list_autosave_groups(autosave_dir: &Path) -> Result<Vec<AutosaveFileGroup
             // Do not change ordinary Open Autosaved listings; only these
             // suspect-clock, PID-tagged panic dumps need the crash owner gate.
             if suspect_clock_locks.is_none() {
-                suspect_clock_locks = Some(crate::RecoveryLockIndex::scan(autosave_dir)?);
+                suspect_clock_locks = Some(crate::RecoveryLockIndex::scan(dir)?);
             }
             if suspect_clock_locks
                 .as_mut()
@@ -663,6 +664,12 @@ pub fn list_autosave_groups(autosave_dir: &Path) -> Result<Vec<AutosaveFileGroup
         let path = entry.path();
         if !is_regular_entry(&entry, &path) {
             continue;
+        }
+        if let Some(seen) = seen_files.as_deref_mut() {
+            let file_key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if !seen.insert(file_key) {
+                continue;
+            }
         }
         let Ok(meta) = entry.metadata() else {
             continue;
@@ -688,7 +695,12 @@ pub fn list_autosave_groups(autosave_dir: &Path) -> Result<Vec<AutosaveFileGroup
             .1
             .push(version);
     }
+    Ok(true)
+}
 
+fn finalize_autosave_groups(
+    grouped: HashMap<String, (String, Vec<AutosaveVersionEntry>)>,
+) -> Vec<AutosaveFileGroup> {
     let mut groups: Vec<AutosaveFileGroup> = grouped
         .into_iter()
         .filter_map(|(stem_key, (display_name, mut versions))| {
@@ -717,7 +729,79 @@ pub fn list_autosave_groups(autosave_dir: &Path) -> Result<Vec<AutosaveFileGroup
             .then_with(|| a.display_name.cmp(&b.display_name))
     });
 
-    Ok(groups)
+    groups
+}
+
+/// Lists all valid autosaves in `autosave_dir` grouped by document, newest document first and
+/// newest version first within each document group.
+///
+/// Supports hlouis primary/path-namespaced, secondary-instance, legacy, and Aegisub 3.5.1
+/// `<stem>.<YYYY-MM-DD-HH-MM-SS>.AUTOSAVE.ass` filenames. Ignores dotfiles, temp remnants,
+/// session lock files, directories, and zero-byte files.
+///
+/// # Errors
+/// Returns [`AutosaveError`] if `autosave_dir` exists but cannot be read.
+pub fn list_autosave_groups(autosave_dir: &Path) -> Result<Vec<AutosaveFileGroup>, AutosaveError> {
+    if !autosave_dir.exists() {
+        return Ok(Vec::new());
+    }
+    let mut grouped = HashMap::new();
+    let _ = collect_autosave_groups_dir(autosave_dir, &mut grouped, None, false)?;
+    Ok(finalize_autosave_groups(grouped))
+}
+
+/// Lists all valid autosaves across `dirs` (for example primary `autosave_dir` and the crash
+/// fallback directory), deduplicating canonical directories and snapshot paths.
+///
+/// Missing directories are skipped. If one directory fails to read while another succeeds, its
+/// error is recorded in [`AutosaveGroupsReport::warnings`]; if no directory could be read and at
+/// least one failed, returns the first [`AutosaveError`].
+pub fn list_autosave_groups_in_dirs<I, P>(dirs: I) -> Result<AutosaveGroupsReport, AutosaveError>
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<Path>,
+{
+    let mut grouped = HashMap::new();
+    let mut seen_dirs = std::collections::HashSet::new();
+    let mut seen_files = std::collections::HashSet::new();
+    let mut warnings = Vec::new();
+    let mut first_err: Option<AutosaveError> = None;
+    let mut any_readable = false;
+
+    for dir_ref in dirs {
+        let dir = dir_ref.as_ref();
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let dir_key = crate::canonical_destination(dir);
+        #[cfg(windows)]
+        let dir_key = PathBuf::from(dir_key.to_string_lossy().to_uppercase());
+        if !seen_dirs.insert(dir_key) {
+            continue;
+        }
+        match collect_autosave_groups_dir(dir, &mut grouped, Some(&mut seen_files), true) {
+            Ok(true) => any_readable = true,
+            Ok(false) => {}
+            Err(err) => {
+                warnings.push(format!(
+                    "could not list autosave directory {}: {err}",
+                    dir.display()
+                ));
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+    }
+
+    if !any_readable && let Some(err) = first_err {
+        return Err(err);
+    }
+
+    Ok(AutosaveGroupsReport {
+        groups: finalize_autosave_groups(grouped),
+        warnings,
+    })
 }
 
 #[cfg(test)]

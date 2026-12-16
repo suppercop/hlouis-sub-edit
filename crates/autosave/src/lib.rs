@@ -26,15 +26,23 @@ mod ffi;
 pub use export_destination::{ExportDestination, ExportPublishError};
 mod policy;
 mod recovery_owner;
+mod temp_cleanup;
 
-pub use recovery_owner::{DiscardOutcome, SnapshotOwner, discard_snapshot};
+pub use recovery_owner::{
+    DiscardOutcome, SnapshotOwner, discard_snapshot, discard_snapshot_in_allowed_dirs,
+};
+pub use temp_cleanup::{
+    StaleTempCleanupReport, cleanup_stale_temp_files, cleanup_stale_temp_files_in_dirs,
+    cleanup_stale_temp_files_in_dirs_report, is_process_confirmed_dead, parse_stale_temp_pid,
+};
 
 pub use policy::{
-    AutosaveFileGroup, AutosaveScheduler, AutosaveVersionEntry, cleanup_untitled_autosaves,
-    cleanup_untitled_autosaves_for_pid, cleanup_untitled_for_editor, format_autosave_timestamp,
-    is_autosave_filename, is_autosave_or_crash_recovery_filename, is_crash_recovery_filename,
-    is_second_sub_autosave_filename, list_autosave_groups, parse_autosave_or_recovery_parts,
-    parse_crash_recovery_parts, prune_expired_autosaves,
+    AutosaveFileGroup, AutosaveGroupsReport, AutosaveScheduler, AutosaveVersionEntry,
+    cleanup_untitled_autosaves, cleanup_untitled_autosaves_for_pid, cleanup_untitled_for_editor,
+    format_autosave_timestamp, is_autosave_filename, is_autosave_or_crash_recovery_filename,
+    is_crash_recovery_filename, is_second_sub_autosave_filename, list_autosave_groups,
+    list_autosave_groups_in_dirs, parse_autosave_or_recovery_parts, parse_crash_recovery_parts,
+    prune_expired_autosaves,
 };
 
 /// Returns the active Windows ANSI code page (`GetACP()`), or `None` on non-Windows platforms.
@@ -91,6 +99,12 @@ pub enum AutosaveError {
         #[source]
         source: std::io::Error,
     },
+    #[error("target file is locked or in use by another process: {path}: {source}")]
+    TargetInUse {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("insufficient disk space writing {path}")]
     DiskFull {
         path: PathBuf,
@@ -133,6 +147,31 @@ pub enum AutosaveError {
     },
 }
 
+impl AutosaveError {
+    /// Returns `true` when the failure is a Windows sharing or byte-range lock violation
+    /// (`ERROR_SHARING_VIOLATION` / `os error 32` or `ERROR_LOCK_VIOLATION` / `os error 33`),
+    /// indicating another process currently holds the target file open.
+    #[must_use]
+    pub const fn is_sharing_violation(&self) -> bool {
+        matches!(self, Self::TargetInUse { .. })
+    }
+
+    /// Returns `true` when the target path is read-only or denied by filesystem permissions.
+    #[must_use]
+    pub const fn is_read_only_or_denied(&self) -> bool {
+        matches!(self, Self::ReadOnlyTarget { .. })
+    }
+}
+
+/// Returns `true` when `err` represents a Windows sharing or byte-range lock violation
+/// (`ERROR_SHARING_VIOLATION` / `os error 32` or `ERROR_LOCK_VIOLATION` / `os error 33`).
+#[inline]
+#[must_use]
+pub fn is_sharing_violation_io_error(err: &std::io::Error) -> bool {
+    // Guard on Windows because POSIX errno 32/33 are EPIPE/EDOM.
+    cfg!(windows) && matches!(err.raw_os_error(), Some(32 | 33))
+}
+
 /// Longest time a save waits for an old `.save.lock` that another program keeps delete-pending.
 #[cfg(windows)]
 const SAVE_LOCK_DELETE_PENDING_BUDGET: Duration = Duration::from_secs(1);
@@ -141,6 +180,9 @@ const SAVE_LOCK_DELETE_PENDING_BUDGET: Duration = Duration::from_secs(1);
 const SAVE_LOCK_AMBIGUOUS_DENIAL_BUDGET: Duration = Duration::from_millis(96);
 
 pub(crate) fn classify_io_err(path: PathBuf, err: std::io::Error) -> AutosaveError {
+    if is_sharing_violation_io_error(&err) {
+        return AutosaveError::TargetInUse { path, source: err };
+    }
     match err.kind() {
         ErrorKind::PermissionDenied => AutosaveError::ReadOnlyTarget { path, source: err },
         ErrorKind::StorageFull => AutosaveError::DiskFull { path, source: err },
@@ -648,11 +690,19 @@ fn rename_with_retry_slow(
         }
     }
     #[cfg(windows)]
-    if is_transient_rename_lock(&last_err)
-        && fs::symlink_metadata(dest).is_ok()
-        && ffi::replace_file_fallback(dest, temp_path).is_ok()
-    {
-        return Ok(());
+    if is_transient_rename_lock(&last_err) && fs::symlink_metadata(dest).is_ok() {
+        match ffi::replace_file_fallback(dest, temp_path) {
+            Ok(()) => return Ok(()),
+            Err(repl_err) => {
+                // If MoveFileExW returned generic ERROR_ACCESS_DENIED (5) while an external handle
+                // lacks FILE_SHARE_DELETE, ReplaceFileW surfaces the underlying sharing violation.
+                if !is_sharing_violation_io_error(&last_err)
+                    && is_sharing_violation_io_error(&repl_err)
+                {
+                    last_err = repl_err;
+                }
+            }
+        }
     }
     Err(last_err)
 }
@@ -1726,6 +1776,22 @@ fn is_secondary_marker(name: &str, stem: &str) -> bool {
     secondary_marker_stem(name, stem).is_some()
 }
 
+fn is_session_sentinel_filename(name: &str) -> bool {
+    if name.eq_ignore_ascii_case(".hlouis_session.lock") {
+        return true;
+    }
+    let Some(rest) = name.strip_prefix(".hlouis_session.p") else {
+        return false;
+    };
+    let Some(dot) = rest.rfind('.') else {
+        return false;
+    };
+    let (pid_s, ext) = (&rest[..dot], &rest[dot..]);
+    !pid_s.is_empty()
+        && pid_s.bytes().all(|b| b.is_ascii_digit())
+        && ext.eq_ignore_ascii_case(".lock")
+}
+
 /// Candidate autosave file discovered for crash recovery.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecoveryCandidate {
@@ -1744,6 +1810,8 @@ pub struct RecoveryLockIndex {
     classified: HashMap<String, LockStatus>,
     markers: HashMap<String, recovery_owner::Marker>,
     quarantined: Vec<String>,
+    sentinel_paths: Vec<PathBuf>,
+    dir_missing: bool,
     incomplete: bool,
     has_markers: bool,
     listed_markers: Option<HashSet<String>>,
@@ -1760,8 +1828,9 @@ impl RecoveryLockIndex {
         Self::scan_entries(autosave_dir, false, |_, _| {})
     }
 
-    /// Collects script entries and indexes lock markers using the same directory enumeration.
-    /// Names from the enumeration are reused instead of allocating them again for each script.
+    /// Collects eligible snapshot script entries and indexes lock markers using the same directory
+    /// enumeration. Names from the enumeration are reused instead of allocating them again for
+    /// each script, and non-snapshot `.ass` files or dotfiles are pre-filtered before collection.
     /// This optimized index is for a read-only listing; Discard must recheck fresh ownership.
     ///
     /// # Errors
@@ -1787,6 +1856,8 @@ impl RecoveryLockIndex {
             classified: HashMap::new(),
             markers: HashMap::new(),
             quarantined: Vec::new(),
+            sentinel_paths: Vec::new(),
+            dir_missing: false,
             incomplete: false,
             has_markers: false,
             listed_markers: include_listing.then(HashSet::new),
@@ -1795,7 +1866,10 @@ impl RecoveryLockIndex {
         };
         let entries = match fs::read_dir(autosave_dir) {
             Ok(entries) => entries,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(index),
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                index.dir_missing = true;
+                return Ok(index);
+            }
             Err(e) => return Err(classify_io_err(autosave_dir.to_path_buf(), e)),
         };
         for entry in entries {
@@ -1815,12 +1889,23 @@ impl RecoveryLockIndex {
                 .last_chunk::<4>()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case(b".ass"))
             {
-                visit_script(entry, file_name);
+                if include_listing
+                    && bytes.first() != Some(&b'.')
+                    && file_name
+                        .to_str()
+                        .is_some_and(policy::is_autosave_or_crash_recovery_filename)
+                {
+                    visit_script(entry, file_name);
+                }
                 continue;
             }
             let Some(name) = file_name.to_str() else {
                 continue;
             };
+            if is_session_sentinel_filename(name) {
+                index.sentinel_paths.push(entry.path());
+                continue;
+            }
             if let Some(stem) = recovery_owner::quarantined_stem(name) {
                 index.quarantined.push(stem.to_owned());
                 continue;
@@ -1844,6 +1929,28 @@ impl RecoveryLockIndex {
             }
         }
         Ok(index)
+    }
+
+    /// Directory path this lock index was scanned from.
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        &self.autosave_dir
+    }
+
+    /// Returns `true` if the target directory did not exist when scanned.
+    #[must_use]
+    pub const fn dir_missing(&self) -> bool {
+        self.dir_missing
+    }
+
+    /// Returns `true` if any `.hlouis_session*.lock` sentinel discovered during this directory
+    /// scan belongs to a confirmed-dead process (`LockStatus::Stale`), without re-walking the
+    /// directory.
+    #[must_use]
+    pub fn has_stale_session_sentinel(&self) -> bool {
+        self.sentinel_paths
+            .iter()
+            .any(|path| matches!(inspect_lock_file(path), LockStatus::Stale))
     }
 
     /// Non-fatal directory entry errors from the index pass.
@@ -1933,34 +2040,6 @@ pub(crate) fn cmp_autosave_paths(a: &Path, b: &Path) -> CmpOrdering {
     }
 }
 
-fn inspect_recovery_locks(
-    autosave_dir: &Path,
-    namespaced_stem: Option<&str>,
-    legacy_stem: &str,
-) -> (bool, Option<u32>) {
-    let mut unclean_shutdown_detected = false;
-    let mut locked_by_live_pid: Option<u32> = None;
-    let distinct_legacy = namespaced_stem != Some(legacy_stem);
-    for stem in namespaced_stem
-        .into_iter()
-        .chain(distinct_legacy.then_some(legacy_stem))
-    {
-        let lock_path = autosave_dir.join(format!("{stem}.session.lock"));
-        match inspect_lock_file(&lock_path) {
-            LockStatus::Stale | LockStatus::Corrupt => unclean_shutdown_detected = true,
-            LockStatus::Live { pid, .. } => {
-                if locked_by_live_pid.is_none() {
-                    locked_by_live_pid = Some(pid);
-                }
-            }
-            // This legacy summary is informational only. The per-snapshot
-            // ownership gate rejects unknown markers before offering Discard.
-            LockStatus::Unknown | LockStatus::Absent => {}
-        }
-    }
-    (unclean_shutdown_detected, locked_by_live_pid)
-}
-
 fn snapshot_mtime(
     entry: &fs::DirEntry,
     path: &Path,
@@ -2010,8 +2089,14 @@ fn scan_recovery_entries(
 ) -> Result<(), AutosaveError> {
     let mut deferred_older: Vec<(String, PathBuf, SystemTime)> = Vec::new();
     let mut recoverable_older_stems: HashSet<String> = HashSet::new();
-    let entries =
-        fs::read_dir(autosave_dir).map_err(|e| classify_io_err(autosave_dir.to_path_buf(), e))?;
+    let mut possible_primary_ns = false;
+    let mut possible_primary_legacy = false;
+    let mut sec_live_pid: Option<u32> = None;
+    let entries = match fs::read_dir(autosave_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(classify_io_err(autosave_dir.to_path_buf(), e)),
+    };
 
     for entry in entries {
         let entry = match entry {
@@ -2024,6 +2109,17 @@ fn scan_recovery_entries(
             }
         };
         let fname = entry.file_name();
+        if has_session_marker_suffix(&fname) {
+            if let Some(ns) = namespaced_stem
+                && may_name_session_marker(&fname, ns)
+            {
+                possible_primary_ns = true;
+            }
+            if namespaced_stem != Some(legacy_stem) && may_name_session_marker(&fname, legacy_stem)
+            {
+                possible_primary_legacy = true;
+            }
+        }
         let Some(name) = fname.to_str() else {
             continue;
         };
@@ -2031,29 +2127,16 @@ fn scan_recovery_entries(
             recoverable_older_stems.insert(raw.to_owned());
             continue;
         }
-        let is_sec_marker = namespaced_stem.is_some_and(|stem| is_secondary_marker(name, stem))
-            || is_secondary_marker(name, legacy_stem);
-        if is_sec_marker {
-            match inspect_lock_file(&entry.path()) {
-                LockStatus::Stale => {
-                    report.unclean_shutdown_detected = true;
-                    if let Some(sec_stem) = name.strip_suffix(".session.lock") {
-                        recoverable_older_stems.insert(sec_stem.to_owned());
-                    }
-                }
-                LockStatus::Live { pid, .. } => {
-                    report.locked_by_live_pid.get_or_insert(pid);
-                }
-                LockStatus::Unknown | LockStatus::Corrupt => {
-                    if let Some(raw) = name.strip_suffix(".session.lock") {
-                        recoverable_older_stems.insert(raw.to_owned());
-                    }
-                    report
-                        .warnings
-                        .push(format!("unknown session owner: {}", entry.path().display()));
-                }
-                LockStatus::Absent => {}
-            }
+        if namespaced_stem.is_some_and(|stem| is_secondary_marker(name, stem))
+            || is_secondary_marker(name, legacy_stem)
+        {
+            record_secondary_lock(
+                &entry.path(),
+                name,
+                &mut sec_live_pid,
+                &mut recoverable_older_stems,
+                report,
+            );
             continue;
         }
         let Some((raw, base, _, _)) = policy::parse_autosave_parts(name) else {
@@ -2083,18 +2166,18 @@ fn scan_recovery_entries(
         }
     }
 
+    inspect_present_primary_markers(
+        autosave_dir,
+        namespaced_stem,
+        legacy_stem,
+        possible_primary_ns,
+        possible_primary_legacy,
+        sec_live_pid,
+        &mut recoverable_older_stems,
+        report,
+    );
+
     if !deferred_older.is_empty() {
-        for stem in namespaced_stem
-            .into_iter()
-            .chain((namespaced_stem != Some(legacy_stem)).then_some(legacy_stem))
-        {
-            if matches!(
-                inspect_lock_file(&autosave_dir.join(format!("{stem}.session.lock"))),
-                LockStatus::Unknown | LockStatus::Corrupt
-            ) {
-                recoverable_older_stems.insert(stem.to_owned());
-            }
-        }
         for (snapshot_stem, path, mtime) in deferred_older {
             if recoverable_older_stems
                 .iter()
@@ -2108,6 +2191,78 @@ fn scan_recovery_entries(
         }
     }
     Ok(())
+}
+
+fn record_secondary_lock(
+    path: &Path,
+    name: &str,
+    sec_live_pid: &mut Option<u32>,
+    recoverable_older_stems: &mut HashSet<String>,
+    report: &mut RecoveryReport,
+) {
+    match inspect_lock_file(path) {
+        LockStatus::Stale => {
+            report.unclean_shutdown_detected = true;
+            if let Some(sec_stem) = name.strip_suffix(".session.lock") {
+                recoverable_older_stems.insert(sec_stem.to_owned());
+            }
+        }
+        LockStatus::Live { pid, .. } => {
+            sec_live_pid.get_or_insert(pid);
+        }
+        LockStatus::Unknown | LockStatus::Corrupt => {
+            if let Some(raw) = name.strip_suffix(".session.lock") {
+                recoverable_older_stems.insert(raw.to_owned());
+            }
+            report
+                .warnings
+                .push(format!("unknown session owner: {}", path.display()));
+        }
+        LockStatus::Absent => {}
+    }
+}
+
+#[expect(clippy::too_many_arguments)]
+fn inspect_present_primary_markers(
+    autosave_dir: &Path,
+    namespaced_stem: Option<&str>,
+    legacy_stem: &str,
+    possible_primary_ns: bool,
+    possible_primary_legacy: bool,
+    sec_live_pid: Option<u32>,
+    recoverable_older_stems: &mut HashSet<String>,
+    report: &mut RecoveryReport,
+) {
+    for (stem, present) in [
+        (namespaced_stem, possible_primary_ns),
+        (
+            (namespaced_stem != Some(legacy_stem)).then_some(legacy_stem),
+            possible_primary_legacy,
+        ),
+    ] {
+        let (Some(stem), true) = (stem, present) else {
+            continue;
+        };
+        match inspect_lock_file(&autosave_dir.join(format!("{stem}.session.lock"))) {
+            LockStatus::Stale => report.unclean_shutdown_detected = true,
+            LockStatus::Corrupt => {
+                report.unclean_shutdown_detected = true;
+                recoverable_older_stems.insert(stem.to_owned());
+            }
+            LockStatus::Unknown => {
+                recoverable_older_stems.insert(stem.to_owned());
+            }
+            LockStatus::Live { pid, .. } => {
+                report.locked_by_live_pid.get_or_insert(pid);
+            }
+            LockStatus::Absent => {}
+        }
+    }
+    if report.locked_by_live_pid.is_none()
+        && let Some(pid) = sec_live_pid
+    {
+        report.locked_by_live_pid = Some(pid);
+    }
 }
 
 /// Scans `autosave_dir` for autosaves matching `doc_stem` (and, when `saved_file` is `Some`, its
@@ -2124,19 +2279,8 @@ pub fn discover_recoveries(
 ) -> Result<RecoveryReport, AutosaveError> {
     let legacy_stem = sanitize_stem_with_limit(doc_stem, MAX_BASE_STEM_BYTES);
     let namespaced_stem = saved_file.map(|p| namespaced_doc_stem(Some(p), doc_stem));
-    let (unclean_shutdown_detected, locked_by_live_pid) =
-        inspect_recovery_locks(autosave_dir, namespaced_stem.as_deref(), &legacy_stem);
 
-    let mut report = RecoveryReport {
-        unclean_shutdown_detected,
-        locked_by_live_pid,
-        candidates: Vec::new(),
-        warnings: Vec::new(),
-    };
-
-    if !autosave_dir.exists() {
-        return Ok(report);
-    }
+    let mut report = RecoveryReport::default();
 
     let saved_mtime = saved_file.and_then(|p| match fs::metadata(p).and_then(|m| m.modified()) {
         Ok(t) => Some(t),
@@ -4457,5 +4601,192 @@ mod tests {
             ]
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w23_target_in_use_helpers_and_readonly_distinction() {
+        let in_use = AutosaveError::TargetInUse {
+            path: PathBuf::from("locked.ass"),
+            source: std::io::Error::other("locked"),
+        };
+        assert!(in_use.is_sharing_violation());
+        assert!(!in_use.is_read_only_or_denied());
+
+        let readonly = AutosaveError::ReadOnlyTarget {
+            path: PathBuf::from("ro.ass"),
+            source: std::io::Error::new(ErrorKind::PermissionDenied, "ro"),
+        };
+        assert!(!readonly.is_sharing_violation());
+        assert!(readonly.is_read_only_or_denied());
+
+        assert_eq!(
+            is_sharing_violation_io_error(&std::io::Error::from_raw_os_error(32)),
+            cfg!(windows)
+        );
+        assert_eq!(
+            is_sharing_violation_io_error(&std::io::Error::from_raw_os_error(33)),
+            cfg!(windows)
+        );
+        assert!(!is_sharing_violation_io_error(
+            &std::io::Error::from_raw_os_error(5)
+        ));
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+
+            let pub_err = ExportPublishError::Io(AutosaveError::TargetInUse {
+                path: PathBuf::from("locked.ass"),
+                source: std::io::Error::from_raw_os_error(32),
+            });
+            assert!(pub_err.is_sharing_violation());
+            assert!(!ExportPublishError::Busy.is_sharing_violation());
+
+            let dir = temp_test_dir("target_in_use_win");
+            let target = dir.join("held.ass");
+            fs::write(&target, b"original").expect("seed held target");
+            let held = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&target)
+                .expect("open exclusive share_mode(0)");
+            let err = write_atomic_fast(&target, b"overwrite").expect_err("must fail locked");
+            assert!(
+                err.is_sharing_violation(),
+                "expected TargetInUse, got {err:?}"
+            );
+            assert!(!err.is_read_only_or_denied());
+            drop(held);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn w23_item_d_temp_cleanup_multi_dir_patterns_and_error_reporting() {
+        let root = temp_test_dir("item_d_multi");
+        let dir1 = root.join("dir1");
+        let dir2 = root.join("dir2");
+        let broken = root.join("broken_not_a_dir");
+        fs::create_dir_all(&dir1).expect("mkdir dir1");
+        fs::create_dir_all(&dir2).expect("mkdir dir2");
+        fs::write(&broken, b"blocking file").expect("write blocking file");
+
+        let self_pid = std::process::id();
+        let dead_pid = 999_999_999u32;
+
+        let clip_dead = dir1.join(format!(".clip.tmp.{dead_pid}.7"));
+        let clip_live = dir1.join(format!(".clip.tmp.{self_pid}.7"));
+        let staging_dead_name = format!("untitled.p{dead_pid}-1-1700000000000-CRASH-RECOVERY.new");
+        let staging_live_name = format!("untitled.p{self_pid}-1-1700000000000-CRASH-RECOVERY.new");
+        let staging_dead = dir2.join(staging_dead_name);
+        let staging_live = dir2.join(staging_live_name);
+        fs::write(&clip_dead, b"dead").expect("write clip_dead");
+        fs::write(&clip_live, b"live").expect("write clip_live");
+        fs::create_dir_all(&staging_dead).expect("mkdir staging_dead");
+        fs::write(staging_dead.join("draft.ass"), b"draft").expect("write draft_dead");
+        fs::create_dir_all(&staging_live).expect("mkdir staging_live");
+        fs::write(staging_live.join("draft.ass"), b"draft").expect("write draft_live");
+
+        // Passing `broken` first must not stop `dir2` from being swept; error is still surfaced.
+        let err = cleanup_stale_temp_files_in_dirs([&broken, &dir2, &dir1, &dir1])
+            .expect_err("broken dir must report error instead of silent ignore");
+        assert_ne!(err.to_string(), "");
+        assert!(!clip_dead.exists(), "dead WAV clip temp should be removed");
+        assert!(clip_live.exists(), "live WAV clip temp must be kept");
+        assert!(
+            !staging_dead.exists(),
+            "dead crash staging dir should be removed"
+        );
+        assert!(staging_live.exists(), "live crash staging dir must be kept");
+
+        let clip_dead2 = dir1.join(format!(".clip.tmp.{dead_pid}.8"));
+        fs::write(&clip_dead2, b"dead2").expect("write clip_dead2");
+        let report = cleanup_stale_temp_files_in_dirs_report([&broken, &dir1, &dir2]);
+        assert_eq!(report.removed, 1);
+        assert_eq!(report.warnings.len(), 1);
+        assert!(!clip_dead2.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn w23_item_i_lock_index_sentinels_groups_in_dirs_and_allowed_discard() {
+        let root = temp_test_dir("item_i_helpers");
+        let missing = root.join("does_not_exist");
+        let missing_idx = RecoveryLockIndex::scan(&missing).expect("missing dir ok");
+        assert!(missing_idx.dir_missing());
+        assert_eq!(missing_idx.dir(), missing);
+        assert!(!missing_idx.has_stale_session_sentinel());
+
+        let primary = root.join("primary");
+        let fallback = root.join("fallback");
+        let outside = root.join("outside_temp");
+        fs::create_dir_all(&primary).expect("mkdir primary");
+        fs::create_dir_all(&fallback).expect("mkdir fallback");
+        fs::create_dir_all(&outside).expect("mkdir outside");
+
+        let sentinel = primary.join(".hlouis_session.p999999999.lock");
+        fs::write(&sentinel, b"pid=999999999\nstart_time=1\nts=1\n").expect("write sentinel");
+        let primary_idx = RecoveryLockIndex::scan(&primary).expect("scan primary");
+        assert!(!primary_idx.dir_missing());
+        assert!(primary_idx.has_stale_session_sentinel());
+
+        let p_snap = write_autosave_now(&primary, "ep01", b"primary v1", 5, None).expect("p_snap");
+        let f_snap =
+            write_autosave_now(&fallback, "ep02", b"fallback v1", 5, None).expect("f_snap");
+        let out_snap = write_autosave_now(&outside, "ep03", b"outside v1", 5, None).expect("out");
+
+        let report = list_autosave_groups_in_dirs([&primary, &primary, &fallback])
+            .expect("list_autosave_groups_in_dirs");
+        assert_eq!(report.warnings, Vec::<String>::new());
+        assert_eq!(report.groups.len(), 2);
+
+        // Unreadable primary tolerated when fallback is readable; error captured in warnings.
+        let broken_primary = root.join("broken_primary");
+        fs::write(&broken_primary, b"not a dir").expect("write broken primary");
+        let degraded = list_autosave_groups_in_dirs([&broken_primary, &fallback])
+            .expect("fallback rescues unreadable primary");
+        assert_eq!(degraded.warnings.len(), 1);
+        assert_eq!(degraded.groups.len(), 1);
+        assert_eq!(degraded.groups[0].versions[0].path, f_snap);
+
+        assert!(
+            list_autosave_groups_in_dirs([&broken_primary, &missing]).is_err(),
+            "all dirs failing/missing must still return error"
+        );
+
+        let allowed = [primary.as_path(), fallback.as_path()];
+        let out_cand = RecoveryCandidate {
+            modified: fs::metadata(&out_snap)
+                .expect("out meta")
+                .modified()
+                .expect("out mtime"),
+            path: out_snap.clone(),
+        };
+        assert_eq!(
+            discard_snapshot_in_allowed_dirs(&out_cand, None, &allowed).expect("outside check"),
+            DiscardOutcome::Protected
+        );
+        assert!(
+            out_snap.exists(),
+            "file outside allowed dirs must NOT be deleted"
+        );
+
+        let fb_cand = RecoveryCandidate {
+            modified: fs::metadata(&f_snap)
+                .expect("fb meta")
+                .modified()
+                .expect("fb mtime"),
+            path: f_snap.clone(),
+        };
+        assert_eq!(
+            discard_snapshot_in_allowed_dirs(&fb_cand, None, &allowed).expect("fallback discard"),
+            DiscardOutcome::Removed
+        );
+        assert!(!f_snap.exists());
+        assert!(p_snap.exists());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

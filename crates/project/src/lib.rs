@@ -678,6 +678,16 @@ enum PathRoot<'a> {
     Posix,
 }
 
+#[inline]
+fn win_seg_eq(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+        || (!a.is_ascii()
+            && !b.is_ascii()
+            && a.chars()
+                .flat_map(char::to_uppercase)
+                .eq(b.chars().flat_map(char::to_uppercase)))
+}
+
 impl PathRoot<'_> {
     #[inline]
     const fn is_windows(self) -> bool {
@@ -697,7 +707,7 @@ impl PathRoot<'_> {
                     server: s2,
                     share: h2,
                 },
-            ) => s1.eq_ignore_ascii_case(s2) && h1.eq_ignore_ascii_case(h2),
+            ) => win_seg_eq(s1, s2) && win_seg_eq(h1, h2),
             (Self::Posix, Self::Posix) => true,
             _ => false,
         }
@@ -823,6 +833,17 @@ pub fn make_relative_to_script(script_dir: &str, target_path: &str) -> String {
     {
         base_root = u_root;
         base_parts = u_parts;
+    } else if matches!(base_root, PathRoot::Posix)
+        && matches!(tgt_root, PathRoot::Posix)
+        && let (Some((b_root, b_parts)), Some((t_root, t_parts))) = (
+            split_forward_unc_path(script_dir),
+            split_forward_unc_path(target_path),
+        )
+    {
+        base_root = b_root;
+        base_parts = b_parts;
+        tgt_root = t_root;
+        tgt_parts = t_parts;
     }
 
     if !base_root.eq_root(tgt_root) {
@@ -837,7 +858,7 @@ pub fn make_relative_to_script(script_dir: &str, target_path: &str) -> String {
         .zip(tgt_slice.iter())
         .take_while(|(a, b)| {
             if case_insensitive {
-                a.eq_ignore_ascii_case(b)
+                win_seg_eq(a, b)
             } else {
                 a == b
             }
@@ -900,7 +921,7 @@ pub fn resolve_project_path(script_dir: &str, stored: &str) -> String {
         return trimmed.to_owned();
     }
     if is_drive_relative(trimmed)
-        && split_win_path(script_dir).is_some_and(|(base_root, _)| base_root.is_windows())
+        && split_script_dir(script_dir).is_some_and(|(base_root, _)| base_root.is_windows())
     {
         return trimmed.to_owned();
     }
@@ -918,7 +939,7 @@ pub fn resolve_project_path(script_dir: &str, stored: &str) -> String {
     } else if is_aegisub_marker(trimmed) || parse_path_root(trimmed).is_some() {
         if trimmed.starts_with('/')
             && !trimmed.starts_with("//")
-            && let Some((base_root, _)) = split_win_path(script_dir)
+            && let Some((base_root, _)) = split_script_dir(script_dir)
             && base_root.is_windows()
         {
             from_root_only = true;
@@ -927,7 +948,7 @@ pub fn resolve_project_path(script_dir: &str, stored: &str) -> String {
             return trimmed.to_owned();
         }
     } else if is_root_relative_slash {
-        let Some((base_root, _)) = split_win_path(script_dir) else {
+        let Some((base_root, _)) = split_script_dir(script_dir) else {
             return trimmed.to_owned();
         };
         if !base_root.is_windows() {
@@ -939,7 +960,7 @@ pub fn resolve_project_path(script_dir: &str, stored: &str) -> String {
         trimmed
     };
 
-    let Some((root, mut parts)) = split_win_path(script_dir) else {
+    let Some((root, mut parts)) = split_script_dir(script_dir) else {
         return effective.to_owned();
     };
     if from_root_only {
@@ -972,6 +993,64 @@ pub fn resolve_project_path(script_dir: &str, stored: &str) -> String {
     out
 }
 
+fn same_script_dir(a: &str, b: &str) -> bool {
+    let a = a.trim();
+    let b = b.trim();
+    if a == b {
+        return true;
+    }
+    let (Some((r1, p1)), Some((r2, p2))) = (split_script_dir(a), split_script_dir(b)) else {
+        return false;
+    };
+    if !r1.eq_root(r2) {
+        return false;
+    }
+    let s1 = p1.as_slice();
+    let s2 = p2.as_slice();
+    if s1.len() != s2.len() {
+        return false;
+    }
+    if r1.is_windows() {
+        s1.iter().zip(s2.iter()).all(|(x, y)| win_seg_eq(x, y))
+    } else {
+        s1 == s2
+    }
+}
+
+#[inline]
+fn rebase_single_link_value(
+    stored: &str,
+    old_script_dir: Option<&str>,
+    new_script_dir: &str,
+) -> Option<String> {
+    let trimmed = stored.trim();
+    if trimmed.is_empty() || is_windows_device_path(trimmed) || is_drive_relative(trimmed) {
+        return None;
+    }
+    let is_script_marker = trimmed.eq_ignore_ascii_case("?script")
+        || (trimmed.len() >= 8
+            && trimmed.as_bytes()[..7].eq_ignore_ascii_case(b"?script")
+            && matches!(trimmed.as_bytes()[7], b'/' | b'\\'));
+    if is_aegisub_marker(trimmed) && !is_script_marker {
+        return None;
+    }
+    let abs = match old_script_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(old) => resolve_project_path(old, trimmed),
+        None => trimmed.to_owned(),
+    };
+    let rebased = make_relative_to_script(new_script_dir.trim(), &abs);
+    (rebased != stored).then_some(rebased)
+}
+
+#[inline]
+fn is_rebasable_link_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case(keys::VIDEO_FILE)
+        || key.eq_ignore_ascii_case(keys::AUDIO_FILE)
+        || key.eq_ignore_ascii_case(keys::AUDIO_URI)
+        || key.eq_ignore_ascii_case(keys::TIMECODES_FILE)
+        || key.eq_ignore_ascii_case(keys::KEYFRAMES_FILE)
+}
+
 /// Rebases stored media paths (`video_file`, `audio_file`, `timecodes_file`, `keyframes_file`) in
 /// `links` when saving a script from `old_script_dir` (or unsaved `None`) into `new_script_dir`.
 ///
@@ -983,10 +1062,15 @@ pub fn rebase_project_links_for_save(
     old_script_dir: Option<&str>,
     new_script_dir: &str,
 ) {
-    if new_script_dir.trim().is_empty() {
+    let new_dir = new_script_dir.trim();
+    if new_dir.is_empty() {
         return;
     }
-    if old_script_dir.is_some_and(|old| old == new_script_dir) {
+    if old_script_dir
+        .map(str::trim)
+        .filter(|old| !old.is_empty())
+        .is_some_and(|old| same_script_dir(old, new_dir))
+    {
         return;
     }
     for slot in [
@@ -998,23 +1082,125 @@ pub fn rebase_project_links_for_save(
         let Some(stored) = slot.as_mut() else {
             continue;
         };
-        let trimmed = stored.trim();
-        if trimmed.is_empty() || is_windows_device_path(trimmed) || is_drive_relative(trimmed) {
-            continue;
+        if let Some(rebased) = rebase_single_link_value(stored, old_script_dir, new_dir) {
+            *stored = rebased;
         }
-        let is_script_marker = trimmed.eq_ignore_ascii_case("?script")
-            || (trimmed.len() >= 8
-                && trimmed.as_bytes()[..7].eq_ignore_ascii_case(b"?script")
-                && matches!(trimmed.as_bytes()[7], b'/' | b'\\'));
-        if is_aegisub_marker(trimmed) && !is_script_marker {
-            continue;
-        }
-        let abs = match old_script_dir {
-            Some(old) if !old.trim().is_empty() => resolve_project_path(old, trimmed),
-            _ => trimmed.to_owned(),
-        };
-        *stored = make_relative_to_script(new_script_dir, &abs);
     }
+}
+
+/// Rebases stored media paths in `links` when saving to `new_script_dir`, using
+/// `current_script_dir` when present or falling back to `origin_script_dir` (e.g. for an unsaved
+/// `Recovered.ass` recovery draft whose original folder is known).
+pub fn rebase_project_links_with_origin(
+    links: &mut ProjectLinks,
+    current_script_dir: Option<&str>,
+    origin_script_dir: Option<&str>,
+    new_script_dir: &str,
+) {
+    let effective_old_dir = current_script_dir
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| origin_script_dir.map(str::trim).filter(|s| !s.is_empty()));
+    rebase_project_links_for_save(links, effective_old_dir, new_script_dir);
+}
+
+/// Computes an out-of-place [`GarbageSectionPatch`] that rebases only sidecar media keys
+/// (`Video File`, `Audio File`, `Audio URI`, `Timecodes File`, `Keyframes File`) in an existing
+/// `[Aegisub Project Garbage]` section from `old_script_dir` (or origin dir) to
+/// `new_script_dir`.
+///
+/// Designed for `Save As` when `!save_ui_state_in_script`: existing UI-state keys and unknown keys
+/// remain untouched, no new `[Aegisub Project Garbage]` section is inserted if absent, and
+/// [`GarbageSectionPatch::Unchanged`] is returned whenever no sidecar entry changes.
+#[must_use]
+pub fn patch_rebased_project_links_for_save(
+    script: &ScriptFile,
+    old_script_dir: Option<&str>,
+    new_script_dir: &str,
+) -> GarbageSectionPatch {
+    let new_dir = new_script_dir.trim();
+    if new_dir.is_empty() {
+        return GarbageSectionPatch::Unchanged;
+    }
+    if old_script_dir
+        .map(str::trim)
+        .filter(|old| !old.is_empty())
+        .is_some_and(|old| same_script_dir(old, new_dir))
+    {
+        return GarbageSectionPatch::Unchanged;
+    }
+    let Some(index) = script
+        .sections
+        .iter()
+        .rposition(|s| matches!(s, Section::AegisubGarbage(_)))
+    else {
+        return GarbageSectionPatch::Unchanged;
+    };
+    let Some(Section::AegisubGarbage(orig)) = script.sections.get(index) else {
+        return GarbageSectionPatch::Unchanged;
+    };
+
+    let mut updated: Option<KeyValueSection> = None;
+    for (entry_idx, entry) in orig.entries.iter().enumerate() {
+        if let KeyValueEntry::KeyValue { key, value, .. } = entry
+            && is_rebasable_link_key(key)
+            && let Some(rebased) = rebase_single_link_value(value, old_script_dir, new_dir)
+        {
+            let sec = updated.get_or_insert_with(|| orig.clone());
+            if let Some(KeyValueEntry::KeyValue { value: dst, .. }) = sec.entries.get_mut(entry_idx)
+            {
+                *dst = rebased;
+            }
+        }
+    }
+
+    match updated {
+        Some(section) => GarbageSectionPatch::Replaced {
+            index,
+            section,
+            invalidate_line_endings: false,
+        },
+        None => GarbageSectionPatch::Unchanged,
+    }
+}
+
+/// In-place equivalent of [`patch_rebased_project_links_for_save`], useful for secondary
+/// subtitles saved into a new folder (`Save As`). Returns `true` if any sidecar link changed.
+pub fn rebase_script_project_links_for_save(
+    script: &mut ScriptFile,
+    old_script_dir: Option<&str>,
+    new_script_dir: &str,
+) -> bool {
+    let new_dir = new_script_dir.trim();
+    if new_dir.is_empty() {
+        return false;
+    }
+    if old_script_dir
+        .map(str::trim)
+        .filter(|old| !old.is_empty())
+        .is_some_and(|old| same_script_dir(old, new_dir))
+    {
+        return false;
+    }
+    let Some(Section::AegisubGarbage(sec)) = script
+        .sections
+        .iter_mut()
+        .rev()
+        .find(|s| matches!(s, Section::AegisubGarbage(_)))
+    else {
+        return false;
+    };
+    let mut changed = false;
+    for entry in &mut sec.entries {
+        if let KeyValueEntry::KeyValue { key, value, .. } = entry
+            && is_rebasable_link_key(key)
+            && let Some(rebased) = rebase_single_link_value(value, old_script_dir, new_dir)
+        {
+            *value = rebased;
+            changed = true;
+        }
+    }
+    changed
 }
 
 #[inline]
@@ -1237,9 +1423,26 @@ fn split_win_path(path: &str) -> Option<(PathRoot<'_>, SmallParts<'_>)> {
     Some((root, parts))
 }
 
+#[inline]
+fn split_script_dir(script_dir: &str) -> Option<(PathRoot<'_>, SmallParts<'_>)> {
+    let parsed = split_win_path(script_dir)?;
+    if matches!(parsed.0, PathRoot::Posix)
+        && let Some(unc) = split_forward_unc_path(script_dir)
+    {
+        return Some(unc);
+    }
+    Some(parsed)
+}
+
 fn split_forward_unc_path(path: &str) -> Option<(PathRoot<'_>, SmallParts<'_>)> {
     let rest = path.strip_prefix("//")?;
+    if rest.starts_with(['/', '\\']) {
+        return None;
+    }
     let (server, share, tail) = split_unc_root(rest)?;
+    if server.is_empty() || share.is_empty() || server == "." || server == "?" {
+        return None;
+    }
     let mut parts = SmallParts::new();
     for seg in tail.split(['\\', '/']) {
         apply_segment(&mut parts, seg);

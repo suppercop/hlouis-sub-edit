@@ -1,8 +1,12 @@
 use recovery::{
-    DiffLine, FaultMode, RecoveryDialogState, SessionSentinel, atomic_save_with_fsync,
-    cleanup_stale_temp_files, compute_line_diff, count_diff_lines, discard_all_entries,
-    format_unix_timestamp, list_recoverable_scripts, scan_recoverable_scripts,
-    show_recovery_dialog_with_warnings,
+    DiffLine, FALLBACK_RECOVERY_DIR_NAME, FaultMode, RecoveryDialogState, SessionSentinel,
+    atomic_save_with_fsync, cleanup_stale_temp_files, cleanup_stale_temp_files_in_dirs,
+    compute_line_diff, count_diff_lines, discard_all_entries, discard_all_entries_in_allowed_dirs,
+    discard_entry_in_allowed_dirs, fallback_recovery_dir, format_unix_timestamp,
+    list_recoverable_scripts, list_recoverable_scripts_in_dirs, scan_recoverable_scripts,
+    scan_recoverable_scripts_in_dirs, scan_recovery_dirs_single_pass,
+    show_recovery_dialog_with_warnings, write_recovery_with_fallback,
+    write_recovery_with_fallback_report,
 };
 use std::io::ErrorKind;
 use tempfile::tempdir;
@@ -407,6 +411,12 @@ fn w23_item_d_live_child_helper() {
     std::thread::sleep(std::time::Duration::from_secs(30));
 }
 
+fn assert_temp_presence(dir: &std::path::Path, names: &[String], expected: bool, reason: &str) {
+    for name in names {
+        assert_eq!(dir.join(name).exists(), expected, "{reason}: {name}");
+    }
+}
+
 #[test]
 fn w23_item_d_cleanup_stale_temp_files_verifies_dead_pid_and_strict_patterns() {
     let dir = tempdir().expect("isolated temp cleanup dir");
@@ -482,12 +492,9 @@ fn w23_item_d_cleanup_stale_temp_files_verifies_dead_pid_and_strict_patterns() {
         dead_temps.len(),
         "only confirmed-dead temp files matching known patterns must be removed"
     );
-    for name in &dead_temps {
-        assert!(!dir.path().join(name).exists(), "dead temp kept: {name}");
-    }
-    for name in live_self_temps.iter().chain(live_child_temps.iter()) {
-        assert!(dir.path().join(name).exists(), "live temp deleted: {name}");
-    }
+    assert_temp_presence(dir.path(), &dead_temps, false, "dead temp kept");
+    assert_temp_presence(dir.path(), &live_self_temps, true, "live temp deleted");
+    assert_temp_presence(dir.path(), &live_child_temps, true, "live child deleted");
     for name in unrelated {
         assert!(
             dir.path().join(name).exists(),
@@ -504,18 +511,124 @@ fn w23_item_d_cleanup_stale_temp_files_verifies_dead_pid_and_strict_patterns() {
     let cleaned_after_exit =
         cleanup_stale_temp_files(dir.path()).expect("cleanup after child terminated");
     assert_eq!(cleaned_after_exit, live_child_temps.len());
-    for name in &live_child_temps {
-        assert!(
-            !dir.path().join(name).exists(),
-            "terminated child temp not cleaned: {name}"
-        );
-    }
-    for name in &live_self_temps {
-        assert!(
-            dir.path().join(name).exists(),
-            "own live temp deleted: {name}"
-        );
-    }
+    assert_temp_presence(
+        dir.path(),
+        &live_child_temps,
+        false,
+        "terminated child temp not cleaned",
+    );
+    assert_temp_presence(dir.path(), &live_self_temps, true, "own live temp deleted");
     #[cfg(windows)]
     assert!(system_pid_temp.exists());
+}
+
+#[test]
+fn w23_item_i_fallback_recovery_dir_write_scan_and_allowed_discard() {
+    let fb_default = fallback_recovery_dir();
+    assert_eq!(
+        fb_default.file_name().and_then(|n| n.to_str()),
+        Some(FALLBACK_RECOVERY_DIR_NAME)
+    );
+    assert_eq!(fb_default.parent(), Some(std::env::temp_dir().as_path()));
+
+    let root = tempdir().expect("tmp root");
+    let primary_ok = root.path().join("primary_ok");
+    let primary_blocked = root.path().join("primary_blocked_file");
+    let fallback_dir = root.path().join("fallback_isolated");
+    let outside_dir = root.path().join("outside_temp");
+    std::fs::create_dir_all(&primary_ok).expect("mkdir primary_ok");
+    std::fs::write(&primary_blocked, b"blocking file").expect("write blocking file");
+    std::fs::create_dir_all(&fallback_dir).expect("mkdir fallback_dir");
+    std::fs::create_dir_all(&outside_dir).expect("mkdir outside_dir");
+
+    let valid_ass =
+        b"[Script Info]\nTitle: Synthetic\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Line1\n";
+
+    // Primary write succeeds without hitting fallback.
+    let ok_target = primary_ok.join("ok.AUTOSAVE.1700000000000-0001.ass");
+    let ok_outcome = write_recovery_with_fallback_report(&ok_target, &fallback_dir, valid_ass)
+        .expect("primary write succeeds");
+    assert!(!ok_outcome.used_fallback);
+    assert!(ok_outcome.primary_error.is_none());
+    assert_eq!(ok_outcome.path, ok_target);
+
+    // Blocked primary falls back atomically to fallback_dir.
+    let blocked_name = "crashed.p999999999-1-1700000000000-CRASH-RECOVERY.ass";
+    let blocked_target = primary_blocked.join(blocked_name);
+    let fb_path = write_recovery_with_fallback(&blocked_target, &fallback_dir, valid_ass)
+        .expect("fallback write succeeds");
+    assert_eq!(fb_path.parent(), Some(fallback_dir.as_path()));
+    assert_eq!(std::fs::read(&fb_path).expect("read fallback"), valid_ass);
+
+    // Blocked primary + blocked fallback must return explicit Err (never silent).
+    let blocked_fb = root.path().join("blocked_fb_file");
+    std::fs::write(&blocked_fb, b"block fb").expect("block fb");
+    assert!(write_recovery_with_fallback_report(&blocked_target, &blocked_fb, valid_ass).is_err());
+
+    // Add stale session sentinel to primary_ok and a valid snapshot to fallback_dir; scan across
+    // primary_blocked (broken) + primary_ok (with duplicate) + fallback_dir + non_existent.
+    std::fs::write(
+        primary_ok.join(".hlouis_session.p999999999.lock"),
+        b"pid=999999999\nstart_time=1\nts=1\n",
+    )
+    .expect("stale sentinel");
+    // Ordinary non-snapshot `.ass` and dotfiles must be pre-filtered (zero warnings, not offered).
+    std::fs::write(primary_ok.join("ordinary_notes.ass"), b"not a snapshot").expect("notes");
+    std::fs::write(fallback_dir.join(".hidden_tmp.ass"), b"dotfile").expect("dotfile");
+    let missing_dir = root.path().join("not_created_yet");
+
+    let scan = scan_recovery_dirs_single_pass([
+        primary_blocked.as_path(),
+        primary_ok.as_path(),
+        primary_ok.as_path(),
+        fallback_dir.as_path(),
+        missing_dir.as_path(),
+    ])
+    .expect("single-pass multi-dir scan survives broken primary");
+    assert!(scan.unclean_session_detected);
+    assert_eq!(scan.entries.len(), 2);
+    assert_eq!(scan.warnings.len(), 1);
+
+    let listed = list_recoverable_scripts_in_dirs([&primary_ok, &fallback_dir]).expect("list");
+    assert_eq!(listed.len(), 2);
+    let report =
+        scan_recoverable_scripts_in_dirs([&primary_blocked, &fallback_dir]).expect("scan report");
+    assert_eq!(report.entries.len(), 1);
+    assert_eq!(report.warnings.len(), 1);
+    assert!(scan_recovery_dirs_single_pass([&primary_blocked, &missing_dir]).is_err());
+
+    // Multi-dir temp cleanup cleans dead temp files in both primary_ok and fallback_dir.
+    std::fs::write(primary_ok.join(".p.ass.tmp-999999999-0"), b"dead").expect("p tmp");
+    std::fs::write(fallback_dir.join(".f.ass.tmp-999999999-1"), b"dead").expect("f tmp");
+    assert_eq!(
+        cleanup_stale_temp_files_in_dirs([&primary_ok, &fallback_dir, &primary_ok])
+            .expect("multi temp clean"),
+        2
+    );
+
+    // Safe discard: refuse deleting snapshots outside allowed_dirs (e.g., bare %TEMP%).
+    let outside_snap = outside_dir.join("outside.AUTOSAVE.1700000000000-0001.ass");
+    std::fs::write(&outside_snap, valid_ass).expect("outside snap");
+    let outside_entries = list_recoverable_scripts(&outside_dir).expect("outside list");
+    assert_eq!(outside_entries.len(), 1);
+
+    let allowed = [primary_ok.as_path(), fallback_dir.as_path()];
+    let denied = discard_entry_in_allowed_dirs(&outside_entries[0], &allowed)
+        .expect_err("must reject unowned dir outside allowed_dirs");
+    let recovery::RecoveryError::Io(err) = denied else {
+        panic!("expected PermissionDenied, got {denied:?}");
+    };
+    assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+    assert!(
+        outside_snap.exists(),
+        "outside snapshot must remain untouched"
+    );
+
+    let errs = discard_all_entries_in_allowed_dirs(&listed, &allowed);
+    assert!(
+        errs.is_empty(),
+        "expected allowed discards to succeed: {errs:?}"
+    );
+    assert!(!ok_target.exists());
+    assert!(!fb_path.exists());
 }
