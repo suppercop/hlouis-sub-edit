@@ -408,15 +408,12 @@ pub fn parse_crash_recovery_parts(
     if raw_stem.is_empty() {
         return None;
     }
-    // Both panic writers emit 0 when the clock precedes the Unix epoch.
-    // Keep that exact sentinel recoverable and let callers use the file mtime.
-    let ts_secs = if digits == "0" {
-        None
-    } else {
-        if digits.len() < 10 {
-            return None;
-        }
-        Some(decimal::<u64>(digits)? / 1_000)
+    // The panic writers use unpadded decimal. "0" is also their fallback for
+    // a pre-epoch clock; a short nonzero value can be a real crash snapshot.
+    let ts_secs = match digits {
+        "0" => None,
+        digits if digits.starts_with('0') => return None,
+        digits => Some(decimal::<u64>(digits)? / 1_000),
     };
     let (stem_key, instance_pid) = split_instance_tag(raw_stem)?;
     Some((raw_stem, stem_key, instance_pid, ts_secs))
@@ -427,6 +424,36 @@ pub fn parse_autosave_or_recovery_parts(
     file_name: &str,
 ) -> Option<(&str, &str, Option<u32>, Option<u64>)> {
     parse_autosave_parts(file_name).or_else(|| parse_crash_recovery_parts(file_name))
+}
+
+pub(super) struct SnapshotIdentity<'a> {
+    pub(super) raw: &'a str,
+    pub(super) base: &'a str,
+    pub(super) pid: Option<u32>,
+    pub(super) timestamp_secs: Option<u64>,
+    pub(super) recover_only: bool,
+}
+
+pub(super) fn snapshot_identity(name: &str) -> Option<SnapshotIdentity<'_>> {
+    let (parts, recover_only) = if let Some(parts) = parse_autosave_parts(name) {
+        (parts, false)
+    } else {
+        let parts = parse_crash_recovery_parts(name)?;
+        // Fewer than ten digits of epoch milliseconds means a suspect clock. A zero
+        // timestamp with a modern PID tag was also recover-only before CORE-13.
+        // Do not trust either clock enough to delete the only surviving copy.
+        let recover_only = parts.3.is_some_and(|secs| secs < 1_000_000)
+            || (parts.3.is_none() && parts.2.is_some());
+        (parts, recover_only)
+    };
+    let (raw, base, pid, timestamp_secs) = parts;
+    Some(SnapshotIdentity {
+        raw,
+        base,
+        pid,
+        timestamp_secs,
+        recover_only,
+    })
 }
 
 #[inline]
@@ -592,14 +619,6 @@ fn display_name_from_stem_key(stem_key: &str) -> String {
     }
 }
 
-/// Extracts `(stem_key, display_name, optional_filename_unix_secs)` from an autosave or crash
-/// recovery filename.
-fn parse_autosave_identity(file_name: &str) -> Option<(String, String, Option<u64>)> {
-    let (_, stem_key, _, ts_secs) = parse_autosave_or_recovery_parts(file_name)?;
-    let display_name = display_name_from_stem_key(stem_key);
-    Some((stem_key.to_owned(), display_name, ts_secs))
-}
-
 /// Lists all valid autosaves in `autosave_dir` grouped by document, newest document first and
 /// newest version first within each document group.
 ///
@@ -617,6 +636,7 @@ pub fn list_autosave_groups(autosave_dir: &Path) -> Result<Vec<AutosaveFileGroup
     let entries =
         fs::read_dir(autosave_dir).map_err(|e| classify_io_err(autosave_dir.to_path_buf(), e))?;
     let mut grouped: HashMap<String, (String, Vec<AutosaveVersionEntry>)> = HashMap::new();
+    let mut suspect_clock_locks = None;
 
     for entry in entries {
         let entry = entry.map_err(|e| classify_io_err(autosave_dir.to_path_buf(), e))?;
@@ -624,9 +644,22 @@ pub fn list_autosave_groups(autosave_dir: &Path) -> Result<Vec<AutosaveFileGroup
         let Some(name) = fname.to_str() else {
             continue;
         };
-        let Some((stem_key, display_name, filename_ts)) = parse_autosave_identity(name) else {
+        let Some(identity) = snapshot_identity(name) else {
             continue;
         };
+        if identity.recover_only && identity.pid.is_some() {
+            // Do not change ordinary Open Autosaved listings; only these
+            // suspect-clock, PID-tagged panic dumps need the crash owner gate.
+            if suspect_clock_locks.is_none() {
+                suspect_clock_locks = Some(crate::RecoveryLockIndex::scan(autosave_dir)?);
+            }
+            if suspect_clock_locks
+                .as_mut()
+                .is_some_and(|locks| !locks.may_offer_name(name, None))
+            {
+                continue;
+            }
+        }
         let path = entry.path();
         if !is_regular_entry(&entry, &path) {
             continue;
@@ -642,7 +675,7 @@ pub fn list_autosave_groups(autosave_dir: &Path) -> Result<Vec<AutosaveFileGroup
             .ok()
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map_or(0, |d| d.as_secs());
-        let timestamp_unix_secs = filename_ts.unwrap_or(mtime_secs);
+        let timestamp_unix_secs = identity.timestamp_secs.unwrap_or(mtime_secs);
         let version = AutosaveVersionEntry {
             path,
             timestamp_unix_secs,
@@ -650,8 +683,8 @@ pub fn list_autosave_groups(autosave_dir: &Path) -> Result<Vec<AutosaveFileGroup
             size_bytes: meta.len(),
         };
         grouped
-            .entry(stem_key)
-            .or_insert_with(|| (display_name, Vec::new()))
+            .entry(identity.base.to_owned())
+            .or_insert_with(|| (display_name_from_stem_key(identity.base), Vec::new()))
             .1
             .push(version);
     }
