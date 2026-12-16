@@ -1569,8 +1569,8 @@ impl UndoHistory {
 
     /// Returns whether a deferred empty batch carries an external byte reservation.
     ///
-    /// A normal empty command has only the size of EditCommand. The external marker
-    /// is an unallocated batch and records at least a HistoryEntry, plus the backing.
+    /// A normal empty command has only the size of `EditCommand`. The external marker
+    /// is an unallocated batch and records at least a `HistoryEntry`, plus the backing.
     #[doc(hidden)]
     #[must_use]
     #[cold]

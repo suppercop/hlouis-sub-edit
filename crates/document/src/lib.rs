@@ -3462,12 +3462,43 @@ mod sparse_backing_tests {
         );
         assert_eq!(doc.script().events().count(), 2);
 
-        doc.commit(
-            "ordinary empty batch",
-            EditCommand::Batch(Vec::new()),
-            CommitType::ORDER,
-        )
-        .expect("ordinary empty edit");
+        // The public commit path deliberately ignores empty batches.
+        let id = doc.commit_id;
+        let before = (
+            doc.desc_cursor,
+            doc.undo.undo_len(),
+            doc.undo.redo_len(),
+            doc.dirty,
+        );
+        assert_eq!(
+            doc.commit(
+                "ignored empty batch",
+                EditCommand::Batch(Vec::new()),
+                CommitType::ORDER,
+            )
+            .expect("empty commit"),
+            id
+        );
+        assert_eq!(
+            (
+                doc.desc_cursor,
+                doc.undo.undo_len(),
+                doc.undo.redo_len(),
+                doc.dirty,
+            ),
+            before
+        );
+
+        // Seed a plain empty history entry without the external reservation. This
+        // tests the deferred path independently of commit's no-op filter.
+        doc.undo
+            .execute(&mut doc.script, EditCommand::Batch(Vec::new()))
+            .expect("insert synthetic plain history entry");
+        doc.descs.push_back(DescEntry {
+            desc: UndoDescription::from_str_slice("ordinary empty batch"),
+            commit_type: CommitType::ORDER,
+        });
+        doc.desc_cursor = doc.descs.len();
         assert_eq!(
             doc.undo().expect("empty-batch undo").as_deref(),
             Some("ordinary empty batch")
