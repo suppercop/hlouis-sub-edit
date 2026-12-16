@@ -872,7 +872,7 @@ pub fn preprocess_script(
 fn find_style_ascii_ci(styles: &[&AssStyle], name: &str) -> Option<usize> {
     styles
         .iter()
-        .position(|st| st.name().eq_ignore_ascii_case(name))
+        .rposition(|st| st.name().eq_ignore_ascii_case(name))
 }
 
 #[inline]
@@ -880,7 +880,7 @@ fn find_furi_style_ascii_ci(styles: &[&AssStyle], base_name: &str) -> Option<usi
     let suffix = b"-furigana";
     let base_bytes = base_name.as_bytes();
     let target_len = base_bytes.len() + suffix.len();
-    styles.iter().position(|st| {
+    styles.iter().rposition(|st| {
         let s = st.name().as_bytes();
         s.len() == target_len
             && s[..base_bytes.len()].eq_ignore_ascii_case(base_bytes)

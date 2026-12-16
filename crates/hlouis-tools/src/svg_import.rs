@@ -1135,22 +1135,26 @@ pub fn import_svg_to_ass_events(
     }
 
     if cfg.merge_same_color {
-        let mut merged_order: Vec<PaintKey> = Vec::new();
-        let mut merged_paths: HashMap<PaintKey, String> = HashMap::new();
+        // Merge only adjacent shapes with identical PaintKey so interleaved colors keep painter z-order.
+        let mut events = Vec::with_capacity(shapes.len());
+        let mut current: Option<(PaintKey, String)> = None;
         for shape in shapes {
-            if let Some(existing) = merged_paths.get_mut(&shape.key) {
-                existing.push(' ');
-                existing.push_str(&shape.ass_path);
-            } else {
-                merged_order.push(shape.key);
-                merged_paths.insert(shape.key, shape.ass_path);
+            match current {
+                Some((key, ref mut path)) if key == shape.key => {
+                    path.push(' ');
+                    path.push_str(&shape.ass_path);
+                }
+                Some((prev_key, prev_path)) => {
+                    events.push(shape_to_event(prev_key, &prev_path, cfg));
+                    current = Some((shape.key, shape.ass_path));
+                }
+                None => {
+                    current = Some((shape.key, shape.ass_path));
+                }
             }
         }
-        let mut events = Vec::with_capacity(merged_order.len());
-        for key in merged_order {
-            if let Some(path) = merged_paths.remove(&key) {
-                events.push(shape_to_event(key, &path, cfg));
-            }
+        if let Some((key, path)) = current {
+            events.push(shape_to_event(key, &path, cfg));
         }
         Ok(events)
     } else {

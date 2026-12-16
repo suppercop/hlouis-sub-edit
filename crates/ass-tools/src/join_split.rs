@@ -14,7 +14,7 @@
 //!   - `PreserveTimes(byte_pos)`: splits at a UTF-8 char boundary in `Text`, keeping the original `start..end` on both halves.
 //!   - `AtTime(time)`: splits a line at `time` (when `start < time < end`) into `start..time` and `time..end` with the same text.
 
-use crate::karaoke::parse_karaoke_syllables;
+use crate::karaoke::{KaraokeSyllable, parse_karaoke_syllables};
 use crate::{ToolsError, skip_override_block_tracking_drawing};
 use ass_core::{AssEvent, AssTime, EditCommand, EventEntry, KaraokeKind, ScriptFile};
 use std::collections::BTreeSet;
@@ -483,6 +483,26 @@ fn split_by_hard_newline(ev: &AssEvent) -> Vec<(AssTime, AssTime, String)> {
     distribute_times_proportionally(ev.start(), ev.end(), texts)
 }
 
+fn format_syllable_split_text(leading_tags: &mut String, syl: KaraokeSyllable) -> String {
+    if !syl.has_inline_tags() && leading_tags.is_empty() && syl.tags.is_empty() {
+        return syl.text;
+    }
+    let mut t = String::with_capacity(
+        leading_tags.len() + syl.tags.len() + syl.text.len() + syl.inline_tags_byte_len(),
+    );
+    if !leading_tags.is_empty() {
+        t.push_str(leading_tags);
+        leading_tags.clear();
+    }
+    t.push_str(&syl.tags);
+    if syl.has_inline_tags() {
+        syl.write_text_into(&mut t);
+    } else {
+        t.push_str(&syl.text);
+    }
+    t
+}
+
 fn split_by_karaoke(ev: &AssEvent) -> Vec<(AssTime, AssTime, String)> {
     let syllables = parse_karaoke_syllables(ev.text());
     let has_karaoke = syllables.iter().any(|s| s.kind.is_some());
@@ -497,30 +517,11 @@ fn split_by_karaoke(ev: &AssEvent) -> Vec<(AssTime, AssTime, String)> {
             leading_tags = syl.tags;
             continue;
         }
-        let text = if syl.has_inline_tags() {
-            let mut t = String::with_capacity(
-                leading_tags.len() + syl.tags.len() + syl.text.len() + syl.inline_tags_byte_len(),
-            );
-            if !leading_tags.is_empty() {
-                t.push_str(&leading_tags);
-                leading_tags.clear();
-            }
-            t.push_str(&syl.tags);
-            syl.write_text_into(&mut t);
-            t
-        } else if leading_tags.is_empty() && syl.tags.is_empty() {
-            syl.text
-        } else {
-            let mut t = String::with_capacity(leading_tags.len() + syl.tags.len() + syl.text.len());
-            if !leading_tags.is_empty() {
-                t.push_str(&leading_tags);
-                leading_tags.clear();
-            }
-            t.push_str(&syl.tags);
-            t.push_str(&syl.text);
-            t
-        };
-        items.push((syl.kind, syl.duration_cs, text));
+        let kind = syl.kind;
+        let dur_cs = syl.duration_cs;
+        let has_content = !syl.text.is_empty() || syl.has_inline_tags();
+        let text = format_syllable_split_text(&mut leading_tags, syl);
+        items.push((kind, dur_cs, has_content, text));
     }
 
     if items.len() < 2 {
@@ -529,14 +530,30 @@ fn split_by_karaoke(ev: &AssEvent) -> Vec<(AssTime, AssTime, String)> {
 
     let mut out = Vec::with_capacity(items.len());
     let mut cursor = ev.start();
+    let mut carry_tags = String::new();
     let len = items.len();
     for i in 0..len {
         let kind = items[i].0;
         let dur_cs = items[i].1;
-        let text = std::mem::take(&mut items[i].2);
+        let has_content = items[i].2;
+        let mut text = std::mem::take(&mut items[i].3);
+        // An empty-text `\kt<N>` before another syllable (e.g. `{\an8}{\kt100\k20}a` or
+        // `{\b1\kt100\k20}b` or `{\kt100}{\kt150}b`) only repositions the cursor and carries
+        // its leading tags forward instead of emitting a phantom 0ms/empty row.
+        if kind == Some(KaraokeKind::Kt) && !has_content && i + 1 < len {
+            if !text.is_empty() {
+                carry_tags.push_str(&text);
+            }
+            cursor = ev.start().saturating_add_cs(dur_cs).min(ev.end());
+            continue;
+        }
+        if !carry_tags.is_empty() {
+            carry_tags.push_str(&text);
+            text = std::mem::take(&mut carry_tags);
+        }
         if kind == Some(KaraokeKind::Kt) {
             let s = ev.start().saturating_add_cs(dur_cs).min(ev.end());
-            if let Some(&(next_kind, next_dur, _)) = items.get(i + 1) {
+            if let Some(&(next_kind, next_dur, _, _)) = items.get(i + 1) {
                 if next_kind == Some(KaraokeKind::Kt) {
                     let e = ev.start().saturating_add_cs(next_dur).min(ev.end()).max(s);
                     out.push((s, e, text));
@@ -560,6 +577,9 @@ fn split_by_karaoke(ev: &AssEvent) -> Vec<(AssTime, AssTime, String)> {
             out.push((s, e, text));
             cursor = e;
         }
+    }
+    if out.len() < 2 {
+        return Vec::new();
     }
     out
 }

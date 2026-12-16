@@ -52,11 +52,18 @@ fn strip_outer_parens(s: &str) -> &str {
         .map_or(t, str::trim)
 }
 
+#[inline]
+fn scale_factor(scale: u8) -> f32 {
+    f32::from(1u16 << u32::from(scale.saturating_sub(1).min(7)))
+}
+
 fn parse_clip_args(raw_args: &str, default_scale: u8) -> Option<ExtractedClip> {
     let inner = strip_outer_parens(raw_args);
     if inner.is_empty() {
         return None;
     }
+    let target_scale = default_scale.clamp(1, 8);
+    let factor = scale_factor(target_scale);
 
     // Check vector form: optional `scale, m ...` or direct `m ...`
     if let Some((scale_str, rest)) = inner.split_once(',') {
@@ -75,9 +82,15 @@ fn parse_clip_args(raw_args: &str, default_scale: u8) -> Option<ExtractedClip> {
         .first()
         .is_some_and(u8::is_ascii_alphabetic)
     {
+        // Unscaled vector clips default to ASS drawing scale 1; scale up when exporting `\p<N>`.
+        let drawing_cmds = if target_scale > 1 {
+            transform_drawing_commands(inner, factor, 0.0, 0.0)
+        } else {
+            inner.to_owned()
+        };
         return Some(ExtractedClip {
-            scale: default_scale.clamp(1, 8),
-            drawing_cmds: inner.to_owned(),
+            scale: target_scale,
+            drawing_cmds,
         });
     }
 
@@ -87,7 +100,7 @@ fn parse_clip_args(raw_args: &str, default_scale: u8) -> Option<ExtractedClip> {
     let mut rem = inner;
     while count < 4 {
         let (val, rest) = parse_leading_f32(rem)?;
-        nums[count] = val;
+        nums[count] = val * factor;
         count += 1;
         rem = rest;
     }
@@ -109,7 +122,7 @@ fn parse_clip_args(raw_args: &str, default_scale: u8) -> Option<ExtractedClip> {
     path.push(' ');
     write_f32_compact(&mut path, nums[3]);
     Some(ExtractedClip {
-        scale: default_scale.clamp(1, 8),
+        scale: target_scale,
         drawing_cmds: path,
     })
 }
@@ -150,7 +163,7 @@ fn build_shape_text(clip: &ExtractedClip, cfg: &ClipShapeConfig) -> String {
     out
 }
 
-fn shift_drawing_commands(cmds: &str, dx: f32, dy: f32) -> String {
+fn transform_drawing_commands(cmds: &str, scale_mult: f32, dx: f32, dy: f32) -> String {
     let mut out = String::with_capacity(cmds.len() + 16);
     let mut rem = cmds.trim();
     let mut expecting_x = true;
@@ -170,12 +183,16 @@ fn shift_drawing_commands(cmds: &str, dx: f32, dy: f32) -> String {
             continue;
         }
         if let Some((num, rest)) = parse_leading_f32(rem) {
-            let shifted = if expecting_x { num + dx } else { num + dy };
+            let transformed = if expecting_x {
+                num * scale_mult + dx
+            } else {
+                num * scale_mult + dy
+            };
             expecting_x = !expecting_x;
             if !out.is_empty() {
                 out.push(' ');
             }
-            write_f32_compact(&mut out, shifted);
+            write_f32_compact(&mut out, transformed);
             rem = rest;
         } else {
             break;
@@ -246,8 +263,8 @@ fn extract_drawing_shape(text: &str) -> Option<(u8, String)> {
     if trimmed.is_empty() {
         return None;
     }
-    let factor = f32::from(1u16 << u32::from(scale.saturating_sub(1).min(7)));
-    let shifted = shift_drawing_commands(trimmed, pos_x * factor, pos_y * factor);
+    let factor = scale_factor(scale);
+    let shifted = transform_drawing_commands(trimmed, 1.0, pos_x * factor, pos_y * factor);
     if shifted.is_empty() {
         None
     } else {
@@ -325,60 +342,69 @@ fn apply_shape_to_clip(
     rows: &[usize],
     cfg: &ClipShapeConfig,
 ) -> Option<(EditCommand, usize)> {
-    let mut shape_rows = Vec::new();
+    let mut shape_rows: Vec<(usize, u8, String)> = Vec::new();
     let mut non_shape_rows = Vec::new();
-    let mut first_shape: Option<(u8, String)> = None;
 
     for &idx in rows {
         let Some(ev) = sec.get_event(idx) else {
             continue;
         };
-        if let Some(shape) = extract_drawing_shape(ev.text()) {
-            if first_shape.is_none() {
-                first_shape = Some(shape);
-            }
-            shape_rows.push(idx);
+        if let Some((scale, drawing_cmds)) = extract_drawing_shape(ev.text()) {
+            shape_rows.push((idx, scale, drawing_cmds));
         } else {
             non_shape_rows.push(idx);
         }
     }
 
-    let (scale, drawing_cmds) = first_shape?;
-    let clip_tag = format_clip_tag(scale, &drawing_cmds, cfg.invert_clip);
+    if shape_rows.is_empty() {
+        return None;
+    }
+
     let mut cmds = Vec::new();
-
-    let targets = if non_shape_rows.is_empty() {
-        &shape_rows
-    } else {
-        &non_shape_rows
-    };
-
-    for &idx in targets {
-        let Some(ev) = sec.get_event(idx) else {
-            continue;
-        };
-        let before = ev.text();
-        let after = if non_shape_rows.is_empty() {
+    if non_shape_rows.is_empty() {
+        // When only drawing rows are selected, convert each row with its own drawing path.
+        for (idx, scale, drawing_cmds) in shape_rows {
+            let Some(ev) = sec.get_event(idx) else {
+                continue;
+            };
+            let before = ev.text();
+            let clip_tag = format_clip_tag(scale, &drawing_cmds, cfg.invert_clip);
             let pfx_len = if before.as_bytes().starts_with(b"{=") {
                 ass_core::extradata::event_extradata_prefix_len(before)
             } else {
                 0
             };
-            if pfx_len > 0 {
+            let after = if pfx_len > 0 {
                 format!("{}{{{clip_tag}}}", &before[..pfx_len])
             } else {
                 format!("{{{clip_tag}}}")
+            };
+            if after != before {
+                cmds.push(EditCommand::ModifyEventText {
+                    index: idx,
+                    before: before.to_owned(),
+                    after,
+                });
             }
-        } else {
+        }
+    } else {
+        // Explicit donor drawing + non-drawing target rows: apply the first drawing's clip to targets.
+        let (_, scale, ref drawing_cmds) = shape_rows[0];
+        let clip_tag = format_clip_tag(scale, drawing_cmds, cfg.invert_clip);
+        for idx in non_shape_rows {
+            let Some(ev) = sec.get_event(idx) else {
+                continue;
+            };
+            let before = ev.text();
             let cleaned = strip_matching_tags(before, |t| t == "clip" || t == "iclip");
-            inject_leading_tags(&cleaned, &clip_tag)
-        };
-        if after != before {
-            cmds.push(EditCommand::ModifyEventText {
-                index: idx,
-                before: before.to_owned(),
-                after,
-            });
+            let after = inject_leading_tags(&cleaned, &clip_tag);
+            if after != before {
+                cmds.push(EditCommand::ModifyEventText {
+                    index: idx,
+                    before: before.to_owned(),
+                    after,
+                });
+            }
         }
     }
 
