@@ -903,7 +903,11 @@ fn windows_save_key(dest: &Path) -> u64 {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let mut path = canonical_destination(parent);
+    windows_save_key_in_parent(dest, canonical_destination(parent), leaf)
+}
+
+#[cfg(windows)]
+fn windows_save_key_in_parent(dest: &Path, mut path: PathBuf, leaf: &std::ffi::OsStr) -> u64 {
     // An existing DOS short name may alias a long filename. Never accept a name relocated
     // to the deletion directory, even when the destination contains a tilde.
     if leaf.as_encoded_bytes().contains(&b'~')
@@ -925,6 +929,23 @@ fn windows_save_key(dest: &Path) -> u64 {
     }
 }
 
+// Match the established Windows save-lock identity without adding it to persisted
+// autosave names. Paths that name different replaceable directory entries stay distinct.
+#[must_use]
+pub fn same_save_destination(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        windows_save_key(left) == windows_save_key(right)
+    }
+    #[cfg(not(windows))]
+    {
+        canonical_path_hash(left) == canonical_path_hash(right)
+    }
+}
+
 fn save_lock_path(dir: &Path, dest: &Path) -> PathBuf {
     #[cfg(windows)]
     let key = windows_save_key(dest);
@@ -933,8 +954,8 @@ fn save_lock_path(dir: &Path, dest: &Path) -> PathBuf {
     dir.join(format!("{key:016x}.save.lock"))
 }
 
-/// Exclusive per-destination save lock held during `save_as` and automatically unlocked & cleaned up
-/// on drop (`<hash16>.save.lock` inside `autosave_dir`).
+/// Exclusive write lock for one normalized destination. The kind of lock determines which
+/// directory holds the marker and how the owning handle releases it.
 pub struct SaveLockGuard {
     #[cfg_attr(
         windows,
@@ -1066,6 +1087,75 @@ impl SaveLockOpenRetry {
 }
 
 impl SaveLockGuard {
+    /// Reserve a manual Save/Save As/Export destination beside that file, independent of
+    /// the profile's autosave configuration. Only the handle that created the adjacent marker
+    /// may delete it; an existing ordinary file or foreign marker is never opened for deletion.
+    ///
+    /// # Errors
+    /// Returns an I/O error if the destination directory cannot be resolved or the marker
+    /// cannot be securely created. A slot held by another saver returns Ok(None).
+    pub fn try_acquire_destination(dest: &Path) -> Result<Option<Self>, AutosaveError> {
+        let Some(leaf) = dest.file_name() else {
+            return Err(classify_io_err(
+                dest.to_path_buf(),
+                std::io::Error::new(ErrorKind::InvalidInput, "save destination has no file name"),
+            ));
+        };
+        let parent = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let canonical_parent = match fs::canonicalize(parent) {
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                fs::create_dir_all(parent)
+                    .map_err(|err| classify_io_err(parent.to_path_buf(), err))?;
+                fs::canonicalize(parent)
+            }
+            result => result,
+        }
+        .map_err(|err| classify_io_err(parent.to_path_buf(), err))?;
+        #[cfg(windows)]
+        let key = windows_save_key_in_parent(dest, canonical_parent.clone(), leaf);
+        #[cfg(not(windows))]
+        let key = hash_path(&canonical_parent.join(leaf).to_string_lossy());
+        let path = canonical_parent.join(format!("{key:016x}.save.lock"));
+
+        let mut options = fs::OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OPEN_REPARSE_POINT,
+            };
+            options
+                .share_mode(0)
+                .custom_flags(FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        match options.open(&path) {
+            Ok(file) => Ok(Some(Self {
+                file,
+                #[cfg(not(windows))]
+                path,
+            })),
+            Err(err)
+                if err.kind() == ErrorKind::AlreadyExists || is_windows_lock_contention(&err) =>
+            {
+                Ok(None)
+            }
+            // Windows sometimes reports ERROR_ACCESS_DENIED against a delete-pending slot.
+            // Do not touch that slot. A definite permission failure is still reported as I/O.
+            Err(err)
+                if cfg!(windows)
+                    && err.kind() == ErrorKind::PermissionDenied
+                    && fs::symlink_metadata(&path).is_ok() =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(classify_io_err(path, err)),
+        }
+    }
+
     /// Attempts to acquire the non-blocking exclusive `.save.lock` file for `dest` inside
     /// `autosave_dir`. Returns `Ok(None)` when another active saver holds the lock.
     ///

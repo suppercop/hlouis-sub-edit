@@ -1,0 +1,378 @@
+//! CORE-01: manual save/export use one canonical destination lock regardless of autosave settings.
+#![forbid(unsafe_code)]
+
+use app_core::{AppError, EditorApp, file_menu::save_subtitle_any_format};
+use ass_core::{AssEvent, AssTime, ScriptFile};
+use autosave::SaveLockGuard;
+use i18n_catalog::{Catalog, Locale};
+use std::{fs, path::Path};
+use ui_dialogs_extra::{ExportAutomationFilterEntry, ExportDialogState, ExportFilterRunners};
+
+fn script() -> ScriptFile {
+    let mut script = ScriptFile::new_default();
+    script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(100),
+            "CORE-01 fixture",
+        ));
+    script
+}
+
+fn editor(autosave_dir: &Path) -> EditorApp {
+    let mut app = EditorApp::new_without_demo_media(script());
+    app.shell.settings.paths.autosave_dir = autosave_dir.to_string_lossy().into_owned();
+    app.apply_settings_to_shell();
+    app
+}
+
+#[test]
+fn w23_core01_manual_save_independent_of_unusable_autosave_directory() {
+    let temp = tempfile::tempdir().expect("CORE-01 fixture");
+    let dir = temp.path();
+    let output = dir.join("manual.ass");
+    let broken = dir.join("autosave-is-not-a-directory");
+    fs::write(&broken, b"do not change").expect("block autosave directory");
+    let mut app = editor(&broken);
+
+    app.save_as(&output)
+        .expect("Save As must succeed independent of autosave");
+    app.shell
+        .doc
+        .amend_text(0, "test edit", "saved manually")
+        .expect("edit named document");
+    app.save().expect("named manual Save must still work");
+
+    assert!(
+        fs::read_to_string(output)
+            .expect("saved script")
+            .contains("saved manually")
+    );
+    assert_eq!(
+        fs::read(broken).expect("blocked autosave path unchanged"),
+        b"do not change"
+    );
+}
+
+#[test]
+fn w23_core01_manual_save_as_and_export_contend_on_canonical_destination() {
+    let temp = tempfile::tempdir().expect("CORE-01 fixture");
+    let dir = temp.path();
+    let dest = dir.join("Episode.ass");
+    fs::write(&dest, b"previous bytes").expect("destination");
+    #[cfg(windows)]
+    let alias = dir.join(".").join("EPISODE.ASS");
+    #[cfg(not(windows))]
+    let alias = dir.join(".").join("Episode.ass");
+    let guard = SaveLockGuard::try_acquire(dir, &dest)
+        .expect("destination lock must open")
+        .expect("first saver owns the destination lock through publication");
+
+    let mut other = editor(&dir.join("other-profile").join("autosave"));
+    let save = other.save_as(&alias);
+    let catalog = Catalog::for_locale(Locale::En);
+    let export = ExportDialogState::default().execute_export(&script(), &alias, None, &catalog);
+    let bytes = fs::read(&dest).expect("original");
+    let busy = catalog.get("save-document-busy").expect("busy localized");
+    let save_err =
+        save.expect_err("Save As in another profile must not write while destination lock is held");
+    let export_err =
+        export.expect_err("Export must share the same lock, rather than writing around Save As");
+    assert!(save_err.to_string().contains(busy), "{save_err}");
+    assert!(export_err.contains(busy), "{export_err}");
+    assert_eq!(bytes, b"previous bytes");
+
+    drop(guard);
+    other.save_as(&alias).expect("lock is reusable");
+    assert!(
+        fs::read_to_string(dest)
+            .expect("saved bytes")
+            .contains("CORE-01 fixture")
+    );
+}
+
+#[test]
+fn w23_core01_non_ass_write_error_is_localized_as_manual_save() {
+    let temp = tempfile::tempdir().expect("CORE-01 fixture");
+    let dir = temp.path();
+    let dest = dir.join("blocked.srt");
+    fs::create_dir(&dest).expect("directory cannot be overwritten by a subtitle");
+    for (locale, wording) in [
+        (Locale::En, "failed to write"),
+        (Locale::Vi, "không thể ghi tệp"),
+    ] {
+        let mut app = editor(&dir.join("autosave"));
+        app.shell.set_locale(locale);
+        let err = save_subtitle_any_format(&mut app, &dest, "UTF-8")
+            .expect_err("manual Save As cannot write a directory");
+        assert!(matches!(&err, AppError::Document(_)), "{err}");
+        let reason = err.to_string();
+        assert!(
+            reason.contains(wording) && reason.contains("blocked.srt"),
+            "{reason}"
+        );
+        assert!(!reason.contains("autosave error"), "{reason}");
+    }
+    assert!(dest.is_dir());
+}
+
+#[test]
+fn w23_core01_export_rechecks_target_after_filters_even_if_size_and_mtime_are_unchanged() {
+    let temp = tempfile::tempdir().expect("CORE-01 fixture");
+    let dest = temp.path().join("episode.ass");
+    fs::write(&dest, b"version A").expect("initial destination");
+    let modified = fs::metadata(&dest)
+        .expect("initial metadata")
+        .modified()
+        .expect("mtime");
+    let mut performed = false;
+    let mut replace = |id: &str, _script: &mut ScriptFile| -> Result<(), String> {
+        assert_eq!(id, "core01-ordinary-filter");
+        fs::write(&dest, b"version B").expect("second writer while export is preparing");
+        let handle = fs::OpenOptions::new()
+            .write(true)
+            .open(&dest)
+            .expect("open target");
+        handle.set_modified(modified).expect("set original mtime");
+        performed = true;
+        Ok(())
+    };
+    let mut state = ExportDialogState::default();
+    state.automation_filters.push(ExportAutomationFilterEntry {
+        id: "core01-ordinary-filter".to_owned(),
+        name: "ordinary filter".to_owned(),
+        description: String::new(),
+        priority: 1,
+        enabled: true,
+    });
+    let catalog = Catalog::for_locale(Locale::En);
+    let result = state.execute_export_with_runners(
+        &script(),
+        &dest,
+        None,
+        &catalog,
+        ExportFilterRunners {
+            run_automation_filter: Some(&mut replace),
+            ..Default::default()
+        },
+    );
+    assert!(performed, "the ordinary editing callback ran");
+    let err =
+        result.expect_err("Export must not write over bytes changed while filters were running");
+    let changed = catalog
+        .get("save-document-changed")
+        .expect("changed localized");
+    assert!(err.contains(changed), "{err}");
+    assert_eq!(
+        fs::read(dest).expect("concurrent edit preserved"),
+        b"version B"
+    );
+}
+
+#[test]
+fn w23_core01_second_save_as_and_direct_export_share_the_destination_guard() {
+    let temp = tempfile::tempdir().expect("CORE-01 fixture");
+    let dir = temp.path();
+    let source = dir.join("second-source.ass");
+    let dest = dir.join("out.ass");
+    fs::write(&source, ass_core::serialize_ass_bytes(&script())).expect("second source");
+    fs::write(&dest, b"previous version").expect("destination");
+    let mut app = editor(&dir.join("independent-profile").join("autosave"));
+    app.open_second_subtitle(&source).expect("open Second");
+    app.set_second_subtitle_mode(second_sub::SecondSubMode::Editable);
+
+    let guard = SaveLockGuard::try_acquire(dir, &dest)
+        .expect("first lock open")
+        .expect("held");
+    let second = app.save_second_subtitle_as(&dest);
+    let export = ui_dialogs_extra::export_script_to_path(
+        &script(),
+        &ui_dialogs_extra::ExportOptions::default(),
+        &dest,
+    );
+    assert!(
+        second.is_err() && export.is_err(),
+        "Second Save As={second:?}, Export={export:?}"
+    );
+    assert_eq!(
+        fs::read(&dest).expect("previous version untouched"),
+        b"previous version"
+    );
+    drop(guard);
+
+    app.save_second_subtitle_as(&dest)
+        .expect("Second can intentionally overwrite after release");
+    assert!(
+        fs::read_to_string(dest)
+            .expect("saved Second")
+            .contains("CORE-01 fixture")
+    );
+}
+
+#[test]
+fn w23_core01_window_process_with_separate_profile_cannot_bypass_the_guard() {
+    let temp = tempfile::tempdir().expect("CORE-01 fixture");
+    let dir = temp.path();
+    let dest = dir.join("Episode.ass");
+    fs::write(&dest, ass_core::serialize_ass_bytes(&script())).expect("original document");
+    let original = fs::read(&dest).expect("original bytes");
+    let first = SaveLockGuard::try_acquire(dir, &dest)
+        .expect("first test window locks destination")
+        .expect("lock is uncontested");
+
+    let test_binary = std::env::current_exe().expect("this test executable");
+    let child = std::process::Command::new(test_binary)
+        .arg("--exact")
+        .arg("w23_core01_guarded_process_child_fixture")
+        .arg("--nocapture")
+        .env("HLOUIS_CORE01_CHILD_FIXTURE", dir)
+        .env("APPDATA", dir.join("child-profile").join("roaming"))
+        .env("LOCALAPPDATA", dir.join("child-profile").join("local"))
+        .env("TEMP", dir)
+        .env("TMP", dir)
+        .output()
+        .expect("run another process while the first guard is held");
+    assert!(
+        child.status.success(),
+        "child could not establish contention: stdout={}\nstderr={}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
+    );
+    assert_eq!(fs::read(&dest).expect("first version untouched"), original);
+    drop(first);
+
+    let mut winner = editor(&dir.join("winner-profile"));
+    let mut stale = editor(&dir.join("stale-profile"));
+    for app in [&mut winner, &mut stale] {
+        app.open_file(&dest).expect("load the same initial bytes");
+        app.flush_pending_post_open();
+    }
+    winner
+        .shell
+        .doc
+        .amend_text(0, "winner", "first editor's bytes")
+        .expect("edit");
+    stale
+        .shell
+        .doc
+        .amend_text(0, "stale", "second editor's draft")
+        .expect("edit");
+    winner
+        .save()
+        .expect("first editor writes after lock releases");
+    let published = fs::read(&dest).expect("published bytes");
+    let failure = stale
+        .save()
+        .expect_err("stale loaded document must not overwrite");
+    let changed = stale
+        .shell
+        .catalog
+        .get("save-document-changed")
+        .expect("localized stale message");
+    assert!(failure.to_string().contains(changed), "{failure}");
+    assert_eq!(fs::read(&dest).expect("first write survives"), published);
+    assert!(stale.shell.doc.is_dirty());
+}
+
+#[test]
+fn w23_core01_guarded_process_child_fixture() {
+    let Some(root) = std::env::var_os("HLOUIS_CORE01_CHILD_FIXTURE") else {
+        // Parent test starts this fixture in a second OS process.
+        return;
+    };
+    let root = std::path::PathBuf::from(root);
+    let source = root.join("Episode.ass");
+    let alias = root.join(".").join(if cfg!(windows) {
+        "EPISODE.ASS"
+    } else {
+        "Episode.ass"
+    });
+    let mut app = editor(&root.join("child-profile").join("autosave"));
+    app.open_file(&source)
+        .expect("child opens the original while write is reserved");
+    app.flush_pending_post_open();
+    app.shell
+        .doc
+        .amend_text(0, "child draft", "must survive contention")
+        .expect("edit");
+    let failure = app
+        .save_as(&alias)
+        .expect_err("live first writer must block this second process");
+    let busy = app
+        .shell
+        .catalog
+        .get("save-document-busy")
+        .expect("busy localized");
+    assert!(failure.to_string().contains(busy), "{failure}");
+    assert!(app.shell.doc.is_dirty());
+}
+
+#[test]
+fn w23_core01_ordinary_preexisting_lock_slot_is_not_deleted_or_bypassed() {
+    let fixture = tempfile::tempdir().expect("isolated fixture");
+    let root = fixture.path();
+    let dest = root.join("subtitle.ass");
+    fs::write(&dest, b"destination bytes").expect("original");
+    let probe = SaveLockGuard::try_acquire(root, &dest)
+        .expect("find the reserved slot under a fake directory")
+        .expect("uncontested probe");
+    let marker = fs::read_dir(root)
+        .expect("probe directory")
+        .map(|entry| entry.expect("path").path())
+        .find(|path| {
+            path.file_name()
+                .is_some_and(|n| n.to_string_lossy().ends_with(".save.lock"))
+        })
+        .expect("the existing lock uses a hashed slot");
+    drop(probe);
+    fs::write(&marker, b"ordinary file that must survive").expect("decoy in the slot");
+
+    let mut app = editor(&root.join("independent-profile").join("autosave"));
+    app.shell
+        .doc
+        .amend_text(0, "dirty", "must not claim an occupied slot")
+        .expect("edit");
+    let result = app.save_as(&dest);
+    let existing = fs::read(&marker).expect("the ordinary file still exists");
+    assert_eq!(existing, b"ordinary file that must survive");
+    assert!(
+        result.is_err(),
+        "cannot publish without owning the destination lock"
+    );
+    assert_eq!(
+        fs::read(&dest).expect("protected destination"),
+        b"destination bytes"
+    );
+    assert!(app.shell.doc.is_dirty());
+}
+
+#[test]
+fn w23_core01_new_and_named_save_do_not_depend_on_a_non_directory_ancestor() {
+    let fixture = tempfile::tempdir().expect("isolated fixture");
+    let root = fixture.path();
+    let obstacle = root.join("ordinary");
+    fs::write(&obstacle, b"leave this file intact").expect("unusable ancestor");
+    let dest = root.join("out").join("new.ass");
+    let mut app = editor(&obstacle.join("nonexistent").join("autosaves"));
+    app.shell
+        .doc
+        .amend_text(0, "dirty", "manual Save As succeeds")
+        .expect("edit");
+    app.save_as(&dest)
+        .expect("outputs are independent of autosave path creation");
+    app.shell
+        .doc
+        .amend_text(0, "dirty", "named Save succeeds")
+        .expect("edit");
+    app.save().expect("named Save is independent of autosave");
+    assert!(
+        fs::read_to_string(&dest)
+            .expect("saved cue")
+            .contains("named Save succeeds")
+    );
+    assert_eq!(
+        fs::read(&obstacle).expect("obstacle original"),
+        b"leave this file intact"
+    );
+}

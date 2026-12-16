@@ -6,6 +6,8 @@ use ass_core::{
     AssEvent, AssTime, EventEntry, EventKind, EventsSection, KeyValueEntry, KeyValueSection,
     ScriptFile, Section, StyleEntry,
 };
+use autosave::SaveLockGuard;
+use document::DiskStamp;
 use egui::{
     Align, Color32, CornerRadius, Galley, Key, Modifiers, Role, ScrollArea, Sense, Shape,
     TextStyle, Ui, Vec2, WidgetInfo, epaint::RectShape,
@@ -1467,6 +1469,8 @@ pub fn export_script_to_path_with_timecodes_and_encoding(
     dest: &Path,
     encoding: &str,
 ) -> Result<ExportSummary, String> {
+    let expected_dest = DiskStamp::capture_for_overwrite(dest)
+        .map_err(|err| export_file_error(dest, &err.to_string(), None))?;
     let (transformed, summary) = try_build_exported_script_with_timecodes(script, opts, timecodes)?;
     let bytes = serialize_bytes_in_format(
         &transformed,
@@ -1474,7 +1478,7 @@ pub fn export_script_to_path_with_timecodes_and_encoding(
         opts.framerate.output_fps,
         encoding,
     )?;
-    crate::write_bytes_atomic(dest, &bytes)?;
+    write_export_under_lock(dest, &bytes, expected_dest.as_ref(), None)?;
     Ok(summary)
 }
 
@@ -1513,6 +1517,7 @@ pub const EXPORT_MICRODVD_FPS_CHOICES: [(&str, Option<f64>); 12] = [
 #[derive(Debug, Clone)]
 pub struct PendingMicroDvdExport {
     pub dest: PathBuf,
+    expected_dest: Option<DiskStamp>,
     pub transformed: ScriptFile,
     pub summary: ExportSummary,
     pub encoding_label: String,
@@ -1708,6 +1713,7 @@ impl ExportDialogState {
         catalog: &Catalog,
         mut runners: ExportFilterRunners<'_>,
     ) -> Result<ExportSummary, String> {
+        let expected_dest = observe_export_destination(&mut self.status_message, dest, catalog)?;
         let fmt = format_from_path(dest, self.options.format);
         self.options.format = fmt;
         self.sync_pipeline_order();
@@ -1749,6 +1755,7 @@ impl ExportDialogState {
                 fps,
                 encoding_label: &self.text_encoding,
                 dest,
+                expected_dest: expected_dest.as_ref(),
             },
             catalog,
         )?;
@@ -1792,12 +1799,76 @@ fn format_from_path(path: &Path, fallback: ExportFormat) -> ExportFormat {
     }
 }
 
+fn localized_export_error(catalog: Option<&Catalog>, key: &str, fallback: &str) -> String {
+    catalog
+        .and_then(|c| c.get(key))
+        .unwrap_or(fallback)
+        .to_owned()
+}
+
+fn export_file_error(dest: &Path, detail: &str, catalog: Option<&Catalog>) -> String {
+    let path = dest.display().to_string();
+    let mut msg = String::new();
+    if !catalog.is_some_and(|c| {
+        c.format_into(
+            "err-write-file",
+            &[("path", &path), ("error", detail)],
+            &mut msg,
+        )
+    }) {
+        msg = format!("failed to write {path}: {detail}");
+    }
+    msg
+}
+
+fn observe_export_destination(
+    status: &mut Option<String>,
+    dest: &Path,
+    catalog: &Catalog,
+) -> Result<Option<DiskStamp>, String> {
+    DiskStamp::capture_for_overwrite(dest).map_err(|err| {
+        let msg = export_file_error(dest, &err.to_string(), Some(catalog));
+        *status = Some(msg.clone());
+        msg
+    })
+}
+
+fn write_export_under_lock(
+    dest: &Path,
+    bytes: &[u8],
+    expected: Option<&DiskStamp>,
+    catalog: Option<&Catalog>,
+) -> Result<(), String> {
+    let Some(_guard) = SaveLockGuard::try_acquire_destination(dest)
+        .map_err(|err| export_file_error(dest, &err.to_string(), catalog))?
+    else {
+        return Err(localized_export_error(
+            catalog,
+            "save-document-busy",
+            "Another window is saving this file. Try again in a moment.",
+        ));
+    };
+    // The lock is never held while evaluating export filters or waiting for the FPS picker.
+    // Compare the picker-time version or absence and keep the lock through publication.
+    if !DiskStamp::matches_overwrite_path(expected, dest)
+        .map_err(|err| export_file_error(dest, &err.to_string(), catalog))?
+    {
+        return Err(localized_export_error(
+            catalog,
+            "save-document-changed",
+            "This file changed on disk. Choose a different file to preserve both versions.",
+        ));
+    }
+    crate::write_bytes_atomic(dest, bytes).map_err(|err| export_file_error(dest, &err, catalog))
+}
+
 #[derive(Clone, Copy)]
 struct ExportWriteTarget<'a> {
     fmt: ExportFormat,
     fps: f64,
     encoding_label: &'a str,
     dest: &'a Path,
+    expected_dest: Option<&'a DiskStamp>,
 }
 
 fn write_exported_bytes_result(
@@ -1808,44 +1879,38 @@ fn write_exported_bytes_result(
     catalog: &Catalog,
 ) -> Result<ExportDialogAction, String> {
     match serialize_bytes_in_format(transformed, target.fmt, target.fps, target.encoding_label) {
-        Ok(bytes) => match crate::write_bytes_atomic(target.dest, &bytes) {
-            Ok(()) => {
-                let disp = target.dest.display().to_string();
-                let lines_str = output_events.to_string();
-                let mut msg = String::new();
-                if !catalog.format_into(
-                    "status-exported-lines",
-                    &[("lines", &lines_str), ("path", &disp)],
-                    &mut msg,
-                ) {
-                    msg = format!("Exported {output_events} line(s) to {disp}");
+        Ok(bytes) => {
+            match write_export_under_lock(target.dest, &bytes, target.expected_dest, Some(catalog))
+            {
+                Ok(()) => {
+                    let disp = target.dest.display().to_string();
+                    let lines_str = output_events.to_string();
+                    let mut msg = String::new();
+                    if !catalog.format_into(
+                        "status-exported-lines",
+                        &[("lines", &lines_str), ("path", &disp)],
+                        &mut msg,
+                    ) {
+                        msg = format!("Exported {output_events} line(s) to {disp}");
+                    }
+                    if target.fmt == ExportFormat::WebVtt
+                        && !resolve_export_encoding_label(target.encoding_label)
+                            .eq_ignore_ascii_case("UTF-8")
+                    {
+                        msg.push_str(" (WebVTT: UTF-8)");
+                    }
+                    *status_message = Some(msg);
+                    Ok(ExportDialogAction::Exported {
+                        path_display: disp,
+                        lines: output_events,
+                    })
                 }
-                if target.fmt == ExportFormat::WebVtt
-                    && !resolve_export_encoding_label(target.encoding_label)
-                        .eq_ignore_ascii_case("UTF-8")
-                {
-                    msg.push_str(" (WebVTT: UTF-8)");
+                Err(err) => {
+                    *status_message = Some(err.clone());
+                    Err(err)
                 }
-                *status_message = Some(msg);
-                Ok(ExportDialogAction::Exported {
-                    path_display: disp,
-                    lines: output_events,
-                })
             }
-            Err(err_str) => {
-                let disp = target.dest.display().to_string();
-                let mut msg = String::new();
-                if !catalog.format_into(
-                    "err-write-file",
-                    &[("path", &disp), ("error", &err_str)],
-                    &mut msg,
-                ) {
-                    msg = format!("failed to write {disp}: {err_str}");
-                }
-                *status_message = Some(msg.clone());
-                Err(msg)
-            }
-        },
+        }
         Err(err) => {
             *status_message = Some(err.clone());
             Err(err)
@@ -1901,6 +1966,7 @@ pub fn confirm_pending_microdvd_export(
             fps: chosen_fps,
             encoding_label: &pending.encoding_label,
             dest: &pending.dest,
+            expected_dest: pending.expected_dest.as_ref(),
         },
         catalog,
     )
@@ -1916,6 +1982,10 @@ pub fn complete_export_to_path(
     runners: &mut ExportFilterRunners<'_>,
     dest: PathBuf,
 ) -> ExportDialogAction {
+    let Ok(expected_dest) = observe_export_destination(&mut state.status_message, &dest, catalog)
+    else {
+        return ExportDialogAction::None;
+    };
     let fmt = format_from_path(&dest, state.options.format);
     state.options.format = fmt;
     state.sync_pipeline_order();
@@ -1934,6 +2004,7 @@ pub fn complete_export_to_path(
                 let default_fps_idx = if timecodes.is_some() { 0 } else { 2 };
                 state.pending_microdvd = Some(PendingMicroDvdExport {
                     dest,
+                    expected_dest,
                     transformed,
                     summary,
                     encoding_label: state.text_encoding.clone(),
@@ -1950,6 +2021,7 @@ pub fn complete_export_to_path(
                     fps: state.options.framerate.output_fps,
                     encoding_label: &state.text_encoding,
                     dest: &dest,
+                    expected_dest: expected_dest.as_ref(),
                 },
                 catalog,
             )
@@ -3693,6 +3765,7 @@ ScriptType: v4.00+
                 fmt: ExportFormat::WebVtt,
                 fps: 25.0,
                 encoding_label: "Windows-1252",
+                expected_dest: None,
             };
             write_exported_bytes_result(
                 &mut status,
@@ -3805,6 +3878,7 @@ ScriptType: v4.00+
         };
         init_state.pending_microdvd = Some(PendingMicroDvdExport {
             dest: tmp.clone(),
+            expected_dest: None,
             transformed: script.clone(),
             summary: ExportSummary {
                 output_events: 1,
@@ -4014,6 +4088,59 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{\\k50}ha{\\k50}lo{\\k5
     }
 
     #[test]
+    fn w23_core01_pending_microdvd_export_preserves_changed_destination() {
+        let fixture = tempfile::tempdir().expect("export fixture");
+        let dest = fixture.path().join("episode.sub");
+        fs::write(&dest, b"version A").expect("initial destination");
+        let modified = fs::metadata(&dest)
+            .expect("metadata")
+            .modified()
+            .expect("mtime");
+        let catalog = Catalog::for_locale(Locale::En);
+        let mut state = ExportDialogState::default();
+        let mut script = ScriptFile::new_default();
+        script
+            .ensure_events_section_mut()
+            .push_event(AssEvent::dialogue(
+                AssTime::ZERO,
+                AssTime::from_cs(100),
+                "Export line",
+            ));
+        assert_eq!(
+            complete_export_to_path(
+                &mut state,
+                &script,
+                None,
+                &catalog,
+                &mut ExportFilterRunners::default(),
+                dest.clone()
+            ),
+            ExportDialogAction::None
+        );
+        assert!(state.pending_microdvd.is_some());
+
+        fs::write(&dest, b"version B").expect("another writer while FPS dialog is open");
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&dest)
+            .expect("open target")
+            .set_modified(modified)
+            .expect("same mtime");
+        assert_eq!(
+            confirm_pending_microdvd_export(&mut state, None, &catalog),
+            ExportDialogAction::None
+        );
+        assert_eq!(fs::read(&dest).expect("new version survives"), b"version B");
+        assert!(
+            state
+                .status_message
+                .as_deref()
+                .expect("localized conflict")
+                .contains(catalog.get("save-document-changed").expect("changed line"))
+        );
+    }
+
+    #[test]
     fn microdvd_modal_tab_to_cancel_and_enter_cancels_instead_of_confirming() {
         use egui::{Key, Vec2};
         use egui_kittest::Harness;
@@ -4034,6 +4161,7 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{\\k50}ha{\\k50}lo{\\k5
             try_build_exported_script_with_timecodes(&script, &opts, None).expect("build export");
         st.pending_microdvd = Some(PendingMicroDvdExport {
             dest: std::path::PathBuf::from("out.sub"),
+            expected_dest: None,
             transformed,
             summary,
             encoding_label: "UTF-8".to_owned(),

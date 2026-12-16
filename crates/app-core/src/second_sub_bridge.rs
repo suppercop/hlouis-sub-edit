@@ -1252,7 +1252,7 @@ impl EditorApp {
         encoding_override: Option<(&str, bool)>,
     ) -> Result<(), AppError> {
         self.commit_pending_editbox_time_if_needed();
-        let (_save_guard, path_changed) = self.lock_save_destination(dest, true)?;
+        let mut save_lock = self.lock_save_destination(dest, true)?;
         let mut autobackup_err: Option<String> = None;
         if self.shell.applied_settings().autosave.backup_enabled
             && std::fs::symlink_metadata(dest).is_ok_and(|m| m.is_file())
@@ -1293,6 +1293,7 @@ impl EditorApp {
                     let snap = sec.doc.snapshot_script_with_pending_amend();
                     ass_core::serialize_ass(&snap)
                 });
+                self.pending_save_destination = save_lock.observation.take();
                 let message = self.open_lossy_encoding_prompt(
                     dialogs_model::LossyEncodingTarget::Second,
                     dest,
@@ -1301,8 +1302,10 @@ impl EditorApp {
                 );
                 return Err(AppError::UnmappableEncoding { encoding, message });
             }
-            return Err(AppError::Document(e.to_string()));
+            return Err(self.manual_save_error(dest, &e));
         }
+        let path_changed = save_lock.path_changed;
+        drop(save_lock);
         self.finish_second_sub_save(path_changed);
         let dest_s = dest.display().to_string();
         let saved_msg = self.fmt_msg(

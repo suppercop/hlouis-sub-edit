@@ -6756,6 +6756,7 @@ fn w17b_cycle_tags_three_icons_locale_status_and_autosave_cooldown() {
     assert_eq!(shell.settings.interface.hide_overrides_mode, 1);
     // Ensure ToolbarContextFlags does not force an active highlight on CycleTags in Simplify mode.
     let flags = ToolbarContextFlags {
+        can_save: false,
         can_undo: false,
         can_redo: false,
         has_video: false,
@@ -6827,6 +6828,7 @@ fn w18_toolbar_undo_redo_mirrors_second_sub_and_screenshot_buttons_exist() {
     assert!(menus_src.contains("MenuIcon::LanguageVietnamese"));
 
     let flags = ToolbarContextFlags {
+        can_save: false,
         can_undo: true,
         can_redo: false,
         has_video: false,
@@ -8129,6 +8131,7 @@ fn w22_ycbcr_check_without_video_reports_no_video_and_opens_no_prompt() {
 
     // Toolbar JumpTo matches Video -> Jump to... enabled state.
     let no_vid_flags = ToolbarContextFlags {
+        can_save: false,
         can_undo: false,
         can_redo: false,
         has_video: false,
@@ -8497,5 +8500,73 @@ fn f12_unique_attach_preserves_multiple_imported_graphics_sections() {
             ("second.png", b"two"),
             ("third.png", b"three"),
         ],
+    );
+}
+
+#[test]
+fn w23_core01_toolbar_save_matches_file_menu_when_clean_and_dirty() {
+    use std::{cell::RefCell, path::Path, rc::Rc};
+
+    let mut shell = make_w14_test_shell(1);
+    shell.hosted_by_app_core = true;
+    shell.set_locale(Locale::En);
+    let shell = Rc::new(RefCell::new(shell));
+    let view = Rc::clone(&shell);
+    let mut inited = false;
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut shell = view.borrow_mut();
+            if !inited {
+                shell.theme.install_fonts(ui.ctx());
+                inited = true;
+            }
+            shell.show(ui, None, None, &ZeroClock);
+        });
+    let label = "Save subtitles (Ctrl+S)";
+    for named in [false, true] {
+        if named {
+            shell.borrow_mut().doc.mark_saved_at_with_bom(
+                Path::new("synthetic-core01.ass"),
+                "UTF-8",
+                false,
+                None,
+            );
+        }
+        // Assert the next access-tree state without waiting for the theme spring to stop.
+        harness.run_steps(2);
+        assert!(
+            !shell.borrow().can_save_subtitles(),
+            "File menu disables clean Save"
+        );
+        assert!(
+            harness
+                .get_by_role_and_label(egui::accesskit::Role::Button, label)
+                .accesskit_node()
+                .is_disabled(),
+            "Toolbar Save must also be disabled on a clean document (named={named})"
+        );
+    }
+    shell
+        .borrow_mut()
+        .doc
+        .amend_text(0, "synthetic edit", "CORE-01 dirty")
+        .expect("edit");
+    harness.run_steps(2);
+    assert!(
+        shell.borrow().can_save_subtitles(),
+        "File menu enables dirty Save"
+    );
+    let button = harness.get_by_role_and_label(egui::accesskit::Role::Button, label);
+    assert!(!button.accesskit_node().is_disabled());
+    button.click();
+    harness.run_steps(2);
+    assert!(
+        shell
+            .borrow()
+            .pending_commands
+            .iter()
+            .any(|id| id == "subtitle/save")
     );
 }

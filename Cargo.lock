@@ -5265,6 +5265,7 @@ dependencies = [
  "ass-core",
  "autosave",
  "criterion",
+ "document",
  "edit-ops",
  "egui",
  "egui_kittest",
