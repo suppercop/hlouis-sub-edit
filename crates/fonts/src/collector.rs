@@ -55,6 +55,32 @@ pub struct CollectorLogEntry {
     pub message: String,
 }
 
+/// Filesystem operation attempted before a collector I/O error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CollectorIoOperation {
+    Read,
+    Write,
+    /// Streaming a copy can fail on either the source read or the destination write.
+    Copy,
+}
+
+impl CollectorIoOperation {
+    fn message_key(self) -> &'static str {
+        match self {
+            Self::Read => "dlg-fonts-io-read",
+            Self::Write => "dlg-fonts-io-write",
+            Self::Copy => "dlg-fonts-io-copy",
+        }
+    }
+
+    fn permission_key(self) -> &'static str {
+        match self {
+            Self::Read => "dlg-fonts-io-permission-read",
+            Self::Write => "dlg-fonts-io-permission-write",
+            Self::Copy => "dlg-fonts-io-permission-access",
+        }
+    }
+}
 /// Typed errors returned by [`run_fonts_collector`].
 #[derive(Debug, Error)]
 pub enum FontsCollectorError {
@@ -70,6 +96,7 @@ pub enum FontsCollectorError {
     ZipLimitExceeded { entry: String },
     #[error("I/O error on {path}: {source}")]
     Io {
+        operation: CollectorIoOperation,
         path: PathBuf,
         #[source]
         source: std::io::Error,
@@ -78,6 +105,50 @@ pub enum FontsCollectorError {
     Cancelled,
 }
 
+impl FontsCollectorError {
+    /// Formats a collector error for display, keeping the original path and OS detail.
+    #[must_use]
+    pub fn localized_message(&self, vi: bool) -> String {
+        use std::io::ErrorKind;
+
+        let Self::Io {
+            operation,
+            path,
+            source,
+        } = self
+        else {
+            return self.to_string();
+        };
+        let catalog = collector_catalog(vi);
+        let reason_key = match source.kind() {
+            ErrorKind::PermissionDenied => operation.permission_key(),
+            ErrorKind::NotFound => "dlg-fonts-io-not-found",
+            ErrorKind::AlreadyExists => "dlg-fonts-io-already-exists",
+            ErrorKind::StorageFull => "dlg-fonts-io-storage-full",
+            ErrorKind::ReadOnlyFilesystem => "dlg-fonts-io-read-only",
+            _ => "dlg-fonts-io-other",
+        };
+        let Some(reason) = catalog.get(reason_key) else {
+            return self.to_string();
+        };
+        let path = path.to_string_lossy();
+        let detail = source.to_string();
+        let mut message = String::new();
+        if catalog.format_into(
+            operation.message_key(),
+            &[
+                ("path", path.as_ref()),
+                ("reason", reason),
+                ("detail", &detail),
+            ],
+            &mut message,
+        ) {
+            message
+        } else {
+            self.to_string()
+        }
+    }
+}
 #[inline]
 fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
     cancel.is_some_and(|c| c.load(Ordering::Relaxed))
@@ -354,6 +425,7 @@ fn create_atomic_temp_file(
     tag: &str,
 ) -> Result<(File, TempFileGuard), FontsCollectorError> {
     fs::create_dir_all(dir).map_err(|source| FontsCollectorError::Io {
+        operation: CollectorIoOperation::Write,
         path: dir.to_path_buf(),
         source,
     })?;
@@ -377,6 +449,7 @@ fn create_atomic_temp_file(
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(source) => {
                 return Err(FontsCollectorError::Io {
+                    operation: CollectorIoOperation::Write,
                     path: candidate,
                     source,
                 });
@@ -384,6 +457,7 @@ fn create_atomic_temp_file(
         }
     }
     Err(FontsCollectorError::Io {
+        operation: CollectorIoOperation::Write,
         path: dir.to_path_buf(),
         source: std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
@@ -503,6 +577,7 @@ fn copy_file_atomic(src: &Path, target: &Path, dest_dir: &Path) -> Result<(), Fo
         return Ok(());
     }
     let mut reader = File::open(src).map_err(|source| FontsCollectorError::Io {
+        operation: CollectorIoOperation::Read,
         path: src.to_path_buf(),
         source,
     })?;
@@ -511,10 +586,12 @@ fn copy_file_atomic(src: &Path, target: &Path, dest_dir: &Path) -> Result<(), Fo
     {
         let mut writer = BufWriter::with_capacity(64 * 1024, tmp_file);
         std::io::copy(&mut reader, &mut writer).map_err(|source| FontsCollectorError::Io {
+            operation: CollectorIoOperation::Copy,
             path: tmp_path.clone(),
             source,
         })?;
         writer.flush().map_err(|source| FontsCollectorError::Io {
+            operation: CollectorIoOperation::Write,
             path: tmp_path.clone(),
             source,
         })?;
@@ -522,12 +599,14 @@ fn copy_file_atomic(src: &Path, target: &Path, dest_dir: &Path) -> Result<(), Fo
             .get_ref()
             .sync_all()
             .map_err(|source| FontsCollectorError::Io {
+                operation: CollectorIoOperation::Write,
                 path: tmp_path.clone(),
                 source,
             })?;
     }
     drop(reader);
     fs::rename(&tmp_path, target).map_err(|source| FontsCollectorError::Io {
+        operation: CollectorIoOperation::Write,
         path: target.to_path_buf(),
         source,
     })?;
@@ -546,6 +625,7 @@ fn copy_font_files_to_dir(
         return Err(FontsCollectorError::Cancelled);
     }
     fs::create_dir_all(dest_dir).map_err(|source| FontsCollectorError::Io {
+        operation: CollectorIoOperation::Write,
         path: dest_dir.to_path_buf(),
         source,
     })?;
@@ -620,6 +700,7 @@ fn symlink_font_files_to_dir(
         return Err(FontsCollectorError::Cancelled);
     }
     fs::create_dir_all(dest_dir).map_err(|source| FontsCollectorError::Io {
+        operation: CollectorIoOperation::Write,
         path: dest_dir.to_path_buf(),
         source,
     })?;
@@ -769,6 +850,7 @@ fn stream_zip_store_entry(
     const UTF8_FLAG: u16 = 0x0800;
 
     let io_tmp = |source| FontsCollectorError::Io {
+        operation: CollectorIoOperation::Write,
         path: state.tmp_path.to_path_buf(),
         source,
     };
@@ -800,6 +882,7 @@ fn stream_zip_store_entry(
         })?;
 
     let mut reader = File::open(src).map_err(|source| FontsCollectorError::Io {
+        operation: CollectorIoOperation::Read,
         path: src.to_path_buf(),
         source,
     })?;
@@ -812,6 +895,7 @@ fn stream_zip_store_entry(
         let n = reader
             .read(state.chunk_buf)
             .map_err(|source| FontsCollectorError::Io {
+                operation: CollectorIoOperation::Read,
                 path: src.to_path_buf(),
                 source,
             })?;
@@ -895,6 +979,7 @@ fn append_zip_central_directory_entry(
 
 fn create_zip_stage(parent: &Path) -> Result<NamedTempFile, FontsCollectorError> {
     let parent_error = |source| FontsCollectorError::Io {
+        operation: CollectorIoOperation::Write,
         path: parent.to_path_buf(),
         source,
     };
@@ -922,6 +1007,7 @@ fn publish_staged_zip(
     use std::io::ErrorKind;
 
     let invalid_path = || FontsCollectorError::Io {
+        operation: CollectorIoOperation::Write,
         path: requested.to_path_buf(),
         source: ErrorKind::InvalidInput.into(),
     };
@@ -965,6 +1051,7 @@ fn publish_staged_zip(
             }
             Err(failure) => {
                 return Err(FontsCollectorError::Io {
+                    operation: CollectorIoOperation::Write,
                     path: archive,
                     source: failure.error,
                 });
@@ -1025,6 +1112,7 @@ fn write_store_zip_streaming(
     writer
         .write_all(&central_dir)
         .map_err(|source| FontsCollectorError::Io {
+            operation: CollectorIoOperation::Write,
             path: tmp_path.to_path_buf(),
             source,
         })?;
@@ -1038,10 +1126,12 @@ fn write_store_zip_streaming(
     writer
         .write_all(&eocd)
         .map_err(|source| FontsCollectorError::Io {
+            operation: CollectorIoOperation::Write,
             path: tmp_path.to_path_buf(),
             source,
         })?;
     writer.flush().map_err(|source| FontsCollectorError::Io {
+        operation: CollectorIoOperation::Write,
         path: tmp_path.to_path_buf(),
         source,
     })?;
@@ -1049,6 +1139,7 @@ fn write_store_zip_streaming(
         .get_ref()
         .sync_all()
         .map_err(|source| FontsCollectorError::Io {
+            operation: CollectorIoOperation::Write,
             path: tmp_path.to_path_buf(),
             source,
         })?;
@@ -1082,8 +1173,11 @@ fn read_font_entries(
         if is_cancelled(cancel) {
             return Err(FontsCollectorError::Cancelled);
         }
-        let bytes =
-            fs::read(&src).map_err(|source| FontsCollectorError::Io { path: src, source })?;
+        let bytes = fs::read(&src).map_err(|source| FontsCollectorError::Io {
+            operation: CollectorIoOperation::Read,
+            path: src,
+            source,
+        })?;
         entries.push((name, bytes));
     }
     Ok(entries)
@@ -1434,6 +1528,118 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Hello {\\fnRoboto\\b1}Tiếng 
     }
 
     #[test]
+    fn ass05_g7_localizes_io_kinds_and_keeps_os_detail_once() {
+        use std::io::{Error, ErrorKind};
+
+        let path = PathBuf::from("Thư mục").join("Phông.zip");
+        let detail = "OS fixture detail (code 77)";
+        let cases = [
+            (
+                CollectorIoOperation::Write,
+                ErrorKind::PermissionDenied,
+                "Cannot write to",
+                "Không ghi được",
+                "write permission denied",
+                "không có quyền ghi",
+            ),
+            (
+                CollectorIoOperation::Read,
+                ErrorKind::PermissionDenied,
+                "Cannot read",
+                "Không đọc được",
+                "read permission denied",
+                "không có quyền đọc",
+            ),
+            (
+                CollectorIoOperation::Copy,
+                ErrorKind::PermissionDenied,
+                "Cannot copy the font to",
+                "Không chép được phông tới",
+                "access denied",
+                "không có quyền truy cập",
+            ),
+            (
+                CollectorIoOperation::Read,
+                ErrorKind::NotFound,
+                "Cannot read",
+                "Không đọc được",
+                "the file or folder was not found",
+                "không tìm thấy tệp hoặc thư mục",
+            ),
+            (
+                CollectorIoOperation::Write,
+                ErrorKind::AlreadyExists,
+                "Cannot write to",
+                "Không ghi được",
+                "the file or folder already exists",
+                "tệp hoặc thư mục đã tồn tại",
+            ),
+            (
+                CollectorIoOperation::Write,
+                ErrorKind::StorageFull,
+                "Cannot write to",
+                "Không ghi được",
+                "there is no free storage space",
+                "không còn dung lượng lưu trữ",
+            ),
+            (
+                CollectorIoOperation::Write,
+                ErrorKind::ReadOnlyFilesystem,
+                "Cannot write to",
+                "Không ghi được",
+                "the file system is read-only",
+                "hệ thống tệp chỉ cho phép đọc",
+            ),
+            (
+                CollectorIoOperation::Read,
+                ErrorKind::InvalidData,
+                "Cannot read",
+                "Không đọc được",
+                "a file operation failed",
+                "đã xảy ra lỗi thao tác tệp",
+            ),
+        ];
+        for (operation, kind, en_action, vi_action, en_reason, vi_reason) in cases {
+            let err = FontsCollectorError::Io {
+                operation,
+                path: path.clone(),
+                source: Error::new(kind, detail),
+            };
+            for (vi, action, reason) in
+                [(false, en_action, en_reason), (true, vi_action, vi_reason)]
+            {
+                assert_eq!(
+                    err.localized_message(vi),
+                    format!("{action} '{}': {reason}. ({detail})", path.display())
+                );
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ass05_g7_keeps_windows_access_denied_source() {
+        let path = PathBuf::from("Thư mục").join("fonts.zip");
+        let source = std::io::Error::from_raw_os_error(5);
+        let detail = source.to_string();
+        let err = FontsCollectorError::Io {
+            operation: CollectorIoOperation::Write,
+            path: path.clone(),
+            source,
+        };
+        assert_eq!(
+            err.localized_message(true),
+            format!(
+                "Không ghi được '{}': không có quyền ghi. ({detail})",
+                path.display()
+            )
+        );
+        let cause = std::error::Error::source(&err)
+            .and_then(|source| source.downcast_ref::<std::io::Error>())
+            .expect("original I/O cause");
+        assert_eq!(cause.raw_os_error(), Some(5));
+    }
+    #[test]
     fn collector_zip_keeps_existing_archive_and_reports_the_new_name() {
         let base = temp_collector_dir("zip_existing_name");
         let archive_dir = base.join("archives");
@@ -1581,7 +1787,7 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Hello {\\fnRoboto\\b1}Tiếng 
             None,
         );
         assert!(
-            matches!(result, Err(FontsCollectorError::Io { path, source })
+            matches!(result, Err(FontsCollectorError::Io { path, source, .. })
             if path == missing && source.kind() == std::io::ErrorKind::NotFound)
         );
         assert_eq!(

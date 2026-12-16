@@ -1354,7 +1354,7 @@ fn run_standard_fonts_collect<P: CoreFontProvider + FontFileProvider>(
                 cancelled: true,
             });
         }
-        Err(err) => return Err(err.to_string()),
+        Err(err) => return Err(err.localized_message(is_vi)),
     };
     let out_dir = match mode {
         FontsCollectorMode::CopyToFolder | FontsCollectorMode::SymlinkToFolder => {
@@ -2213,6 +2213,87 @@ mod tests {
         }
     }
 
+    #[test]
+    fn ass05_g7_missing_font_is_localized_in_notice_and_collector_log() {
+        struct MissingFontFile(PathBuf);
+
+        impl fonts::FontProvider for MissingFontFile {
+            fn has_font(&self, _spec: &fonts::FontSpec) -> bool {
+                true
+            }
+
+            fn missing_glyphs(
+                &self,
+                _spec: &fonts::FontSpec,
+                _glyphs: &BTreeSet<char>,
+            ) -> Vec<char> {
+                Vec::new()
+            }
+        }
+
+        impl FontFileProvider for MissingFontFile {
+            fn font_files(&self, _spec: &fonts::FontSpec) -> Vec<PathBuf> {
+                vec![self.0.clone()]
+            }
+        }
+
+        let fixture = tempdir().expect("isolated fake collector paths");
+        let missing = fixture.path().join("Phông không có.ttf");
+        let detail = fs::read(&missing).expect_err("fake font is missing");
+        let provider = MissingFontFile(missing.clone());
+        let mut script = ScriptFile::new_default();
+        script
+            .ensure_events_section_mut()
+            .set_entries(vec![ass_core::EventEntry::Event(AssEvent::dialogue(
+                AssTime::from_cs(0),
+                AssTime::from_cs(100),
+                "Fake collector fixture".to_owned(),
+            ))]);
+        let path = missing.display();
+        let zip = fixture.path().join("fonts.zip");
+        for vi in [true, false] {
+            let expected = if vi {
+                format!("Không đọc được '{path}': không tìm thấy tệp hoặc thư mục. ({detail})")
+            } else {
+                format!("Cannot read '{path}': the file or folder was not found. ({detail})")
+            };
+            for (mode, dest) in [
+                (FontsCollectorMode::CopyToFolder, Some(fixture.path())),
+                (FontsCollectorMode::CopyToZip, Some(zip.as_path())),
+                (FontsCollectorMode::AttachToSubtitles, None),
+            ] {
+                let Err(message) =
+                    run_standard_fonts_collect(mode, &script, &provider, dest, None, vi, None)
+                else {
+                    panic!("missing font must fail for {mode:?}");
+                };
+                let mut app = EditorApp::new_without_demo_media(script.clone());
+                let (_progress, progress_rx) = mpsc::channel();
+                let (done, done_rx) = mpsc::channel();
+                app.transport.fonts_collect_job = Some(FontsCollectJob {
+                    doc_instance_id: app.shell.doc.instance_id(),
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    progress_rx,
+                    done_rx,
+                });
+                done.send(Err(message)).expect("forward worker result");
+                poll_fonts_collector(&mut app);
+                assert_eq!(app.notice.as_deref(), Some(expected.as_str()), "{mode:?}");
+                let log = &app.shell.fonts_check.log_lines;
+                assert_eq!(log.len(), 1);
+                assert_eq!(log[0].text, expected);
+                assert!(log[0].is_error);
+                assert!(!zip.exists(), "missing input cannot publish the ZIP");
+            }
+        }
+        assert_eq!(
+            fs::read_dir(fixture.path())
+                .expect("list fake output")
+                .count(),
+            0,
+            "failed collection leaves no staged file"
+        );
+    }
     #[test]
     fn f12_fonts_collector_defers_duplicate_before_document_write() {
         let mut script = ass_core::ScriptFile::new_default();
