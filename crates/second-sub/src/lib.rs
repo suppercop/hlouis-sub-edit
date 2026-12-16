@@ -171,6 +171,17 @@ pub fn open_from_path_with_metadata(
     let format = detect_format(path)
         .ok_or_else(|| SecondSubError::UnsupportedFormat(path.display().to_string()))?;
     let (bytes, stamp) = DiskStamp::read(path)?;
+    if matches!(
+        format,
+        SecondSubFormat::Ssa | SecondSubFormat::Srt | SecondSubFormat::WebVtt
+    ) && subtitle_formats::is_invalid_binary_subtitle(&bytes)
+    {
+        return Err(SecondSubError::Format(
+            subtitle_formats::SubtitleFormatError::ParseError(
+                "binary file cannot be loaded as text subtitles".to_owned(),
+            ),
+        ));
+    }
 
     let (script, warnings, encoding, has_bom, parse_warnings) = match format {
         SecondSubFormat::Ass => {

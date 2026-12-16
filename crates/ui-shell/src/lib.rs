@@ -913,6 +913,9 @@ impl AppShell {
         }
         let text_focus = TextInputFocus::from_flags(in_text, in_editbox);
         for &(mods, key) in pressed {
+            if self.any_modal_open() {
+                break;
+            }
             let Some(chord) = ui_preferences::hotkeys_editor::egui_key_to_chord(key, mods) else {
                 continue;
             };
@@ -967,6 +970,9 @@ impl AppShell {
                     ctx.input_mut(|i| {
                         let _ = i.consume_key(mods, key);
                     });
+                }
+                if self.would_duplicate_modal_picker_command(&owned) {
+                    continue;
                 }
                 self.execute_command(&owned);
             }
@@ -2953,9 +2959,17 @@ impl AppShell {
                 self.second_sub_ui.style_editor_targets_second = false;
                 self.dialogs.open = Some(ActiveDialog::StyleManager);
             }
-            "subtitle/properties" => self.open_properties_dialog(),
-            "tool/fonts_collector" => self.open_fonts_collector_dialog(),
+            "subtitle/properties" => {
+                self.flush_editbox_before_dialog();
+                self.open_properties_dialog();
+            }
+            "tool/fonts_collector" => {
+                self.flush_editbox_before_dialog();
+                self.open_fonts_collector_dialog();
+            }
             "subtitle/attachment" | "subtitle/attachments" => {
+                self.flush_editbox_before_dialog();
+                self.attachments_dialog.clear_status();
                 self.dialogs.open = Some(ActiveDialog::Attachments);
             }
             "subtitle/spellcheck" => {
@@ -2969,11 +2983,11 @@ impl AppShell {
             }
             "file/save" | "subtitle/save" => {
                 self.flush_editbox_before_dialog();
-                self.pending_commands.push("subtitle/save".to_owned());
+                self.push_pending_command_dedup("subtitle/save");
             }
             "subtitle/save/as" => {
                 self.flush_editbox_before_dialog();
-                self.pending_commands.push("subtitle/save/as".to_owned());
+                self.push_pending_command_dedup("subtitle/save/as");
             }
             "edit/line/paste/over" => {
                 self.dialogs.open = Some(ActiveDialog::PasteOver);
@@ -2991,6 +3005,9 @@ impl AppShell {
             }
             "subtitle/export" => {
                 self.flush_editbox_before_dialog();
+                if !self.commit_dirty_karaoke_before_dialog() {
+                    return;
+                }
                 self.dialogs.open = Some(ActiveDialog::Export);
             }
             "video/details" | "video/jump"
@@ -3729,7 +3746,7 @@ impl AppShell {
             _ => {
                 if self.hosted_by_app_core {
                     if is_app_core_owned_command(cmd_id) {
-                        self.pending_commands.push(cmd_id.to_owned());
+                        self.push_pending_command_dedup(cmd_id);
                     } else {
                         let msg =
                             self.format_catalog("err-unknown-command", &[("cmd", cmd_id)], || {
@@ -3745,7 +3762,7 @@ impl AppShell {
                         &[("cmd", cmd_id)],
                         &fallback,
                     );
-                    self.pending_commands.push(cmd_id.to_owned());
+                    self.push_pending_command_dedup(cmd_id);
                 }
             }
         }
@@ -4009,6 +4026,9 @@ impl AppShell {
                         self.resolve_chord_command(chord, None, text_focus, audio_ok, video_ok)
                     {
                         let owned = cmd_id.to_owned();
+                        if self.would_duplicate_modal_picker_command(&owned) {
+                            continue;
+                        }
                         self.execute_command(&owned);
                     }
                 }
@@ -5700,11 +5720,14 @@ impl AppShell {
                                     show_mismatch_prompt(ui, &self.ycbcr_mismatch, &self.catalog);
                             }
                             ActiveDialog::Export => {
+                                let export_timecodes = self.loaded_timecodes.as_ref().or_else(|| {
+                                    self.playback.as_ref().map(PlaybackController::timecodes)
+                                });
                                 export_action = show_export_dialog_with_runners(
                                     ui,
                                     &mut self.export_dialog,
                                     self.doc.script(),
-                                    self.loaded_timecodes.as_ref(),
+                                    export_timecodes,
                                     &self.catalog,
                                     export_runners_slot.take().unwrap_or_default(),
                                 );
@@ -7125,6 +7148,115 @@ impl AppShell {
                 self.grid.sync_times_from_script(self.doc.script());
             }
         }
+    }
+
+    /// Commits any dirty manual karaoke syllable split into [`Self::doc`] before Export reads it.
+    /// Returns `false` if a dirty karaoke draft remains uncommitted so Export never emits stale
+    /// `\k` timings.
+    pub(crate) fn commit_dirty_karaoke_before_dialog(&mut self) -> bool {
+        let Some(k) = self.karaoke.as_ref() else {
+            return true;
+        };
+        if !k.is_dirty() {
+            return true;
+        }
+        let line_idx = k.line_index();
+        let Some(orig_text) = self.doc.effective_event_text(line_idx).map(str::to_owned) else {
+            self.set_status_localized(
+                "err-auto-pending-karaoke",
+                &[],
+                "Commit or discard the pending karaoke timing before continuing.",
+            );
+            return false;
+        };
+        let Some(cmd) = self
+            .karaoke
+            .as_mut()
+            .and_then(|kara| kara.commit(&orig_text))
+        else {
+            if self
+                .karaoke
+                .as_ref()
+                .is_some_and(ui_audio::KaraokeTimingController::is_dirty)
+            {
+                self.set_status_localized(
+                    "err-auto-pending-karaoke",
+                    &[],
+                    "Commit or discard the pending karaoke timing before continuing.",
+                );
+                return false;
+            }
+            return true;
+        };
+        let ct = if matches!(cmd, ass_core::EditCommand::ModifyEventText { .. }) {
+            document::CommitType::TEXT
+        } else {
+            document::CommitType::TEXT.union(document::CommitType::TIMES)
+        };
+        match self.doc.commit("karaoke timing", cmd, ct) {
+            Ok(_) => {
+                self.sync_after_editbox_timing_change();
+                self.sync_grid_after_structural_edit();
+                self.karaoke_sync_key = None;
+                true
+            }
+            Err(err) => {
+                self.record_dialog_error(err.to_string());
+                false
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_modal_picker_command(&self, cmd_id: &str) -> bool {
+        let cmd_id = commands::canonicalize_command_id(cmd_id);
+        match cmd_id {
+            "subtitle/open"
+            | "file/open"
+            | "subtitle/open/charset"
+            | "subtitle/open/video"
+            | "subtitle/save/as"
+            | "subtitle/second/open"
+            | "subtitle/second/open_video" => true,
+            "subtitle/save" | "file/save" => {
+                let main_dirty = self.doc.is_dirty()
+                    || (self.editbox.target_doc_slot == 0 && self.editbox.has_pending_time_edit())
+                    || self
+                        .karaoke
+                        .as_ref()
+                        .is_some_and(ui_audio::KaraokeTimingController::is_dirty);
+                let second_dirty = self.file_menu.second_sub_dirty
+                    || (self.editbox.target_doc_slot == 1 && self.editbox.has_pending_time_edit());
+                let target_is_second = if self.editbox.target_doc_slot == 1 {
+                    second_dirty || !main_dirty
+                } else {
+                    !main_dirty && second_dirty
+                };
+                if target_is_second {
+                    !self.file_menu.second_sub_has_path
+                } else {
+                    self.doc.path().is_none()
+                }
+            }
+            "subtitle/second/save" => !self.file_menu.second_sub_has_path,
+            _ => false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn would_duplicate_modal_picker_command(&self, cmd_id: &str) -> bool {
+        self.is_modal_picker_command(cmd_id)
+            && self
+                .pending_commands
+                .iter()
+                .any(|queued| self.is_modal_picker_command(queued))
+    }
+
+    pub(crate) fn push_pending_command_dedup(&mut self, cmd_id: &str) {
+        if self.would_duplicate_modal_picker_command(cmd_id) {
+            return;
+        }
+        self.pending_commands.push(cmd_id.to_owned());
     }
 
     /// Cleans up transient dialog caches/snapshots when closing the active dialog (`Cancel`/`[X]`/`Esc`).

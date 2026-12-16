@@ -341,6 +341,11 @@ pub struct EditorApp {
     pub(crate) second_sub_last_autosave_ns: u64,
     pub(crate) second_sub_range_sync_key: Option<(Option<usize>, u64, u64)>,
     pub(crate) last_open_dialog: Option<ActiveDialog>,
+    pub fallback_recovery_dir: Option<PathBuf>,
+    pub(crate) recovery_origin_dir: Option<PathBuf>,
+    pub(crate) second_sub_recovery_origin_dir: Option<PathBuf>,
+    pub(crate) preserving_second_on_revert: bool,
+    pub(crate) deferred_revert_preserve_second: bool,
     pub(crate) pending_post_open: Option<PendingPostOpen>,
     pub automation: automation_bridge::AutomationState,
     pub(crate) sign_tracker: sign_tracker_host::SignTrackerHostState,
@@ -814,6 +819,11 @@ impl EditorApp {
             second_sub_last_autosave_ns: 0,
             second_sub_range_sync_key: None,
             last_open_dialog: None,
+            fallback_recovery_dir: Some(recovery::fallback_recovery_dir()),
+            recovery_origin_dir: None,
+            second_sub_recovery_origin_dir: None,
+            preserving_second_on_revert: false,
+            deferred_revert_preserve_second: false,
             pending_post_open: None,
             automation: automation_bridge::AutomationState::default(),
             sign_tracker: sign_tracker_host::SignTrackerHostState::default(),
@@ -926,6 +936,11 @@ impl EditorApp {
             second_sub_last_autosave_ns: 0,
             second_sub_range_sync_key: None,
             last_open_dialog: None,
+            fallback_recovery_dir: Some(recovery::fallback_recovery_dir()),
+            recovery_origin_dir: None,
+            second_sub_recovery_origin_dir: None,
+            preserving_second_on_revert: false,
+            deferred_revert_preserve_second: false,
             pending_post_open: None,
             automation: automation_bridge::AutomationState::default(),
             sign_tracker: sign_tracker_host::SignTrackerHostState::default(),
@@ -1162,6 +1177,8 @@ impl EditorApp {
         self.pending_reconcile = None;
         self.pending_post_open = None;
         self.current_path = None;
+        self.recovery_origin_dir = None;
+        self.deferred_revert_preserve_second = false;
         self.untitled_seq = self.untitled_seq.saturating_add(1);
         self.close_confirmed = false;
         "Untitled.ass".clone_into(&mut self.shell.script_name);
@@ -1202,6 +1219,7 @@ impl EditorApp {
     /// Runs per-subtitle-file restore hooks once a subtitle file has actually been loaded into
     /// `self.shell.doc` (both immediate opens and deferred Choose Encoding confirmations).
     pub(crate) fn finish_subtitle_open_hooks(&mut self, path: &Path) {
+        self.recovery_origin_dir = None;
         self.shell.record_recent_file(path.to_path_buf());
         self.shell
             .settings
@@ -1209,10 +1227,20 @@ impl EditorApp {
             .touch_sub_mru(&path.to_string_lossy());
         self.shell.file_menu.autosave_dir = Some(self.autosave_cfg.autosave_dir.clone());
         self.check_remembered_video_for_subtitle(path);
-        second_sub_bridge::restore_per_file_prefs(self, path);
-        match second_sub_bridge::discover_second_sub_recoveries(self) {
-            Ok(sec_cands) => self.append_unique_recovery_candidates(sec_cands),
-            Err(err) => self.push_log_line(format!("ERROR second sub recovery scan: {err}")),
+        if !self.preserving_second_on_revert {
+            second_sub_bridge::restore_per_file_prefs(self, path);
+            match second_sub_bridge::discover_second_sub_recoveries(self) {
+                Ok(sec_cands) => self.append_unique_recovery_candidates(sec_cands),
+                Err(err) => {
+                    let detail = err.to_string();
+                    let msg = self.fmt_msg(
+                        "err-second-recovery-scan-failed",
+                        &[("error", &detail)],
+                        &format!("Second subtitle recovery scan failed: {detail}"),
+                    );
+                    self.push_log_line(format!("ERROR {msg}"));
+                }
+            }
         }
         self.shell.restore_line_filter_for_path(path);
         if let Some(ref mut sec) = self.second_sub {
@@ -1239,12 +1267,19 @@ impl EditorApp {
         }
         sync_folds_to_grid_if_extradata(&mut self.shell);
         self.acquire_session_lock_for_current_doc();
+        let restore_flag = self.preserving_second_on_revert;
+        if self.deferred_revert_preserve_second {
+            self.preserving_second_on_revert = true;
+            self.deferred_revert_preserve_second = false;
+        }
         self.finish_subtitle_open_hooks(&pending.path);
+        self.preserving_second_on_revert = restore_flag;
     }
 
     /// Opens an `.ass`, `.ssa`, `.srt`, `.sub`, `.txt`, `.ttxt`, `.vtt`, `.wav`, or Matroska
     /// (`.mkv`, `.mks`, `.mka`) file from disk (never silent on errors).
     pub fn open_file(&mut self, path: &Path) -> Result<(), AppError> {
+        file_menu::reject_directory_open(self, path)?;
         if let Some(ext) = path.extension().and_then(|e| e.to_str())
             && !ext.eq_ignore_ascii_case("ass")
         {
@@ -1415,9 +1450,27 @@ impl EditorApp {
         ))
     }
 
+    pub(crate) fn sharing_violation_save_error(
+        &self,
+        dest: &Path,
+        error: &impl std::fmt::Display,
+    ) -> AppError {
+        let path = dest.display().to_string();
+        let detail = error.to_string();
+        AppError::Document(self.fmt_msg(
+            "err-save-file-in-use",
+            &[("path", &path), ("error", &detail)],
+            &format!(
+                "Cannot save {path}: the file is currently in use by another process ({detail})."
+            ),
+        ))
+    }
+
     fn manual_atomic_save_error(&self, dest: &Path, error: &autosave::AutosaveError) -> AppError {
         if matches!(error, autosave::AutosaveError::DestinationAppeared { .. }) {
             self.save_conflict()
+        } else if error.is_sharing_violation() {
+            self.sharing_violation_save_error(dest, error)
         } else {
             self.manual_save_error(dest, error)
         }
@@ -1546,12 +1599,15 @@ impl EditorApp {
             .flush_amend()
             .map_err(|e| AppError::Document(e.to_string()))?;
         let garbage_patch = self.save_garbage_patch_for_dest(Some(dest));
+        let old_parent = self
+            .current_path
+            .as_deref()
+            .and_then(Path::parent)
+            .or(self.recovery_origin_dir.as_deref());
         // A directory change also changes the base of every stored relative sidecar.
         // Keep only the small metadata patch for publication after the write succeeds;
         // neither the normal Save hot path nor a failed Save As changes live metadata.
-        let rebased_garbage = (self.current_path.as_deref().and_then(Path::parent)
-            != dest.parent())
-        .then(|| garbage_patch.clone());
+        let rebased_garbage = (old_parent != dest.parent()).then(|| garbage_patch.clone());
         let payload = self
             .encode_save_payload(dest, enc, has_bom, garbage_patch)
             .inspect_err(|err| {
@@ -1593,34 +1649,13 @@ impl EditorApp {
             });
         }
         if let Some(patch) = rebased_garbage {
-            use project::GarbageSectionPatch::{Inserted, Removed, Replaced, Unchanged};
-
-            match patch {
-                Unchanged => {}
-                Removed(index) => self
-                    .shell
-                    .doc
-                    .record_saved_project_garbage(index, None, true),
-                Replaced {
-                    index,
-                    section,
-                    invalidate_line_endings,
-                } => self.shell.doc.record_saved_project_garbage(
-                    index,
-                    Some(section),
-                    invalidate_line_endings,
-                ),
-                Inserted { index, section } => {
-                    self.shell
-                        .doc
-                        .record_saved_project_garbage(index, Some(section), true);
-                }
-            }
+            Self::apply_garbage_patch_to_doc(&mut self.shell.doc, patch);
         }
         if let Some(msg) = autobackup_err {
             self.notify_error(msg);
         }
         self.current_path = Some(dest.to_path_buf());
+        self.recovery_origin_dir = None;
         if let Some(name) = dest.file_name().and_then(|s| s.to_str()) {
             name.clone_into(&mut self.shell.script_name);
         }
@@ -1724,14 +1759,12 @@ impl EditorApp {
         Ok(true)
     }
 
-    fn encode_save_payload(
-        &mut self,
-        dest: &Path,
+    pub(crate) fn encode_ass_payload_bytes(
+        script: &ScriptFile,
         enc: &str,
         has_bom: bool,
         garbage_patch: project::GarbageSectionPatch,
-    ) -> Result<Vec<u8>, AppError> {
-        let script = self.shell.doc.script();
+    ) -> Result<Vec<u8>, AssEncodeError> {
         let script_has_bom = script.has_bom;
         let is_utf8 = enc.is_empty()
             || enc.eq_ignore_ascii_case("UTF-8")
@@ -1767,15 +1800,36 @@ impl EditorApp {
         match subtitle_formats::encode_text_strict(text_no_bom, enc, has_bom) {
             Ok(encoded) => Ok(encoded),
             Err(subtitle_formats::SubtitleFormatError::UnmappableCharacters { encoding }) => {
+                Err(AssEncodeError::Unmappable {
+                    encoding,
+                    snap: text_no_bom.to_owned(),
+                })
+            }
+            Err(err) => Err(AssEncodeError::Format {
+                message: err.to_string(),
+            }),
+        }
+    }
+
+    fn encode_save_payload(
+        &mut self,
+        dest: &Path,
+        enc: &str,
+        has_bom: bool,
+        garbage_patch: project::GarbageSectionPatch,
+    ) -> Result<Vec<u8>, AppError> {
+        match Self::encode_ass_payload_bytes(self.shell.doc.script(), enc, has_bom, garbage_patch) {
+            Ok(bytes) => Ok(bytes),
+            Err(AssEncodeError::Unmappable { encoding, snap }) => {
                 let message = self.open_lossy_encoding_prompt(
                     dialogs_model::LossyEncodingTarget::Main,
                     dest,
                     &encoding,
-                    text_no_bom,
+                    &snap,
                 );
                 Err(AppError::UnmappableEncoding { encoding, message })
             }
-            Err(err) => {
+            Err(AssEncodeError::Format { message }) => {
                 let dest_s = dest.display().to_string();
                 let msg = self.fmt_msg(
                     "warn-save-unmappable-chars",
@@ -1786,26 +1840,37 @@ impl EditorApp {
                 );
                 self.shell.status_message.clone_from(&msg);
                 self.notice = Some(msg.clone());
-                Err(AppError::Document(format!("{msg}: {err}")))
+                Err(AppError::Document(format!("{msg}: {message}")))
             }
         }
     }
 
     fn save_garbage_patch_for_dest(&self, dest: Option<&Path>) -> project::GarbageSectionPatch {
+        let old_dir = self
+            .current_path
+            .as_deref()
+            .and_then(Path::parent)
+            .and_then(|p| p.to_str());
+        let origin_dir = self
+            .recovery_origin_dir
+            .as_deref()
+            .and_then(|p| p.to_str());
         if !self.shell.settings.general.save_ui_state_in_script {
-            return project::GarbageSectionPatch::Unchanged;
+            return match dest.and_then(Path::parent).and_then(|p| p.to_str()) {
+                Some(new_dir) => project::patch_rebased_project_links_for_save(
+                    self.shell.doc.script(),
+                    old_dir.or(origin_dir),
+                    new_dir,
+                ),
+                None => project::GarbageSectionPatch::Unchanged,
+            };
         }
         let mut links = project::read_project_links(self.shell.doc.script());
         links.active_line = self.shell.doc.active_line();
         links.scroll_position = self.shell.doc.active_line();
         let new_dir = dest.and_then(Path::parent).and_then(|p| p.to_str());
         if let Some(new_dir) = new_dir {
-            let old_dir = self
-                .current_path
-                .as_deref()
-                .and_then(Path::parent)
-                .and_then(|p| p.to_str());
-            project::rebase_project_links_for_save(&mut links, old_dir, new_dir);
+            project::rebase_project_links_with_origin(&mut links, old_dir, origin_dir, new_dir);
         }
         // The view belongs to the video written beside it. Do not let a video carried over from
         // a previous subtitle replace this document's authored video or its saved view.
@@ -1817,6 +1882,7 @@ impl EditorApp {
                 self.current_path
                     .as_deref()
                     .and_then(Path::parent)
+                    .or(self.recovery_origin_dir.as_deref())
                     .and_then(|p| p.to_str())
             });
             let keep_existing = match (links.video_file.as_deref(), script_dir) {
@@ -1848,7 +1914,64 @@ impl EditorApp {
         project::patch_project_garbage(self.shell.doc.script(), &links)
     }
 
-    fn with_patched_sections<R>(
+    pub(crate) fn apply_garbage_patch_to_script(
+        script: &mut ScriptFile,
+        patch: project::GarbageSectionPatch,
+    ) {
+        use project::GarbageSectionPatch::{Inserted, Removed, Replaced, Unchanged};
+        match patch {
+            Unchanged => {}
+            Removed(index) => {
+                if matches!(script.sections.get(index), Some(Section::AegisubGarbage(_))) {
+                    script.sections.remove(index);
+                    script.line_endings = None;
+                }
+            }
+            Replaced {
+                index,
+                section,
+                invalidate_line_endings,
+            } => {
+                if matches!(script.sections.get(index), Some(Section::AegisubGarbage(_))) {
+                    script.sections[index] = Section::AegisubGarbage(section);
+                    if invalidate_line_endings {
+                        script.line_endings = None;
+                    }
+                }
+            }
+            Inserted { index, section } => {
+                if index <= script.sections.len() {
+                    script.sections.insert(index, Section::AegisubGarbage(section));
+                    script.line_endings = None;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn apply_garbage_patch_to_doc(
+        doc: &mut DocumentController,
+        patch: project::GarbageSectionPatch,
+    ) {
+        use project::GarbageSectionPatch::{Inserted, Removed, Replaced, Unchanged};
+        match patch {
+            Unchanged => {}
+            Removed(index) => doc.record_saved_project_garbage(index, None, false),
+            Replaced {
+                index,
+                section,
+                invalidate_line_endings,
+            } => doc.record_saved_project_garbage(
+                index,
+                Some(section),
+                invalidate_line_endings,
+            ),
+            Inserted { index, section } => {
+                doc.record_saved_project_garbage(index, Some(section), true);
+            }
+        }
+    }
+
+    pub(crate) fn with_patched_sections<R>(
         script: &ScriptFile,
         patch: project::GarbageSectionPatch,
         f: impl FnOnce(Option<(&[&Section], bool)>) -> R,
@@ -1889,9 +2012,31 @@ impl EditorApp {
         }
     }
 
+    pub(crate) fn save_target_is_second(&self) -> bool {
+        let main_dirty = self.shell.doc.is_dirty()
+            || (self.shell.editbox.target_doc_slot == 0
+                && self.shell.editbox.has_pending_time_edit())
+            || self
+                .shell
+                .karaoke
+                .as_ref()
+                .is_some_and(ui_audio::KaraokeTimingController::is_dirty);
+        let second_dirty = self
+            .second_sub
+            .as_ref()
+            .is_some_and(crate::second_sub_bridge::second_sub_has_unsaved_changes)
+            || (crate::second_sub_bridge::edit_target_is_second(self)
+                && self.shell.editbox.has_pending_time_edit());
+        if crate::second_sub_bridge::edit_target_is_second(self) {
+            second_dirty || !main_dirty
+        } else {
+            !main_dirty && second_dirty
+        }
+    }
+
     /// The File menu, toolbar and Save shortcut all dispatch the same operation.
     fn dispatch_save_subtitles(&mut self) -> Result<(), AppError> {
-        if second_sub_bridge::edit_target_is_second(self) {
+        if self.save_target_is_second() {
             let _ = self.save_second_subtitle_or_save_as()?;
         } else {
             let _ = self.save_or_save_as()?;
@@ -2148,9 +2293,14 @@ impl EditorApp {
 
     pub(crate) fn on_new_subtitle_doc_loaded(&mut self) {
         self.prepare_main_document_view();
-        self.cancel_pending_autosaves();
+        if self.preserving_second_on_revert {
+            self.cancel_pending_main_autosaves();
+        } else {
+            self.cancel_pending_autosaves();
+            self.second_sub_last_autosave_ns = 0;
+            self.deferred_revert_preserve_second = false;
+        }
         self.shell.last_autosave_ns = 0;
-        self.second_sub_last_autosave_ns = 0;
         self.autosave_consecutive_errors = 0;
         self.autosave_backoff_until_ns = 0;
         self.last_autosave_error_notice = None;
@@ -2876,12 +3026,43 @@ impl EditorApp {
         Ok(completed)
     }
 
+    /// Cleans up stale dead-PID temporary staging files across `autosave_dir`, `backup_dir`,
+    /// fallback recovery directory, and active script/settings directories (`Item D`).
+    pub fn cleanup_stale_temp_files_startup(&mut self) -> usize {
+        let mut dirs: Vec<PathBuf> = Vec::with_capacity(6);
+        dirs.push(self.autosave_cfg.autosave_dir.clone());
+        dirs.push(self.autosave_cfg.backup_dir.clone());
+        if let Some(fb) = self.fallback_recovery_dir.clone() {
+            dirs.push(fb);
+        }
+        if let Some(parent) = self.current_path.as_deref().and_then(Path::parent) {
+            dirs.push(parent.to_path_buf());
+        }
+        if let Some(parent) = self
+            .second_sub
+            .as_ref()
+            .and_then(|s| s.path.as_deref())
+            .and_then(Path::parent)
+        {
+            dirs.push(parent.to_path_buf());
+        }
+        if let Some(parent) = self.settings_path.as_deref().and_then(Path::parent) {
+            dirs.push(parent.to_path_buf());
+        }
+        let report = autosave::cleanup_stale_temp_files_in_dirs_report(&dirs);
+        for warning in report.warnings {
+            self.push_log_line(format!("WARN {warning}"));
+        }
+        report.removed
+    }
+
     /// Checks whether the previous session left a stale crash sentinel and marks this session live.
     ///
     /// Captures the pre-start unclean flag (`H02-01`) via [`recovery::SessionSentinel::begin_session`]
     /// so `check_crash_recovery` still detects named/crash-dump snapshots after the live sentinel
     /// is written.
     pub fn begin_session_sentinel(&mut self) -> bool {
+        let _ = self.cleanup_stale_temp_files_startup();
         let sentinel = recovery::SessionSentinel::new(&self.autosave_cfg.autosave_dir);
         match sentinel.begin_session() {
             Ok(unclean) => {
@@ -2889,7 +3070,13 @@ impl EditorApp {
                 unclean
             }
             Err(err) => {
-                self.notify_error(format!("Session sentinel startup failed: {err}"));
+                let err_s = err.to_string();
+                let msg = self.fmt_msg(
+                    "err-session-sentinel-startup",
+                    &[("error", &err_s)],
+                    &format!("Session sentinel startup failed: {err_s}"),
+                );
+                self.notify_error(msg);
                 let unclean = sentinel.was_unclean_shutdown();
                 self.previous_session_unclean = Some(unclean);
                 unclean
@@ -2928,19 +3115,47 @@ impl EditorApp {
             self.shell.dialogs.recovery_selected_idx = self.recovery_candidates.len() - 1;
         }
         if !self.recovery_candidates.is_empty() {
-            let count = autosave::RecoveryLockIndex::scan(&self.autosave_cfg.autosave_dir).map_or(
-                self.recovery_candidates.len(),
-                |mut locks| {
+            let mut primary_locks =
+                autosave::RecoveryLockIndex::scan(&self.autosave_cfg.autosave_dir).ok();
+            let mut fallback_locks = self
+                .fallback_recovery_dir
+                .as_deref()
+                .filter(|fb| {
                     self.recovery_candidates
                         .iter()
-                        .filter(|cand| {
-                            !self
-                                .recovery_candidate_owner(cand, &mut locks)
-                                .may_discard()
-                        })
-                        .count()
-                },
-            );
+                        .any(|cand| cand.path.parent() == Some(*fb))
+                })
+                .and_then(|fb| autosave::RecoveryLockIndex::scan(fb).ok());
+            let count = self
+                .recovery_candidates
+                .iter()
+                .filter(|cand| {
+                    let is_fb = self
+                        .fallback_recovery_dir
+                        .as_deref()
+                        .is_some_and(|fb| cand.path.parent() == Some(fb));
+                    let owner = match (primary_locks.as_mut(), is_fb) {
+                        (Some(pri), false) => self.recovery_candidate_owner(cand, pri),
+                        (Some(pri), true) => {
+                            let o = self.recovery_candidate_owner(cand, pri);
+                            if o == autosave::SnapshotOwner::Unclaimed
+                                && let Some(fb) = fallback_locks.as_mut()
+                            {
+                                self.recovery_candidate_owner(cand, fb)
+                            } else {
+                                o
+                            }
+                        }
+                        (None, true) => fallback_locks
+                            .as_mut()
+                            .map_or(autosave::SnapshotOwner::Unknown, |fb| {
+                                self.recovery_candidate_owner(cand, fb)
+                            }),
+                        (None, false) => autosave::SnapshotOwner::Unknown,
+                    };
+                    !owner.may_discard()
+                })
+                .count();
             self.shell.dialogs.recovery_protected_count = count;
         }
     }
@@ -2992,56 +3207,97 @@ impl EditorApp {
         let stem = Path::new(&self.shell.script_name)
             .file_stem()
             .and_then(|s| s.to_str())
-            .unwrap_or(&self.shell.script_name);
+            .unwrap_or(&self.shell.script_name)
+            .to_owned();
         self.recovery_candidates.clear();
-        let mut locks = match autosave::RecoveryLockIndex::scan(&self.autosave_cfg.autosave_dir) {
-            Ok(index) => index,
+        let primary = self.autosave_cfg.autosave_dir.clone();
+        let fallback = self.fallback_recovery_dir.clone();
+        let mut scan_dirs: Vec<&Path> = Vec::with_capacity(2);
+        scan_dirs.push(primary.as_path());
+        if let Some(ref fb) = fallback {
+            scan_dirs.push(fb.as_path());
+        }
+        let scan = match recovery::scan_recovery_dirs_single_pass(scan_dirs) {
+            Ok(scan) => scan,
             Err(err) => {
                 self.sync_recovery_dialog_list();
-                self.report_recovery_failure(display, format!("Crash recovery scan failed: {err}"));
+                let err_s = err.to_string();
+                let msg = self.fmt_msg(
+                    "err-recovery-scan-failed",
+                    &[("error", &err_s)],
+                    &format!("Crash recovery scan failed: {err_s}"),
+                );
+                self.report_recovery_failure(display, msg);
                 return 0;
             }
         };
-        match discover_recoveries(
-            &self.autosave_cfg.autosave_dir,
-            stem,
-            self.current_path.as_deref(),
-        ) {
-            Ok(mut report) => {
-                report
-                    .candidates
-                    .retain(|candidate| locks.may_offer(candidate, self.session_lock.as_ref()));
-                self.recovery_candidates = report.candidates;
-                for warning in report.warnings {
-                    self.push_log_line(format!("WARN {warning}"));
-                }
-            }
-            Err(err) => {
-                self.report_recovery_failure(display, format!("Crash recovery scan failed: {err}"));
-            }
+        for warning in &scan.warnings {
+            self.push_log_line(format!("WARN {warning}"));
         }
-        let mut seen: HashSet<PathBuf> = self
-            .recovery_candidates
-            .iter()
-            .map(|c| c.path.clone())
-            .collect();
-        match second_sub_bridge::discover_second_sub_recoveries_with(self, &mut locks) {
-            Ok(cands) => {
-                for cand in cands {
-                    if seen.insert(cand.path.clone()) {
-                        self.recovery_candidates.push(cand);
+
+        let mut primary_locks = match autosave::RecoveryLockIndex::scan(&primary) {
+            Ok(index) => Some(index),
+            Err(err) => {
+                let err_s = err.to_string();
+                let msg = self.fmt_msg(
+                    "err-recovery-scan-failed",
+                    &[("error", &err_s)],
+                    &format!("Crash recovery scan failed: {err_s}"),
+                );
+                if scan.entries.is_empty() {
+                    self.sync_recovery_dialog_list();
+                    self.report_recovery_failure(display, msg);
+                    return 0;
+                }
+                self.push_log_line(format!("WARN {msg}"));
+                None
+            }
+        };
+        let mut buckets = RecoveryBuckets::default();
+        if let Some(ref mut locks) = primary_locks {
+            for warning in locks.warnings() {
+                self.push_log_line(format!("WARN {warning}"));
+            }
+            if self.session_lock.is_some() {
+                self.collect_own_main_recoveries(&primary, &stem, locks, display, &mut buckets);
+            }
+            if self.second_sub_session_lock.is_some() {
+                match second_sub_bridge::discover_second_sub_recoveries_with(self, locks) {
+                    Ok(cands) => {
+                        for cand in cands {
+                            if buckets.seen.insert(cand.path.clone()) {
+                                buckets.second.push(cand);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let err_s = err.to_string();
+                        let msg = self.fmt_msg(
+                            "err-second-recovery-scan-failed",
+                            &[("error", &err_s)],
+                            &format!("Second subtitle crash recovery scan failed: {err_s}"),
+                        );
+                        self.report_recovery_failure(display, msg);
                     }
                 }
             }
-            Err(err) => {
-                self.report_recovery_failure(
-                    display,
-                    format!("Second subtitle crash recovery scan failed: {err}"),
-                );
-            }
         }
 
-        self.append_orphan_recovery_candidates(&mut seen, &mut locks, display);
+        let sentinel = recovery::SessionSentinel::new(&primary);
+        let unclean_session = self
+            .previous_session_unclean
+            .unwrap_or_else(|| scan.unclean_session_detected || sentinel.was_unclean_shutdown());
+        self.classify_single_pass_entries(
+            &stem,
+            scan.entries,
+            unclean_session,
+            primary_locks.as_mut(),
+            &mut buckets,
+        );
+
+        self.recovery_candidates.extend(buckets.main);
+        self.recovery_candidates.extend(buckets.second);
+        self.recovery_candidates.extend(buckets.orphan);
         self.sync_recovery_dialog_list();
         self.shell.dialogs.recovery_status = None;
         if !self.recovery_candidates.is_empty() {
@@ -3050,55 +3306,194 @@ impl EditorApp {
         self.recovery_candidates.len()
     }
 
-    fn append_orphan_recovery_candidates(
+    fn collect_own_main_recoveries(
         &mut self,
-        seen: &mut HashSet<PathBuf>,
+        primary: &Path,
+        stem: &str,
         locks: &mut autosave::RecoveryLockIndex,
         display: RecoveryErrorDisplay,
+        buckets: &mut RecoveryBuckets,
     ) {
-        let sentinel = recovery::SessionSentinel::new(&self.autosave_cfg.autosave_dir);
-        let unclean_session = self
-            .previous_session_unclean
-            .unwrap_or_else(|| sentinel.was_unclean_shutdown());
-        let dir = &self.autosave_cfg.autosave_dir;
-        let scan = {
-            // Main/Second discovery already advertised these names. Keep validating
-            // them for the old warnings even when the orphan policy would skip them.
-            let direct_names: HashSet<&str> = seen
-                .iter()
-                .filter_map(|path| path.file_name()?.to_str())
-                .collect();
-            recovery::scan_recoverable_scripts_filtered(dir, |name| {
-                direct_names.contains(name)
-                    || orphan_recovery_snapshot_is_eligible(name, unclean_session, locks)
-            })
-        };
-        for warning in locks.warnings() {
-            self.push_log_line(format!("WARN {warning}"));
-        }
-        match scan {
-            Ok(scan) => {
-                for warning in scan.warnings {
+        match discover_recoveries(primary, stem, self.current_path.as_deref()) {
+            Ok(mut report) => {
+                report
+                    .candidates
+                    .retain(|cand| locks.may_offer(cand, self.session_lock.as_ref()));
+                for warning in report.warnings {
                     self.push_log_line(format!("WARN {warning}"));
                 }
-                for entry in scan.entries {
-                    if seen.insert(entry.autosave_path.clone()) {
-                        self.recovery_candidates.push(RecoveryCandidate {
-                            path: entry.autosave_path,
-                            modified: entry.modified,
-                        });
+                for cand in report.candidates {
+                    if buckets.seen.insert(cand.path.clone()) {
+                        buckets.main.push(cand);
                     }
                 }
             }
             Err(err) => {
-                self.report_recovery_failure(display, format!("Crash recovery scan failed: {err}"));
+                let err_s = err.to_string();
+                let msg = self.fmt_msg(
+                    "err-recovery-scan-failed",
+                    &[("error", &err_s)],
+                    &format!("Crash recovery scan failed: {err_s}"),
+                );
+                self.report_recovery_failure(display, msg);
             }
         }
+    }
+
+    fn classify_single_pass_entries(
+        &self,
+        stem: &str,
+        entries: Vec<recovery::RecoverableEntry>,
+        unclean_session: bool,
+        mut primary_locks: Option<&mut autosave::RecoveryLockIndex>,
+        buckets: &mut RecoveryBuckets,
+    ) {
+        let main_legacy_stem = autosave::namespaced_doc_stem(None, stem);
+        let main_ns_stem = self
+            .current_path
+            .as_deref()
+            .map(|p| autosave::namespaced_doc_stem(Some(p), stem));
+        let main_saved_mtime = self
+            .current_path
+            .as_deref()
+            .and_then(|p| fs::metadata(p).and_then(|m| m.modified()).ok());
+        let sec_path = self.second_sub.as_ref().and_then(|s| s.path.as_deref());
+        let sec_ns_stem = autosave::namespaced_second_sub_stem(sec_path, "second_sub");
+        let sec_legacy_stem = sec_path
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .map(|s| autosave::namespaced_second_sub_stem(None, s));
+        let sec_saved_mtime = sec_path
+            .and_then(|p| fs::metadata(p).and_then(|m| m.modified()).ok());
+        let mut fallback_locks = primary_locks
+            .is_none()
+            .then(|| {
+                self.fallback_recovery_dir
+                    .as_deref()
+                    .and_then(|fb| autosave::RecoveryLockIndex::scan(fb).ok())
+            })
+            .flatten();
+
+        for entry in entries {
+            let path = entry.autosave_path;
+            let modified = entry.modified;
+            let name = path.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+            let is_sec = is_second_sub_autosave_filename(name);
+            let own = if is_sec {
+                self.second_sub_session_lock.as_ref()
+            } else {
+                self.session_lock.as_ref()
+            };
+            let allowed_by_lock = if let Some(locks) = primary_locks.as_deref_mut() {
+                locks.may_offer_name(name, own)
+            } else if let Some(fb_locks) = fallback_locks.as_mut() {
+                fb_locks.may_offer_name(name, own)
+            } else {
+                true
+            };
+            if !allowed_by_lock {
+                continue;
+            }
+            let Some((raw, base, _, _)) = autosave::parse_autosave_or_recovery_parts(name) else {
+                continue;
+            };
+            let matches_main = !is_sec
+                && (raw == main_legacy_stem
+                    || base == main_legacy_stem
+                    || main_ns_stem
+                        .as_deref()
+                        .is_some_and(|ns| raw == ns || base == ns));
+            if matches_main {
+                if !buckets.seen.insert(path.clone()) {
+                    continue;
+                }
+                let newer = main_saved_mtime.is_none_or(|sm| modified > sm);
+                let owner_uncertain = primary_locks.as_deref_mut().is_some_and(|locks| {
+                    matches!(
+                        locks.snapshot_owner(name, self.session_lock.as_ref()),
+                        autosave::SnapshotOwner::Stale | autosave::SnapshotOwner::Unknown
+                    )
+                });
+                if newer || owner_uncertain {
+                    buckets.main.push(RecoveryCandidate { path, modified });
+                }
+                continue;
+            }
+            let matches_second = self.second_sub.is_some()
+                && is_sec
+                && (raw == sec_ns_stem
+                    || sec_legacy_stem.as_deref().is_some_and(|ls| raw == ls));
+            if matches_second {
+                if !buckets.seen.insert(path.clone()) {
+                    continue;
+                }
+                let newer = sec_saved_mtime.is_none_or(|sm| modified > sm);
+                if newer {
+                    buckets.second.push(RecoveryCandidate { path, modified });
+                }
+                continue;
+            }
+            let orphan_ok = if let Some(locks) = primary_locks.as_deref_mut() {
+                orphan_recovery_snapshot_is_eligible(name, unclean_session, locks)
+            } else if let Some(fb_locks) = fallback_locks.as_mut() {
+                orphan_recovery_snapshot_is_eligible(name, unclean_session, fb_locks)
+            } else {
+                unclean_session || autosave::is_crash_recovery_filename(name)
+            };
+            if orphan_ok && buckets.seen.insert(path.clone()) {
+                buckets.orphan.push(RecoveryCandidate { path, modified });
+            }
+        }
+    }
+
+    fn infer_recovery_origin_dir(&self, snap_path: &Path, is_second: bool) -> Option<PathBuf> {
+        let snap_name = snap_path.file_name().and_then(|s| s.to_str())?;
+        let (raw, _, _, _) = autosave::parse_autosave_or_recovery_parts(snap_name)?;
+        let matches_doc = |doc_path: &Path| -> bool {
+            let fallback = doc_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("subtitle");
+            let stem = if is_second {
+                autosave::namespaced_second_sub_stem(Some(doc_path), fallback)
+            } else {
+                autosave::namespaced_doc_stem(Some(doc_path), fallback)
+            };
+            raw == stem
+        };
+        let active = if is_second {
+            self.second_sub.as_ref().and_then(|s| s.path.as_deref())
+        } else {
+            self.current_path.as_deref()
+        };
+        if let Some(p) = active
+            && matches_doc(p)
+            && let Some(parent) = p.parent()
+        {
+            return Some(parent.to_path_buf());
+        }
+        for p in &self.shell.file_menu.recent_files {
+            if matches_doc(p)
+                && let Some(parent) = p.parent()
+            {
+                return Some(parent.to_path_buf());
+            }
+        }
+        for raw_path in &self.shell.settings.ui_state.sub_mru {
+            let p = Path::new(raw_path);
+            if matches_doc(p)
+                && let Some(parent) = p.parent()
+            {
+                return Some(parent.to_path_buf());
+            }
+        }
+        None
     }
 
     /// Recovers raw `.ass` bytes into memory as an untitled dirty document (`current_path = None`,
     /// session lock released, and never recorded into `recent_files`).
     pub(crate) fn recover_from_path_bytes(&mut self, path: &Path, bytes: &[u8], is_second: bool) {
+        let origin_dir = self.infer_recovery_origin_dir(path, is_second);
         if is_second {
             self.rollback_active_editbox_dialogs();
         } else {
@@ -3115,6 +3510,7 @@ impl EditorApp {
             self.cancel_pending_second_autosaves();
             self.second_sub_session_lock = None;
             self.second_sub_lock_had_stale = false;
+            self.second_sub_recovery_origin_dir = origin_dir;
             let mut ctrl = second_sub::SecondSubController::from_script_classified(
                 parsed,
                 None,
@@ -3160,6 +3556,8 @@ impl EditorApp {
             self.shell.last_autosave_ns = 0;
             self.shell.install_doc(doc);
             self.current_path = None;
+            self.recovery_origin_dir = origin_dir;
+            self.deferred_revert_preserve_second = false;
             self.untitled_seq = self.untitled_seq.saturating_add(1);
             self.clear_pending_project_video();
             if self.shell.script_name.is_empty()
@@ -3167,7 +3565,12 @@ impl EditorApp {
                     is_autosave_filename(n) || recovery::is_crash_recovery_dump_filename(n)
                 })
             {
-                "Recovered.ass".clone_into(&mut self.shell.script_name);
+                let default_name = self
+                    .shell
+                    .catalog
+                    .get("recovery-default-filename")
+                    .unwrap_or("Recovered.ass");
+                default_name.clone_into(&mut self.shell.script_name);
             }
             self.transport.invalidate();
             self.visual_drag.invalidate();
@@ -3208,7 +3611,15 @@ impl EditorApp {
             .recovery_candidates
             .get(index)
             .map(|c| c.path.clone())
-            .ok_or_else(|| AppError::Autosave("invalid recovery candidate index".to_owned()))?;
+            .ok_or_else(|| {
+                AppError::Autosave(
+                    self.shell
+                        .catalog
+                        .get("err-recovery-invalid-index")
+                        .unwrap_or("Invalid recovery candidate index.")
+                        .to_owned(),
+                )
+            })?;
         self.require_recovery_snapshot(&path)?;
         let is_second = path
             .file_name()
@@ -3240,7 +3651,10 @@ impl EditorApp {
             self.shell.dialogs.recovery_status = Some(msg.clone());
             return Err(AppError::Autosave(msg));
         }
-        let mut locks = autosave::RecoveryLockIndex::scan(&self.autosave_cfg.autosave_dir)
+        let lock_dir = path
+            .parent()
+            .unwrap_or(&self.autosave_cfg.autosave_dir);
+        let mut locks = autosave::RecoveryLockIndex::scan(lock_dir)
             .map_err(|e| AppError::Autosave(e.to_string()))?;
         if !self
             .recovery_candidate_owner(&self.recovery_candidates[index], &mut locks)
@@ -3480,34 +3894,66 @@ impl EditorApp {
     pub(crate) fn open_drop_batch(&mut self, batch: DropBatch, ctx: &egui::Context) {
         for p in batch.media.into_iter().chain(batch.subs).chain(batch.aux) {
             if let Err(err) = self.open_any(&p, ctx) {
-                self.notify_error(format!("Open failed: {err}"));
+                let err_s = err.to_string();
+                let msg = self.fmt_msg(
+                    "err-open-failed",
+                    &[("error", &err_s)],
+                    &format!("Open failed: {err_s}"),
+                );
+                self.notify_error(msg);
             }
         }
     }
 
     /// Handles files dropped on the window. With unsaved changes and a subtitle in the drop, the
-    /// prompt comes first and dropped media waits for the answer.
+    /// prompt comes first and dropped media and sidecars wait for the answer.
     fn handle_dropped_files(&mut self, dropped: Vec<PathBuf>, ctx: &egui::Context) {
-        let mut batch = DropBatch::from_paths(dropped);
+        let mut valid_dropped = Vec::with_capacity(dropped.len());
+        for path in dropped {
+            if fs::metadata(&path).is_ok_and(|m| m.is_dir()) {
+                let msg = self
+                    .shell
+                    .catalog
+                    .get("err-open-directory-as-subtitle")
+                    .unwrap_or("Selected path is a folder, not a subtitle file.")
+                    .to_owned();
+                self.notify_error(msg);
+                continue;
+            }
+            valid_dropped.push(path);
+        }
+        if valid_dropped.is_empty() {
+            return;
+        }
+        let mut batch = DropBatch::from_paths(valid_dropped);
         self.pending_drop_batch = None;
+        if self.has_unsaved_changes() && !batch.subs.is_empty() {
+            let mut valid_subs = Vec::with_capacity(batch.subs.len());
+            for sub_path in batch.subs.drain(..) {
+                match file_menu::validate_dropped_subtitle_candidate(self, &sub_path) {
+                    Ok(()) => valid_subs.push(sub_path),
+                    Err(err) => {
+                        let err_s = err.to_string();
+                        let msg = self.fmt_msg(
+                            "err-open-failed",
+                            &[("error", &err_s)],
+                            &format!("Open failed: {err_s}"),
+                        );
+                        self.notify_error(msg);
+                    }
+                }
+            }
+            batch.subs = valid_subs;
+        }
         let Some(first_sub) = batch.subs.first().cloned() else {
-            self.open_drop_batch(batch, ctx);
+            if !batch.media.is_empty() || !batch.aux.is_empty() {
+                self.open_drop_batch(batch, ctx);
+            }
             return;
         };
         if !self.has_unsaved_changes() {
             self.open_drop_batch(batch, ctx);
             return;
-        }
-        if batch.media.is_empty() {
-            // Keyframes/timecodes alone belong to the media already open.
-            let aux = std::mem::take(&mut batch.aux);
-            self.open_drop_batch(
-                DropBatch {
-                    aux,
-                    ..DropBatch::default()
-                },
-                ctx,
-            );
         }
         second_sub_bridge::update_second_sub_dirty_menu_flags(self);
         self.shell.file_menu.pending_unsaved_action = Some(
@@ -3668,13 +4114,23 @@ impl EditorApp {
             second_sub_bridge::PendingSecondSubAction::OpenFile => {
                 self.force_close_second_subtitle();
                 if let Err(err) = second_sub_bridge::open_second_sub_via_picker(self) {
-                    self.notify_error(format!("Open second subtitle failed: {err}"));
+                    let msg = self.fmt_msg(
+                        "err-open-second-sub-failed",
+                        &[("error", &err.to_string())],
+                        &format!("Open second subtitle failed: {err}"),
+                    );
+                    self.notify_error(msg);
                 }
             }
             second_sub_bridge::PendingSecondSubAction::OpenFromVideo => {
                 self.force_close_second_subtitle();
                 if let Err(err) = second_sub_bridge::open_second_sub_from_video(self) {
-                    self.notify_error(format!("Open second subtitle from MKV failed: {err}"));
+                    let msg = self.fmt_msg(
+                        "err-open-second-sub-mkv-failed",
+                        &[("error", &err.to_string())],
+                        &format!("Open second subtitle from MKV failed: {err}"),
+                    );
+                    self.notify_error(msg);
                 }
             }
         }
@@ -3683,10 +4139,17 @@ impl EditorApp {
     /// Scans a real `.mkv` file's subtitle tracks (`mkv-subs` + `mkv-import`), populates
     /// `shell.mkv_dialog`, and opens the MKV Import dialog.
     pub fn open_mkv_subtitles(&mut self, mkv_path: &Path) -> Result<usize, AppError> {
+        file_menu::reject_directory_open(self, mkv_path)?;
         let file = File::open(mkv_path)?;
         let mut reader = BufReader::new(file);
-        let tracks =
-            list_tracks_cancellable(&mut reader, None).map_err(|e| AppError::Mkv(e.to_string()))?;
+        let tracks = list_tracks_cancellable(&mut reader, None).map_err(|e| {
+            let err_s = e.to_string();
+            AppError::Mkv(self.fmt_msg(
+                "err-mkv-scan-failed",
+                &[("error", &err_s)],
+                &format!("MKV scan failed: {err_s}"),
+            ))
+        })?;
         let mut picker = TrackPickerModel::from_tracks(&tracks);
         if let Some(first_num) = picker
             .rows()
@@ -3703,6 +4166,7 @@ impl EditorApp {
         self.mkv_picker_records_recent = false;
         self.transport.mkv_picker_from_video = false;
         self.shell.mkv_dialog = MkvImportDialogState::from_picker(picker);
+        self.shell.mkv_dialog.set_grids_from_tracks(&tracks);
         self.mkv_source_path = Some(mkv_path.to_path_buf());
         self.shell.dialogs.open = Some(ActiveDialog::MkvImport);
         Ok(count)
@@ -3713,7 +4177,15 @@ impl EditorApp {
         let mkv_path = self
             .mkv_source_path
             .clone()
-            .ok_or_else(|| AppError::Mkv("no MKV source path set".to_owned()))?;
+            .ok_or_else(|| {
+                AppError::Mkv(
+                    self.shell
+                        .catalog
+                        .get("err-mkv-no-source")
+                        .unwrap_or("No MKV source path set.")
+                        .to_owned(),
+                )
+            })?;
         let (selected, mode) =
             if let Some((pending_sel, pending_mode)) = self.shell.pending_mkv_import.take() {
                 (pending_sel, pending_mode)
@@ -3912,13 +4384,22 @@ impl EditorApp {
         {
             write_atomic(&dest, report.as_bytes())
                 .map_err(|e| AppError::Autosave(e.to_string()))?;
-            self.notify_status(format!("Exported problem report to {}", dest.display()));
+            let path_display = dest.display().to_string();
+            let msg = self.fmt_msg(
+                "status-exported-problem-report",
+                &[("path", &path_display)],
+                &format!("Exported problem report to {path_display}"),
+            );
+            self.notify_status(msg);
             return Ok(());
         }
         self.clipboard.clone_from(&report);
         self.shell.clipboard_preview_lines = self.clipboard.lines().count();
         self.shell.pending_copy_text = Some(report);
-        self.notify_status("Copied problem report to clipboard.");
+        self.notify_cat(
+            "status-copied-problem-report",
+            "Copied problem report to clipboard.",
+        );
         Ok(())
     }
 
@@ -4859,7 +5340,17 @@ impl EditorApp {
             }
             "edit/revert" => {
                 if let Some(path) = self.current_path.clone() {
-                    self.open_file(&path)?;
+                    self.preserving_second_on_revert = true;
+                    let res = self.open_file(&path);
+                    if self.pending_post_open.is_some() {
+                        self.deferred_revert_preserve_second = true;
+                    }
+                    self.preserving_second_on_revert = false;
+                    res?;
+                    if let Some(ref mut sec) = self.second_sub {
+                        sec.sync_main_classes_from(self.shell.grid.model.line_class_index());
+                    }
+                    second_sub_bridge::update_second_sub_dirty_menu_flags(self);
                     let name = self.shell.script_name.clone();
                     let msg = self.fmt_msg(
                         "status-reverted-script",
@@ -5980,12 +6471,22 @@ impl EditorApp {
             .doc
             .sync_folds_to_script(self.shell.grid.model.folds())
         {
-            self.notify_error(format!("Failed to persist fold state: {err}"));
+            let msg = self.fmt_msg(
+                "err-persist-fold-state",
+                &[("error", &err.to_string())],
+                &format!("Failed to persist fold state: {err}"),
+            );
+            self.notify_error(msg);
         }
         let sel = self.shell.grid.model.selected_indices();
         let act = self.shell.grid.model.active_row();
         if let Err(err) = self.shell.doc.try_set_selection(act, &sel) {
-            self.notify_error(format!("Failed to update selection: {err}"));
+            let msg = self.fmt_msg(
+                "err-update-selection",
+                &[("error", &err.to_string())],
+                &format!("Failed to update selection: {err}"),
+            );
+            self.notify_error(msg);
         }
     }
 
@@ -12316,16 +12817,32 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
         .clear();
         assert_eq!(app.current_path.as_ref(), Some(&sub_path));
         assert!(app.second_sub.is_some());
+        // FILE-NEW-04: dropped sidecars must wait for UnsavedChangesPrompt confirmation
+        // instead of mutating the dirty document's active session.
+        assert!(app.shell.loaded_keyframes.is_empty());
+        assert!(app.shell.loaded_timecodes.is_none());
+        assert!(app.shell.keyframes_path.is_none());
+        assert!(app.shell.timecodes_path.is_none());
+        assert_eq!(
+            app.shell.file_menu.pending_unsaved_action,
+            Some(ui_shell::file_menu_state::UnsavedPendingAction::OpenRecent(
+                drop_ass.clone()
+            ))
+        );
+
+        app.execute_command("file/unsaved/discard_and_continue")
+            .expect("confirm discard");
+        let ctx2 = egui::Context::default();
+        ctx2.run_ui(egui::RawInput::default(), |ui| {
+            app.show(ui, &FallbackClock);
+        })
+        .textures_delta
+        .clear();
+        assert_eq!(app.current_path.as_ref(), Some(&drop_ass));
         assert_eq!(app.shell.loaded_keyframes, vec![0, 48, 96]);
         assert!(app.shell.loaded_timecodes.is_some());
         assert_eq!(app.shell.keyframes_path.as_ref(), Some(&kf_path));
         assert_eq!(app.shell.timecodes_path.as_ref(), Some(&tc_path));
-        assert_eq!(
-            app.shell.file_menu.pending_unsaved_action,
-            Some(ui_shell::file_menu_state::UnsavedPendingAction::OpenRecent(
-                drop_ass
-            ))
-        );
     }
 
     const W19_ASS: &str = "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Line\n";
@@ -14448,6 +14965,56 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
             "H-18: steady-state audio scroll queries must perform 0 reallocations on inactive_spans"
         );
     }
+
+    #[test]
+    fn w23_f5_item_i_fallback_recovery_dir_discovered_and_recovered() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let blocked_primary = root.path().join("blocked_primary");
+        fs::write(&blocked_primary, b"blocker").expect("write blocker");
+        let fallback_dir = root.path().join("isolated_fallback");
+        fs::create_dir_all(&fallback_dir).expect("mkdir fallback");
+
+        let ass_sample = concat!(
+            "[Script Info]\nScriptType: v4.00+\n\n[Events]\n",
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+            "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,FallbackLine\n",
+        );
+        let dump_path = fallback_dir.join("crashed-1700000000000-CRASH-RECOVERY.ass");
+        fs::write(&dump_path, ass_sample).expect("write fallback snapshot");
+
+        let mut app = EditorApp::new_without_demo_media(EditorApp::default_untitled_script());
+        app.autosave_cfg.autosave_dir = blocked_primary;
+        app.fallback_recovery_dir = Some(fallback_dir);
+
+        assert_eq!(app.check_crash_recovery(), 1);
+        assert_eq!(app.recovery_candidates[0].path, dump_path);
+        app.recover_candidate(0).expect("recover from fallback");
+        assert_eq!(
+            app.shell
+                .doc
+                .script()
+                .events()
+                .next()
+                .expect("event")
+                .text(),
+            "FallbackLine"
+        );
+        assert!(app.recovery_candidates.is_empty());
+    }
+}
+
+#[derive(Default)]
+struct RecoveryBuckets {
+    main: Vec<RecoveryCandidate>,
+    second: Vec<RecoveryCandidate>,
+    orphan: Vec<RecoveryCandidate>,
+    seen: HashSet<PathBuf>,
+}
+
+#[derive(Debug)]
+pub(crate) enum AssEncodeError {
+    Unmappable { encoding: String, snap: String },
+    Format { message: String },
 }
 
 pub mod file_menu;

@@ -226,14 +226,88 @@ pub fn show_error_loading_modal(app: &mut EditorApp, raw_err: &str) {
     app.shell.status_message = clean;
 }
 
+pub(crate) fn reject_directory_open(app: &EditorApp, path: &Path) -> Result<(), AppError> {
+    if fs::metadata(path).is_ok_and(|m| m.is_dir()) {
+        return Err(AppError::Document(
+            app.shell
+                .catalog
+                .get("err-open-directory-as-subtitle")
+                .unwrap_or("Selected path is a folder, not a subtitle file.")
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn invalid_binary_subtitle_error(app: &EditorApp) -> AppError {
+    AppError::Document(
+        app.shell
+            .catalog
+            .get("err-invalid-binary-subtitle")
+            .unwrap_or("Binary data cannot be loaded as text subtitles.")
+            .to_owned(),
+    )
+}
+
+pub(crate) fn validate_dropped_subtitle_candidate(
+    app: &EditorApp,
+    path: &Path,
+) -> Result<(), AppError> {
+    reject_directory_open(app, path)?;
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if SubtitleFormat::is_matroska_extension(&ext)
+        || SubtitleFormat::from_extension(&ext) == Some(SubtitleFormat::EbuStl)
+    {
+        let _ = fs::File::open(path)?;
+        return Ok(());
+    }
+    let bytes = fs::read(path)?;
+    if matches!(ext.as_str(), "ass" | "ssa") {
+        if let Some((decoded, _)) = ass_core::charset::decode_bomless_wide(&bytes) {
+            if !decoded.trim().is_empty()
+                && !crate::dialogs_extra_bridge::looks_like_ass_or_ssa(&decoded)
+            {
+                return Err(invalid_binary_subtitle_error(app));
+            }
+            return Ok(());
+        }
+        if subtitle_formats::is_invalid_binary_subtitle(&bytes) {
+            return Err(invalid_binary_subtitle_error(app));
+        }
+        return Ok(());
+    }
+    if subtitle_formats::is_invalid_binary_subtitle(&bytes) {
+        return Err(invalid_binary_subtitle_error(app));
+    }
+    Ok(())
+}
+
 /// Opens a Matroska container (`.mkv`, `.mks`, `.mka`). If it contains exactly 1 subtitle track,
 /// imports it directly into the document without opening the picker; otherwise opens `MkvImport`.
 /// Records the container in Recent Subtitles only after the import is applied.
 pub fn open_mkv_subtitles_or_auto_import(app: &mut EditorApp, path: &Path) -> Result<(), AppError> {
+    reject_directory_open(app, path)?;
+    app.transport.mkv_picker_for_second_sub = None;
+    if app.wake_ctx.is_some() {
+        crate::mkv_host::start_mkv_scan_job(app, path);
+        app.mkv_picker_records_recent = true;
+        app.transport.mkv_picker_from_video = false;
+        return Ok(());
+    }
     let file = fs::File::open(path)?;
     let mut reader = BufReader::new(file);
-    let tracks = mkv_subs::list_tracks_cancellable(&mut reader, None)
-        .map_err(|e| AppError::Mkv(e.to_string()))?;
+    let tracks = mkv_subs::list_tracks_cancellable(&mut reader, None).map_err(|e| {
+        let err_text = e.to_string();
+        AppError::Mkv(app.fmt_msg(
+            "err-mkv-scan-failed",
+            &[("error", &err_text)],
+            &format!("MKV scan failed: {err_text}"),
+        ))
+    })?;
     let picker = TrackPickerModel::from_tracks(&tracks);
     let selectable: Vec<u64> = picker
         .rows()
@@ -257,7 +331,12 @@ pub fn open_mkv_subtitles_or_auto_import(app: &mut EditorApp, path: &Path) -> Re
                     &[],
                     &app.shell.catalog,
                 );
-                return Err(AppError::Mkv(err.to_string()));
+                let err_text = err.to_string();
+                return Err(AppError::Mkv(app.fmt_msg(
+                    "err-mkv-import-failed",
+                    &[("error", &err_text)],
+                    &format!("MKV import failed: {err_text}"),
+                )));
             }
         };
         let _ = crate::mkv_host::apply_imported_mkv_output(app, path, out, &warnings, true)?;
@@ -337,6 +416,7 @@ pub fn open_subtitle_interactive(
     path: &Path,
     explicit_encoding: Option<&str>,
 ) -> Result<(), AppError> {
+    reject_directory_open(app, path)?;
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -346,6 +426,10 @@ pub fn open_subtitle_interactive(
         return app.open_file(path);
     }
     if ext == "txt" {
+        let (bytes, _stamp) = DiskStamp::read(path)?;
+        if explicit_encoding.is_none() && subtitle_formats::is_invalid_binary_subtitle(&bytes) {
+            return Err(invalid_binary_subtitle_error(app));
+        }
         app.shell.file_menu.modal = Some(FileModal::TxtImportOptions {
             path: path.to_path_buf(),
             encoding: explicit_encoding.map(str::to_owned),
@@ -396,8 +480,25 @@ pub fn open_subtitle_any_format_with_options(
 fn validate_or_decode_zero_event_ass(
     app: &EditorApp,
     bytes: &[u8],
-) -> Result<Option<(&'static str, String)>, AppError> {
-    if let Some((enc_name, decoded)) = crate::dialogs_extra_bridge::detect_bomless_utf16(bytes) {
+) -> Result<Option<(&'static str, bool, String)>, AppError> {
+    if bytes.starts_with(&[0xFF, 0xFE, 0x00, 0x00])
+        || bytes.starts_with(&[0x00, 0x00, 0xFE, 0xFF])
+        || bytes.starts_with(&[0xFF, 0xFE])
+        || bytes.starts_with(&[0xFE, 0xFF])
+    {
+        let (decoded, enc) = ass_core::charset::decode_bytes_cow(bytes);
+        if !crate::dialogs_extra_bridge::looks_like_ass_or_ssa(&decoded) {
+            return Err(AppError::Document(
+                app.shell
+                    .catalog
+                    .get("err-invalid-ass-ssa")
+                    .unwrap_or("Not a valid ASS/SSA subtitle file.")
+                    .to_owned(),
+            ));
+        }
+        return Ok(Some((enc.name, enc.has_bom, decoded.into_owned())));
+    }
+    if let Some((decoded, enc)) = ass_core::charset::decode_bomless_wide(bytes) {
         if !decoded.trim().is_empty()
             && !crate::dialogs_extra_bridge::looks_like_ass_or_ssa(&decoded)
         {
@@ -409,25 +510,10 @@ fn validate_or_decode_zero_event_ass(
                     .to_owned(),
             ));
         }
-        return Ok(Some((enc_name, decoded)));
+        return Ok(Some((enc.name, enc.has_bom, decoded.into_owned())));
     }
-    let (decoded_raw, is_utf16_bom) = if bytes.starts_with(&[0xFF, 0xFE]) {
-        (
-            crate::dialogs_extra_bridge::decode_with_encoding_fallback(bytes, "UTF-16LE"),
-            true,
-        )
-    } else if bytes.starts_with(&[0xFE, 0xFF]) {
-        (
-            crate::dialogs_extra_bridge::decode_with_encoding_fallback(bytes, "UTF-16BE"),
-            true,
-        )
-    } else {
-        (String::from_utf8_lossy(bytes).into_owned(), false)
-    };
-    let is_binary = !is_utf16_bom
-        && bytes
-            .iter()
-            .any(|&b| b == 0 || (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r' | 0x1B)));
+    let decoded_raw = String::from_utf8_lossy(bytes);
+    let is_binary = subtitle_formats::is_invalid_binary_subtitle(bytes);
     if is_binary || !crate::dialogs_extra_bridge::looks_like_ass_or_ssa(&decoded_raw) {
         return Err(AppError::Document(
             app.shell
@@ -447,6 +533,7 @@ fn open_subtitle_any_format_inner(
     opts: &OpenOptions,
     defer_microdvd_fps: bool,
 ) -> Result<bool, AppError> {
+    reject_directory_open(app, path)?;
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -464,6 +551,14 @@ fn open_subtitle_any_format_inner(
     }
 
     let (bytes, stamp) = DiskStamp::read(path)?;
+    if !matches!(
+        SubtitleFormat::from_extension(&ext),
+        Some(SubtitleFormat::Ass | SubtitleFormat::Ssa | SubtitleFormat::EbuStl)
+    ) && opts.encoding.is_none()
+        && subtitle_formats::is_invalid_binary_subtitle(&bytes)
+    {
+        return Err(invalid_binary_subtitle_error(app));
+    }
     let (script, format, detected_encoding, warnings) = if ext == "srt" && bytes.is_empty() {
         (
             ScriptFile::new_default(),
@@ -507,7 +602,7 @@ fn open_subtitle_any_format_inner(
                 if matches!(opened.format, SubtitleFormat::Ass | SubtitleFormat::Ssa)
                     && opened.script.events().count() == 0
                     && !bytes.is_empty()
-                    && let Some((enc_name, decoded)) =
+                    && let Some((enc_name, has_bom, decoded)) =
                         validate_or_decode_zero_event_ass(app, &bytes)?
                 {
                     let mut all_warns = opened.warnings;
@@ -530,7 +625,7 @@ fn open_subtitle_any_format_inner(
                         }));
                         parsed.value
                     };
-                    script.has_bom = decoded.starts_with('\u{FEFF}');
+                    script.has_bom = has_bom || decoded.starts_with('\u{FEFF}');
                     apply_opened_subtitle_script(
                         app,
                         path,
@@ -650,6 +745,7 @@ pub(crate) fn apply_opened_subtitle_script(
         .events_section()
         .map_or(0, ass_core::EventsSection::event_count);
 
+    app.recovery_origin_dir = None;
     if is_ass {
         app.current_path = Some(path.to_path_buf());
         if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
@@ -673,18 +769,13 @@ pub(crate) fn apply_opened_subtitle_script(
         crate::dialogs_extra_bridge::restore_ui_state_links_on_open(app, event_count, path);
         crate::dialogs_extra_bridge::apply_pending_project_video_view(app);
     }
-    let mut opened_msg = String::new();
-    if !app.shell.catalog.format_into(
+    let script_name = app.shell.script_name.clone();
+    let fallback = format!("Opened '{script_name}' ({detected_encoding})");
+    app.shell.set_status_localized(
         "status-opened-with-encoding",
-        &[
-            ("file", app.shell.script_name.as_str()),
-            ("encoding", detected_encoding),
-        ],
-        &mut opened_msg,
-    ) {
-        opened_msg = format!("Opened '{}' ({detected_encoding})", app.shell.script_name);
-    }
-    app.shell.status_message = opened_msg;
+        &[("file", &script_name), ("encoding", detected_encoding)],
+        &fallback,
+    );
 }
 
 /// Saves or exports the active script to `dest` in any supported subtitle format determined by
@@ -768,7 +859,6 @@ pub fn save_subtitle_any_format_for(
         let has_bom = app.second_sub.as_ref().is_some_and(|s| s.doc.has_bom());
         app.save_second_subtitle_as_with_encoding(dest, norm_enc, has_bom)?;
         crate::second_sub_bridge::update_second_sub_dirty_menu_flags(app);
-        app.shell.record_recent_file(dest.to_path_buf());
         return Ok(());
     }
     let opts = WriteOptions {
@@ -791,8 +881,10 @@ pub fn save_subtitle_any_format_for(
     if !is_second && fmt == SubtitleFormat::Ass {
         app.cancel_pending_main_autosaves();
     }
+    let mut rebased_garbage = project::GarbageSectionPatch::Unchanged;
     let (bytes, has_bom) = if is_second {
         let write_res = {
+            let second_origin = app.second_sub_recovery_origin_dir.as_deref();
             let sec = app.second_sub.as_mut().ok_or_else(|| {
                 AppError::Document(
                     app.shell
@@ -806,8 +898,31 @@ pub fn save_subtitle_any_format_for(
                 .flush_amend()
                 .map_err(|e| AppError::Document(e.to_string()))?;
             let bom = sec.doc.has_bom();
-            subtitle_formats::write_subtitle_bytes_with_bom(sec.doc.script(), fmt, &opts, bom)
-                .map(|written| (written, bom))
+            if fmt == SubtitleFormat::Ass {
+                let old_dir = sec
+                    .path
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .and_then(Path::to_str);
+                let origin_dir = second_origin.and_then(Path::to_str);
+                rebased_garbage = match dest.parent().and_then(Path::to_str) {
+                    Some(nd) => project::patch_rebased_project_links_for_save(
+                        sec.doc.script(),
+                        old_dir.or(origin_dir),
+                        nd,
+                    ),
+                    None => project::GarbageSectionPatch::Unchanged,
+                };
+            }
+            if matches!(rebased_garbage, project::GarbageSectionPatch::Unchanged) {
+                subtitle_formats::write_subtitle_bytes_with_bom(sec.doc.script(), fmt, &opts, bom)
+                    .map(|written| (written, bom))
+            } else {
+                let mut patched_script = sec.doc.script().clone();
+                crate::apply_garbage_patch_to_script(&mut patched_script, rebased_garbage.clone());
+                subtitle_formats::write_subtitle_bytes_with_bom(&patched_script, fmt, &opts, bom)
+                    .map(|written| (written, bom))
+            }
         };
         write_res.map_err(|e| {
             map_write_subtitle_error(
@@ -825,12 +940,21 @@ pub fn save_subtitle_any_format_for(
             .flush_amend()
             .map_err(|e| AppError::Document(e.to_string()))?;
         let bom = app.shell.doc.has_bom();
-        let write_res = subtitle_formats::write_subtitle_bytes_with_bom(
-            app.shell.doc.script(),
-            fmt,
-            &opts,
-            bom,
-        );
+        if fmt == SubtitleFormat::Ass {
+            rebased_garbage = app.save_garbage_patch_for_dest(Some(dest));
+        }
+        let write_res = if matches!(rebased_garbage, project::GarbageSectionPatch::Unchanged) {
+            subtitle_formats::write_subtitle_bytes_with_bom(
+                app.shell.doc.script(),
+                fmt,
+                &opts,
+                bom,
+            )
+        } else {
+            let mut patched_script = app.shell.doc.script().clone();
+            crate::apply_garbage_patch_to_script(&mut patched_script, rebased_garbage.clone());
+            subtitle_formats::write_subtitle_bytes_with_bom(&patched_script, fmt, &opts, bom)
+        };
         let written = write_res.map_err(|e| {
             map_write_subtitle_error(
                 app,
@@ -858,15 +982,23 @@ pub fn save_subtitle_any_format_for(
     if fmt == SubtitleFormat::Ass {
         if is_second {
             if let Some(ref mut sec) = app.second_sub {
+                if !matches!(rebased_garbage, project::GarbageSectionPatch::Unchanged) {
+                    crate::apply_garbage_patch_to_doc(&mut sec.doc, rebased_garbage);
+                }
                 sec.mark_saved_at_path(dest, second_sub::SecondSubFormat::Ass, norm_enc, stamp);
                 sec.doc.set_encoding_metadata(norm_enc, has_bom);
             }
+            app.second_sub_recovery_origin_dir = None;
             app.finish_second_sub_save(second_path_changed);
         } else {
+            if !matches!(rebased_garbage, project::GarbageSectionPatch::Unchanged) {
+                crate::apply_garbage_patch_to_doc(&mut app.shell.doc, rebased_garbage);
+            }
             app.shell
                 .doc
                 .mark_saved_at_with_bom(dest, norm_enc, has_bom, stamp);
             app.current_path = Some(dest.to_path_buf());
+            app.recovery_origin_dir = None;
             if let Some(name) = dest.file_name().and_then(|s| s.to_str()) {
                 name.clone_into(&mut app.shell.script_name);
             }
@@ -885,7 +1017,9 @@ pub fn save_subtitle_any_format_for(
         sec.doc.set_encoding_metadata(norm_enc, has_bom);
         app.finish_second_sub_save(second_path_changed);
     }
-    app.shell.record_recent_file(dest.to_path_buf());
+    if !is_second && fmt == SubtitleFormat::Ass {
+        app.shell.record_recent_file(dest.to_path_buf());
+    }
     Ok(())
 }
 
@@ -947,8 +1081,8 @@ pub fn save_as_interactive(app: &mut EditorApp, is_second: bool) -> Result<bool,
             app.save_second_subtitle_as(&dest)?;
         } else {
             app.save_as(&dest)?;
+            app.shell.record_recent_file(dest);
         }
-        app.shell.record_recent_file(dest);
         return Ok(true);
     }
     if fmt == SubtitleFormat::MicroDvd {
@@ -999,18 +1133,48 @@ pub fn persist_live_settings_and_spawn_new_window(app: &mut EditorApp) -> Result
     let (settings_path, base, live) = app.prepare_new_window_settings_snapshot();
     if let Some(path) = settings_path {
         let (tx, rx) = mpsc::channel();
+        let locale = app.shell.catalog.locale();
         let handle = std::thread::Builder::new()
             .name("hlouis-new-window".to_owned())
             .spawn(move || {
-                let res = settings::merge_settings_file(&path, &base, &live)
-                    .map_err(|e| format!("Failed to persist settings for new window: {e}"))
-                    .and_then(|()| {
-                        std::process::Command::new(&exe)
-                            .spawn()
-                            .map(|_| ())
-                            .map_err(|e| format!("Failed to spawn new window: {e}"))
-                    });
-                let _ = tx.send(res);
+                let outcome = match settings::merge_settings_file(&path, &base, &live) {
+                    Ok(()) => {
+                        let error = std::process::Command::new(&exe).spawn().err().map(|e| {
+                            let cat = Catalog::for_locale(locale);
+                            let err_text = e.to_string();
+                            let mut msg = String::new();
+                            if !cat.format_into(
+                                "err-new-window-spawn",
+                                &[("error", &err_text)],
+                                &mut msg,
+                            ) {
+                                msg = format!("Failed to spawn new window: {err_text}");
+                            }
+                            msg
+                        });
+                        crate::transport::NewWindowLaunchOutcome {
+                            saved_settings: Some((path, live)),
+                            error,
+                        }
+                    }
+                    Err(e) => {
+                        let cat = Catalog::for_locale(locale);
+                        let err_text = e.to_string();
+                        let mut msg = String::new();
+                        if !cat.format_into(
+                            "err-new-window-persist-settings",
+                            &[("error", &err_text)],
+                            &mut msg,
+                        ) {
+                            msg = format!("Failed to persist settings for new window: {err_text}");
+                        }
+                        crate::transport::NewWindowLaunchOutcome {
+                            saved_settings: None,
+                            error: Some(msg),
+                        }
+                    }
+                };
+                let _ = tx.send(outcome);
             })?;
         app.transport.new_window_launchers.push((rx, handle));
     } else {
@@ -1603,6 +1767,7 @@ pub(crate) fn poll_fonts_collector(app: &mut EditorApp) {
                     app.shell.fonts_check.progress = 1.0;
                     app.shell.fonts_check.progress_status.clear();
                     app.shell.fonts_check.log_lines = out.log_lines;
+                    app.shell.fonts_check.report_locale = Some(app.shell.catalog.locale());
                     app.shell.fonts_check.report = Some(out.report);
                     if out.output_dir.is_some() {
                         app.shell.fonts_check.last_output_dir = out.output_dir;
@@ -1692,6 +1857,7 @@ pub(crate) fn run_file_menu_host_command(
                 "dlg-pick-open-subtitles",
                 "Open subtitles",
             ) {
+                reject_directory_open(app, &path)?;
                 crate::dialogs_extra_bridge::choose_subtitle_encoding(app, &path)?;
             }
         }
@@ -1712,16 +1878,14 @@ pub(crate) fn run_file_menu_host_command(
                 let name = path
                     .file_name()
                     .and_then(|s| s.to_str())
-                    .unwrap_or("autosave");
-                let mut msg = String::new();
-                if !app.shell.catalog.format_into(
+                    .unwrap_or("autosave")
+                    .to_owned();
+                let fallback = format!("Recovered autosave snapshot '{name}' (Save As to save)");
+                app.shell.set_status_localized(
                     "status-opened-autosave",
-                    &[("file", name)],
-                    &mut msg,
-                ) {
-                    msg = format!("Recovered autosave snapshot '{name}' (Save As to save)");
-                }
-                app.shell.status_message = msg;
+                    &[("file", &name)],
+                    &fallback,
+                );
             }
         }
         "file/unsaved/save_and_continue" => {
@@ -2114,7 +2278,10 @@ fn run_pending_unsaved_action(
         }
         UnsavedPendingAction::OpenAutosaved => {
             if let Some(dir) = app.shell.file_menu.autosave_dir.clone() {
-                app.shell.file_menu.open_autosave.open_for_dir(dir);
+                app.shell
+                    .file_menu
+                    .open_autosave
+                    .open_for_dirs(dir, Some(recovery::fallback_recovery_dir()));
             }
             app.shell.dialogs.open = Some(ActiveDialog::OpenAutosave);
         }

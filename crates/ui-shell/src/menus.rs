@@ -106,6 +106,8 @@ type GridCtxCacheEntry = (GridCtxWidthKey, f32);
 pub(crate) struct CachedMenuLabels {
     locale: Locale,
     labels: [String; 9],
+    shortcuts_key: Option<(Locale, u64)>,
+    file_shortcuts: [String; 5],
     galley_epoch: ui_theme::GalleyEpoch,
     galley_key: Option<(Locale, u64, u32, u32, u64)>,
     galleys: [Option<Arc<Galley>>; 9],
@@ -120,11 +122,44 @@ impl CachedMenuLabels {
                 let (key, fallback) = MENU_KEYS[i];
                 catalog.get(key).unwrap_or(fallback).to_owned()
             }),
+            shortcuts_key: None,
+            file_shortcuts: std::array::from_fn(|_| String::new()),
             galley_epoch: ui_theme::GalleyEpoch::default(),
             galley_key: None,
             galleys: std::array::from_fn(|_| None),
             grid_ctx_cache: None,
         }
+    }
+
+    pub(crate) fn sync_file_shortcuts(
+        &mut self,
+        locale: Locale,
+        commands: &commands::CommandRegistry,
+    ) {
+        let key = (locale, commands.custom_bindings_hash());
+        if self.shortcuts_key == Some(key) {
+            return;
+        }
+        self.shortcuts_key = Some(key);
+        let is_vi = locale == Locale::Vi;
+        const FILE_CMDS: [&str; 5] = [
+            "subtitle/new",
+            "subtitle/open",
+            "subtitle/save",
+            "subtitle/save/as",
+            "app/exit",
+        ];
+        for (slot, cmd_id) in self.file_shortcuts.iter_mut().zip(FILE_CMDS) {
+            slot.clear();
+            if let Some(lbl) = commands.primary_shortcut_label(cmd_id, is_vi) {
+                *slot = lbl;
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn file_shortcut(&self, index: usize) -> &str {
+        self.file_shortcuts.get(index).map_or("", String::as_str)
     }
 
     pub(crate) fn sync(&mut self, catalog: &Catalog) {
@@ -1711,6 +1746,8 @@ impl AppShell {
     ) {
         let ppp_bits = ppp.to_bits();
         self.cached_menu_labels.sync(&self.catalog);
+        self.cached_menu_labels
+            .sync_file_shortcuts(self.catalog.locale(), &self.commands);
         let epoch = self
             .cached_menu_labels
             .ensure_galleys(ui, theme_rev, menu_h, ppp_bits);
@@ -1800,13 +1837,14 @@ impl AppShell {
                     let can_open_from_video = self.can_open_subtitles_from_video();
                     let can_save = self.can_save_subtitles();
 
+                    let sc_new = self.cached_menu_labels.file_shortcut(0);
                     let lbl_new = self.catalog.get("menu-file-new").unwrap_or("New Subtitles");
                     if styled_menu_item_w(
                         ui,
                         tex_id,
                         Some(MenuIcon::NewSubtitles),
                         lbl_new,
-                        "Ctrl+N",
+                        sc_new,
                         true,
                         file_inner_w,
                     )
@@ -1816,6 +1854,7 @@ impl AppShell {
                         ui.close();
                     }
 
+                    let sc_open = self.cached_menu_labels.file_shortcut(1);
                     let lbl_open = self
                         .catalog
                         .get("menu-file-open")
@@ -1825,7 +1864,7 @@ impl AppShell {
                         tex_id,
                         Some(MenuIcon::OpenSubtitles),
                         lbl_open,
-                        "Ctrl+O",
+                        sc_open,
                         true,
                         file_inner_w,
                     )
@@ -1901,13 +1940,14 @@ impl AppShell {
                         ui.close();
                     }
 
+                    let sc_save = self.cached_menu_labels.file_shortcut(2);
                     let lbl_save = self.catalog.get("menu-file-save").unwrap_or("Save Subtitles");
                     if styled_menu_item_w(
                         ui,
                         tex_id,
                         Some(MenuIcon::SaveSubtitles),
                         lbl_save,
-                        "Ctrl+S",
+                        sc_save,
                         can_save,
                         file_inner_w,
                     )
@@ -1917,6 +1957,7 @@ impl AppShell {
                         ui.close();
                     }
 
+                    let sc_save_as = self.cached_menu_labels.file_shortcut(3);
                     let lbl_save_as = self
                         .catalog
                         .get("menu-file-save-as")
@@ -1926,7 +1967,7 @@ impl AppShell {
                         tex_id,
                         Some(MenuIcon::SaveSubtitlesAs),
                         lbl_save_as,
-                        "Ctrl+Shift+S",
+                        sc_save_as,
                         true,
                         file_inner_w,
                     )
@@ -2070,13 +2111,14 @@ impl AppShell {
                         ui.close();
                     }
 
+                    let sc_exit = self.cached_menu_labels.file_shortcut(4);
                     let lbl_exit = self.catalog.get("menu-file-exit").unwrap_or("Exit");
                     if styled_menu_item_w(
                         ui,
                         tex_id,
                         None,
                         lbl_exit,
-                        "Ctrl+Q",
+                        sc_exit,
                         true,
                         file_inner_w,
                     )

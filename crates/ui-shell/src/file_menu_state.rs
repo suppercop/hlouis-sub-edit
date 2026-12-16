@@ -471,15 +471,65 @@ fn mru_list_sig(list: &[PathBuf], limit: usize) -> u64 {
     h
 }
 
+fn mru_path_fallback_key(path: &Path) -> PathBuf {
+    let normalized: PathBuf = std::path::absolute(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .components()
+        .collect();
+    #[cfg(windows)]
+    {
+        let mut s = normalized.to_string_lossy().into_owned();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            s = format!(r"\\{rest}");
+        } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+            s = rest.to_owned();
+        }
+        PathBuf::from(s.replace('/', r"\").to_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        normalized
+    }
+}
+
+fn mru_path_dedup_key(path: &Path) -> PathBuf {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| {
+        std::path::absolute(path)
+            .unwrap_or_else(|_| path.to_path_buf())
+            .components()
+            .collect()
+    });
+    #[cfg(windows)]
+    {
+        let mut s = resolved.to_string_lossy().into_owned();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            s = format!(r"\\{rest}");
+        } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+            s = rest.to_owned();
+        }
+        PathBuf::from(s.replace('/', r"\").to_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        resolved
+    }
+}
+
 fn record_mru_path(list: &mut Vec<PathBuf>, path: PathBuf, limit: usize) {
     let cap = limit.clamp(1, 64);
-    list.retain(|p| p != &path);
+    let key = mru_path_dedup_key(&path);
+    let fallback_key = mru_path_fallback_key(&path);
+    list.retain(|p| mru_path_dedup_key(p) != key && mru_path_fallback_key(p) != fallback_key);
     list.insert(0, path);
     list.truncate(cap);
 }
 
 fn remove_mru_path(list: &mut Vec<PathBuf>, path: &Path) {
-    list.retain(|p| p.as_path() != path);
+    let key = mru_path_dedup_key(path);
+    let fallback_key = mru_path_fallback_key(path);
+    list.retain(|p| {
+        mru_path_dedup_key(p.as_path()) != key && mru_path_fallback_key(p.as_path()) != fallback_key
+    });
 }
 
 #[inline]
@@ -952,7 +1002,7 @@ impl AppShell {
 
     /// Synchronizes Untitled / script-folder state and opens the Fonts Collector dialog.
     pub(crate) fn open_fonts_collector_dialog(&mut self) {
-        self.fonts_check.report = None;
+        self.fonts_check.prepare_new_run();
         let is_untitled = self.doc.path().is_none();
         self.fonts_check.is_untitled = is_untitled;
         self.fonts_check.script_folder = self
@@ -985,7 +1035,7 @@ impl AppShell {
                         Some(UnsavedPendingAction::OpenSubtitles);
                     self.dialogs.open = Some(ActiveDialog::UnsavedChangesPrompt);
                 } else {
-                    self.pending_commands.push("subtitle/open".to_owned());
+                    self.push_pending_command_dedup("subtitle/open");
                 }
                 true
             }
@@ -994,8 +1044,7 @@ impl AppShell {
                     self.file_menu.pending_unsaved_action = Some(UnsavedPendingAction::OpenCharset);
                     self.dialogs.open = Some(ActiveDialog::UnsavedChangesPrompt);
                 } else {
-                    self.pending_commands
-                        .push("subtitle/open/charset".to_owned());
+                    self.push_pending_command_dedup("subtitle/open/charset");
                 }
                 true
             }
@@ -1006,7 +1055,9 @@ impl AppShell {
                     self.dialogs.open = Some(ActiveDialog::UnsavedChangesPrompt);
                 } else {
                     if let Some(dir) = self.file_menu.autosave_dir.clone() {
-                        self.file_menu.open_autosave.open_for_dir(dir);
+                        self.file_menu
+                            .open_autosave
+                            .open_for_dirs(dir, Some(recovery::fallback_recovery_dir()));
                     }
                     self.dialogs.open = Some(ActiveDialog::OpenAutosave);
                 }
@@ -1014,7 +1065,7 @@ impl AppShell {
             }
             "subtitle/open/video" => {
                 // The host scans first; the actual import result determines what it replaces.
-                self.pending_commands.push("subtitle/open/video".to_owned());
+                self.push_pending_command_dedup("subtitle/open/video");
                 true
             }
             "subtitle/open/recent" => {
@@ -1083,11 +1134,17 @@ impl AppShell {
             .as_deref()
             .filter(|s| !s.is_empty())
             .unwrap_or(sec_fallback);
-        let combined;
+        let mut combined = String::new();
         let file_label = if !main_dirty && sec_dirty {
             sec_label
         } else if main_dirty && sec_dirty {
-            combined = format!("{main_label} & {sec_label}");
+            if !self.catalog.format_into(
+                "dlg-unsaved-both-names",
+                &[("main", main_label), ("second", sec_label)],
+                &mut combined,
+            ) {
+                combined = format!("{main_label} & {sec_label}");
+            }
             &combined
         } else {
             main_label
@@ -1172,13 +1229,15 @@ impl AppShell {
                 self.dialogs.open = None;
             }
             ExportDialogAction::RequestSavePath => {
+                self.flush_editbox_before_dialog();
+                if !self.commit_dirty_karaoke_before_dialog() {
+                    self.dialogs.open = None;
+                    return;
+                }
                 if !self.export_dialog.headless_no_rfd
                     && let Some(hook) = ui_dialogs_extra::native_file_dialog_hook()
                 {
-                    let all_label = self
-                        .catalog
-                        .get("dlg-pick-all-supported-formats")
-                        .unwrap_or("All Supported Formats");
+                    let filters = ui_dialogs_extra::localized_export_file_filters(&self.catalog);
                     let tc = self.loaded_timecodes.as_ref().or_else(|| {
                         self.playback
                             .as_ref()
@@ -1192,21 +1251,7 @@ impl AppShell {
                         tc,
                         &self.catalog,
                         &mut runners,
-                        &[(
-                            all_label,
-                            &[
-                                "ass",
-                                "stl",
-                                "encore.txt",
-                                "sub",
-                                "srt",
-                                "ssa",
-                                "ttxt",
-                                "txt",
-                                "vtt",
-                                "transtation.txt",
-                            ],
-                        )],
+                        &filters,
                     );
                     self.handle_export_dialog_action(next_act);
                 }

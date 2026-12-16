@@ -113,10 +113,11 @@ pub(crate) fn update_second_sub_dirty_menu_flags(app: &mut EditorApp) {
 
 /// Restores remembered second-subtitle settings for `main_path` (if any exist on disk).
 pub(crate) fn restore_per_file_prefs(app: &mut EditorApp, main_path: &Path) {
-    if app
-        .second_sub
-        .as_ref()
-        .is_some_and(second_sub_has_unsaved_changes)
+    if app.preserving_second_on_revert
+        || app
+            .second_sub
+            .as_ref()
+            .is_some_and(second_sub_has_unsaved_changes)
     {
         return;
     }
@@ -506,13 +507,27 @@ pub(crate) fn open_second_sub_from_video(app: &mut EditorApp) -> Result<(), AppE
         p.extension().is_some_and(|e| {
             e.eq_ignore_ascii_case("mkv")
                 || e.eq_ignore_ascii_case("mka")
+                || e.eq_ignore_ascii_case("mks")
                 || e.eq_ignore_ascii_case("webm")
         })
     });
-    let pick_path = if let Some(ref mkv_path) = app.mkv_source_path {
-        Some(mkv_path.clone())
-    } else if let Some(vpath) = video_mkv_path {
+    let pick_path = if let Some(vpath) = video_mkv_path {
         Some(vpath.clone())
+    } else if app.video_path.is_some() {
+        // Active loaded video is not a Matroska container; never fall back to a stale MKV picker.
+        if let Some(ref mut dialogs) = app.file_dialogs {
+            dialogs.pick_file(crate::media::PickKind::Mkv)
+        } else {
+            let msg = app
+                .shell
+                .catalog
+                .get("err-open-subtitles-from-video-missing")
+                .unwrap_or("Current video has no subtitle tracks.")
+                .to_owned();
+            return Err(AppError::Mkv(msg));
+        }
+    } else if let Some(ref mkv_path) = app.mkv_source_path {
+        Some(mkv_path.clone())
     } else if let Some(ref mut dialogs) = app.file_dialogs {
         dialogs.pick_file(crate::media::PickKind::Video)
     } else {
@@ -528,16 +543,18 @@ pub(crate) fn open_second_sub_from_video(app: &mut EditorApp) -> Result<(), AppE
         app.notify_status(msg);
         return Ok(());
     };
+    crate::file_menu::reject_directory_open(app, &path)?;
     let f = std::fs::File::open(&path).map_err(|e| AppError::Mkv(e.to_string()))?;
     let tracks = mkv_subs::list_tracks(&mut std::io::BufReader::new(f))
         .map_err(|e| AppError::Mkv(e.to_string()))?;
-    let picker = mkv_import::TrackPickerModel::from_tracks(&tracks);
-    let Some(resolved_track) = picker
+    let mut picker = mkv_import::TrackPickerModel::from_tracks(&tracks);
+    let selectable: Vec<u64> = picker
         .rows()
         .iter()
-        .find(|r| r.selectable)
+        .filter(|r| r.selectable)
         .map(|r| r.track_number)
-    else {
+        .collect();
+    if selectable.is_empty() {
         let msg = app
             .shell
             .catalog
@@ -545,8 +562,68 @@ pub(crate) fn open_second_sub_from_video(app: &mut EditorApp) -> Result<(), AppE
             .unwrap_or("Current video has no subtitle tracks.")
             .to_owned();
         return Err(AppError::Mkv(msg));
+    }
+    if selectable.len() == 1 {
+        app.transport.mkv_picker_for_second_sub = None;
+        app.open_second_subtitle_from_mkv(&path, selectable[0])?;
+        return Ok(());
+    }
+    if let Some(&first_num) = selectable.first()
+        && let Ok(file2) = std::fs::File::open(&path)
+    {
+        let _ = picker.load_preview_cancellable(std::io::BufReader::new(file2), first_num, 5, None);
+    }
+    crate::mkv_host::cancel_mkv_jobs(app);
+    app.mkv_picker_records_recent = false;
+    app.transport.mkv_picker_from_video = true;
+    app.transport.mkv_picker_for_second_sub = Some(path.clone());
+    app.mkv_source_path = Some(path);
+    let mut dialog_state = ui_mkv_import::MkvImportDialogState::from_picker(picker);
+    dialog_state.set_grids_from_tracks(&tracks);
+    app.shell.mkv_dialog = dialog_state;
+    app.shell.dialogs.open = Some(ui_dialogs::ActiveDialog::MkvImport);
+    Ok(())
+}
+
+/// Completes track selection from `ActiveDialog::MkvImport` for
+/// `Subtitle -> Second Subtitle -> From Video`.
+pub(crate) fn import_selected_second_sub_mkv_track(app: &mut EditorApp) -> Result<(), AppError> {
+    let selected = if let Some((pending_sel, _)) = app.shell.pending_mkv_import.take() {
+        pending_sel
+    } else {
+        app.shell.mkv_dialog.selected_track_numbers()
     };
-    app.open_second_subtitle_from_mkv(&path, resolved_track)?;
+    if selected.is_empty() {
+        let msg = app
+            .shell
+            .catalog
+            .get("err-open-subtitles-from-video-missing")
+            .unwrap_or("Current video has no subtitle tracks.")
+            .to_owned();
+        return Err(AppError::Mkv(msg));
+    }
+    if selected.len() > 1 {
+        let msg = app
+            .shell
+            .catalog
+            .get("err-second-sub-mkv-single-track")
+            .unwrap_or("Please select a single subtitle track for the second subtitle.")
+            .to_owned();
+        app.shell.mkv_dialog.status_warning = Some(msg.clone());
+        app.shell.dialogs.open = Some(ui_dialogs::ActiveDialog::MkvImport);
+        return Err(AppError::Mkv(msg));
+    }
+    let Some(mkv_path) = app.transport.mkv_picker_for_second_sub.take() else {
+        let msg = app
+            .shell
+            .catalog
+            .get("err-mkv-no-source")
+            .unwrap_or("No MKV source path set.")
+            .to_owned();
+        return Err(AppError::Mkv(msg));
+    };
+    app.open_second_subtitle_from_mkv(&mkv_path, selected[0])?;
+    app.shell.dialogs.open = None;
     Ok(())
 }
 
@@ -866,8 +943,10 @@ impl EditorApp {
     /// # Errors
     /// Returns [`AppError::Document`] if reading or parsing `path` fails.
     pub fn open_second_subtitle(&mut self, path: &Path) -> Result<(), AppError> {
+        crate::file_menu::reject_directory_open(self, path)?;
         let ctrl =
             SecondSubController::open_path(path).map_err(|e| AppError::Document(e.to_string()))?;
+        self.second_sub_recovery_origin_dir = None;
         self.attach_second_sub_ctrl(ctrl);
         let path_s = path.display().to_string();
         let msg = self.fmt_msg(
@@ -1211,7 +1290,13 @@ impl EditorApp {
             .as_ref()
             .and_then(|s| s.path.clone())
             .ok_or_else(|| {
-                AppError::Document("second subtitle has no file path; use Save As".to_owned())
+                AppError::Document(
+                    self.shell
+                        .catalog
+                        .get("err-second-sub-no-path")
+                        .unwrap_or("second subtitle has no file path; use Save As")
+                        .to_owned(),
+                )
             })?;
         self.save_second_subtitle_as(&dest)?;
         Ok(dest)
@@ -1243,6 +1328,7 @@ impl EditorApp {
     /// controller already records the new path: forget the autosave marker, move the session lock
     /// when the path changed, remember the per-file prefs and refresh the dirty menu flags.
     pub(crate) fn finish_second_sub_save(&mut self, path_changed: bool) {
+        self.second_sub_recovery_origin_dir = None;
         if let Some(ref mut sec) = self.second_sub {
             sec.autosave_enqueued_commit = None;
         }
@@ -1259,6 +1345,45 @@ impl EditorApp {
         encoding_override: Option<(&str, bool)>,
     ) -> Result<(), AppError> {
         crate::file_menu::commit_pending_time_before_save(self, true);
+        let fmt_is_ass = matches!(
+            second_sub::detect_format(dest),
+            None | Some(second_sub::SecondSubFormat::Ass)
+        );
+        let rebased_garbage = {
+            let Some(ref sec) = self.second_sub else {
+                return Err(AppError::Document(
+                    self.shell
+                        .catalog
+                        .get("err-no-second-subtitle")
+                        .unwrap_or("no second subtitle is open")
+                        .to_owned(),
+                ));
+            };
+            if sec.mode != SecondSubMode::Editable {
+                return Err(AppError::Document(SecondSubError::ReadOnly.to_string()));
+            }
+            if fmt_is_ass {
+                let old_dir = sec
+                    .path
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .and_then(Path::to_str);
+                let origin_dir = self
+                    .second_sub_recovery_origin_dir
+                    .as_deref()
+                    .and_then(Path::to_str);
+                match dest.parent().and_then(Path::to_str) {
+                    Some(nd) => project::patch_rebased_project_links_for_save(
+                        sec.doc.script(),
+                        old_dir.or(origin_dir),
+                        nd,
+                    ),
+                    None => project::GarbageSectionPatch::Unchanged,
+                }
+            } else {
+                project::GarbageSectionPatch::Unchanged
+            }
+        };
         let mut save_lock = self.lock_save_destination(dest, true)?;
         let mut autobackup_err: Option<String> = None;
         if self.shell.applied_settings().autosave.backup_enabled
@@ -1273,9 +1398,114 @@ impl EditorApp {
             );
             autobackup_err = Some(msg);
         }
+        if !matches!(rebased_garbage, project::GarbageSectionPatch::Unchanged) {
+            let (enc, has_bom, payload_res) = {
+                let Some(ref mut sec) = self.second_sub else {
+                    return Err(AppError::Document(
+                        self.shell
+                            .catalog
+                            .get("err-no-second-subtitle")
+                            .unwrap_or("no second subtitle is open")
+                            .to_owned(),
+                    ));
+                };
+                sec.doc
+                    .flush_amend()
+                    .map_err(|e| AppError::Document(e.to_string()))?;
+                let (enc, bom) = match encoding_override {
+                    Some((e, b)) => (e.to_owned(), b),
+                    None => (sec.doc.encoding().to_owned(), sec.doc.has_bom()),
+                };
+                let res = Self::encode_ass_payload_bytes(
+                    sec.doc.script(),
+                    &enc,
+                    bom,
+                    rebased_garbage.clone(),
+                );
+                (enc, bom, res)
+            };
+            let bytes = match payload_res {
+                Ok(b) => b,
+                Err(crate::AssEncodeError::Unmappable { encoding, snap }) => {
+                    if let Some(msg) = autobackup_err {
+                        self.push_log_line(format!("ERROR {msg}"));
+                    }
+                    self.pending_save_destination = save_lock.observation.take();
+                    let message = self.open_lossy_encoding_prompt(
+                        dialogs_model::LossyEncodingTarget::Second,
+                        dest,
+                        &encoding,
+                        &snap,
+                    );
+                    return Err(AppError::UnmappableEncoding { encoding, message });
+                }
+                Err(crate::AssEncodeError::Format { message }) => {
+                    if let Some(msg) = autobackup_err {
+                        self.push_log_line(format!("ERROR {msg}"));
+                    }
+                    let dest_s = dest.display().to_string();
+                    let msg = self.fmt_msg(
+                        "warn-save-unmappable-chars",
+                        &[("encoding", &enc), ("path", &dest_s)],
+                        &format!(
+                            "Cannot save cleanly in {enc}: some characters cannot be \
+                             represented when saving '{dest_s}'."
+                        ),
+                    );
+                    self.shell.status_message.clone_from(&msg);
+                    self.notice = Some(msg.clone());
+                    return Err(AppError::Document(format!("{msg}: {message}")));
+                }
+            };
+            let meta = match autosave::write_atomic_metadata_with_publication(
+                dest,
+                &bytes,
+                false,
+                save_lock.publication,
+            ) {
+                Ok(m) => m,
+                Err(error) => {
+                    if let Some(msg) = autobackup_err {
+                        self.push_log_line(format!("ERROR {msg}"));
+                    }
+                    return Err(self.manual_atomic_save_error(dest, &error));
+                }
+            };
+            let stamp = document::DiskStamp::from_bytes(&meta, bytes);
+            if let Some(ref mut sec) = self.second_sub {
+                crate::apply_garbage_patch_to_doc(&mut sec.doc, rebased_garbage);
+                sec.mark_saved_at_path_with_bom(
+                    dest,
+                    SecondSubFormat::Ass,
+                    &enc,
+                    has_bom,
+                    Some(stamp),
+                );
+            }
+            let path_changed = save_lock.path_changed;
+            drop(save_lock);
+            self.finish_second_sub_save(path_changed);
+            let dest_s = dest.display().to_string();
+            let saved_msg = self.fmt_msg(
+                "status-saved-second-sub",
+                &[("path", &dest_s)],
+                &format!("Saved second subtitle: {dest_s}"),
+            );
+            self.notify_status(saved_msg);
+            if let Some(msg) = autobackup_err {
+                self.notify_error(msg);
+            }
+            return Ok(());
+        }
         let save_res = {
             let Some(ref mut sec) = self.second_sub else {
-                return Err(AppError::Document("no second subtitle is open".to_owned()));
+                return Err(AppError::Document(
+                    self.shell
+                        .catalog
+                        .get("err-no-second-subtitle")
+                        .unwrap_or("no second subtitle is open")
+                        .to_owned(),
+                ));
             };
             match encoding_override {
                 Some((enc, bom)) => {
@@ -1316,6 +1546,9 @@ impl EditorApp {
                 | SecondSubError::Document(document::DocumentError::Autosave(error)) => {
                     self.manual_atomic_save_error(dest, error)
                 }
+                SecondSubError::Io(io_err) if autosave::is_sharing_violation_io_error(io_err) => {
+                    self.sharing_violation_save_error(dest, io_err)
+                }
                 _ => self.manual_save_error(dest, &e),
             });
         }
@@ -1335,22 +1568,49 @@ impl EditorApp {
         Ok(())
     }
 
-    /// Returns true only once saved. Save As cancellation and pending `WebVTT`
-    /// confirmation both leave the document open and return false.
+    /// Returns true only once saved. Save As cancellation and pending `WebVTT` or non-ASS
+    /// confirmation both leave the document open and return false (`CORE-16`).
     pub fn save_second_subtitle_or_save_as(&mut self) -> Result<bool, AppError> {
-        if let Some(dest) = self.second_sub.as_ref().and_then(|sec| sec.path.as_ref()) {
-            if second_sub::detect_format(dest) == Some(second_sub::SecondSubFormat::WebVtt) {
-                return crate::file_menu::prompt_second_vtt_save(self, dest.clone());
+        if let Some(dest) = self.second_sub.as_ref().and_then(|sec| sec.path.clone()) {
+            let fmt = second_sub::detect_format(&dest);
+            if fmt == Some(second_sub::SecondSubFormat::WebVtt) {
+                return crate::file_menu::prompt_second_vtt_save(self, dest);
+            }
+            if matches!(
+                fmt,
+                Some(second_sub::SecondSubFormat::Srt | second_sub::SecondSubFormat::Ssa)
+            ) && !self.shell.file_menu.suppress_non_ass_save_notice
+            {
+                self.remember_save_destination(&dest, true)?;
+                let enc = self
+                    .second_sub
+                    .as_ref()
+                    .map_or_else(|| "UTF-8".to_owned(), |s| s.encoding().to_owned());
+                self.shell.file_menu.modal =
+                    Some(ui_shell::file_menu_state::FileModal::NonAssSaveNotice(
+                        ui_shell::file_menu_state::NonAssSaveRequest::new(dest, enc, true, None),
+                    ));
+                return Ok(false);
             }
             let _ = self.save_second_subtitle()?;
             return Ok(true);
         }
         if self.second_sub.is_none() {
-            return Err(AppError::Document("no second subtitle is open".to_owned()));
+            return Err(AppError::Document(
+                self.shell
+                    .catalog
+                    .get("err-no-second-subtitle")
+                    .unwrap_or("no second subtitle is open")
+                    .to_owned(),
+            ));
         }
         if self.file_dialogs.is_none() {
             return Err(AppError::Document(
-                "second subtitle has no file path; use Save As".to_owned(),
+                self.shell
+                    .catalog
+                    .get("err-second-sub-no-path")
+                    .unwrap_or("second subtitle has no file path; use Save As")
+                    .to_owned(),
             ));
         }
         crate::file_menu::save_as_interactive(self, true)
@@ -1378,6 +1638,10 @@ impl EditorApp {
     /// Clears second-subtitle state without overwriting remembered per-file prefs (used on
     /// `new_script` or opening another main document so previous file's prefs stay intact).
     pub(crate) fn clear_second_subtitle_state(&mut self) {
+        if self.preserving_second_on_revert {
+            return;
+        }
+        self.second_sub_recovery_origin_dir = None;
         let was_video_second = video_target_is_second(self);
         if let Some(mut old_sec) = self.second_sub.take() {
             let _ = self

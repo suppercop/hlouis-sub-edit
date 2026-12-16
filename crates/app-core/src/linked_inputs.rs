@@ -63,15 +63,23 @@ impl EditorApp {
         }
         let (links, warnings) = project::read_project_links_with_warnings(self.shell.doc.script());
         for w in warnings {
-            self.notify_status(format!("Project metadata: {w}"));
+            let msg = self.fmt_msg(
+                "status-project-metadata-warning",
+                &[("warning", &w)],
+                &format!("Project metadata: {w}"),
+            );
+            self.notify_status(msg);
         }
         let (candidate, skipped, declared) = self.linked_video_candidate(sub_path, &links);
         let mut errors = Vec::new();
         if let Some(p) = skipped {
-            self.notify_log_only(format!(
-                "Skipped remote linked video outside subtitle root: {}",
-                p.display()
-            ));
+            let path_s = p.display().to_string();
+            let msg = self.fmt_msg(
+                "log-skipped-remote-linked-video",
+                &[("path", &path_s)],
+                &format!("Skipped remote linked video outside subtitle root: {path_s}"),
+            );
+            self.notify_log_only(msg);
         }
         if links.video_file.is_some()
             && let Some(path) = &declared

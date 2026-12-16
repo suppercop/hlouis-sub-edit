@@ -288,15 +288,15 @@ impl AppShell {
             AttachmentKind::Font => (
                 "dlg-pick-attach-font",
                 "Attach Font",
-                "dlg-filter-fonts",
+                "dlg-fmt-fonts",
                 "Fonts",
                 FONT_EXTENSIONS,
             ),
             AttachmentKind::Graphic => (
-                "dlg-pick-attach-graphic",
-                "Attach Graphic",
-                "dlg-filter-graphics",
-                "Images",
+                "dlg-pick-attach-graphics",
+                "Attach Graphics",
+                "dlg-fmt-graphics",
+                "Graphics",
                 GRAPHIC_EXTENSIONS,
             ),
         };
@@ -891,15 +891,16 @@ impl AppShell {
                         self.pending_commands.push("subtitle/new".to_owned());
                     }
                     Some(UnsavedPendingAction::OpenSubtitles) => {
-                        self.pending_commands.push("subtitle/open".to_owned());
+                        self.push_pending_command_dedup("subtitle/open");
                     }
                     Some(UnsavedPendingAction::OpenCharset) => {
-                        self.pending_commands
-                            .push("subtitle/open/charset".to_owned());
+                        self.push_pending_command_dedup("subtitle/open/charset");
                     }
                     Some(UnsavedPendingAction::OpenAutosaved) => {
                         if let Some(dir) = self.file_menu.autosave_dir.clone() {
-                            self.file_menu.open_autosave.open_for_dir(dir);
+                            self.file_menu
+                                .open_autosave
+                                .open_for_dirs(dir, Some(recovery::fallback_recovery_dir()));
                         }
                         self.dialogs.open = Some(ActiveDialog::OpenAutosave);
                     }
