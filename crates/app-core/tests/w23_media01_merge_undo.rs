@@ -514,3 +514,386 @@ fn media01_dropped_matroska_subtitle_container_only_edits_after_explicit_merge()
     assert_eq!(app.current_path.as_deref(), Some(source.as_path()));
     assert!(!app.shell.doc.is_dirty());
 }
+
+
+
+fn dirty_fixture_track(doc: &mut document::DocumentController, after: &str) {
+    doc.commit(
+        "synthetic pending work",
+        EditCommand::ModifyEventText {
+            index: 0,
+            before: "Before merge".to_owned(),
+            after: after.to_owned(),
+        },
+        CommitType::TEXT,
+    )
+    .expect("dirty fake subtitle document");
+}
+
+fn fixture_for_video_menu(root: &Path, main_dirty: bool, second_dirty: bool) -> EditorApp {
+    let main_path = root.join("main.ass");
+    let second_path = root.join("second.ass");
+    let source = source_script();
+    fs::write(&main_path, &source).expect("fake Main");
+    fs::write(&second_path, &source).expect("fake Second");
+    let mut app = isolated_app(root);
+    app.autosave_cfg.backup_dir = root.join("backup");
+    app.open_file(&main_path).expect("load fake Main");
+    app.open_second_subtitle(&second_path).expect("load fake Second");
+    app.set_second_subtitle_mode(second_sub::SecondSubMode::Editable);
+    if main_dirty {
+        dirty_fixture_track(&mut app.shell.doc, "Unsaved Main");
+    }
+    if second_dirty {
+        dirty_fixture_track(
+            &mut app.second_sub.as_mut().expect("active Second").doc,
+            "Unsaved Second",
+        );
+    }
+    frame(&mut app, &egui::Context::default());
+    app
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct FileVideoDocState {
+    script: String,
+    path: Option<std::path::PathBuf>,
+    instance: u64,
+    dirty: bool,
+    undo: usize,
+}
+
+impl FileVideoDocState {
+    fn capture(doc: &document::DocumentController, path: Option<&Path>) -> Self {
+        Self {
+            script: serialize_ass(doc.script()),
+            path: path.map(Path::to_path_buf),
+            instance: doc.instance_id(),
+            dirty: doc.is_dirty(),
+            undo: doc.undo_len(),
+        }
+    }
+
+    fn main(app: &EditorApp) -> Self {
+        Self::capture(&app.shell.doc, app.current_path.as_deref())
+    }
+
+    fn second(app: &EditorApp) -> Self {
+        let sec = app.second_sub.as_ref().expect("Second was cleared");
+        Self::capture(&sec.doc, sec.path.as_deref())
+    }
+}
+
+fn start_file_open_subtitles_from_video(
+    app: &mut EditorApp,
+    ctx: &egui::Context,
+    source: Option<std::path::PathBuf>,
+) {
+    app.file_dialogs = Some(Box::new(OpenOnce(source)));
+    // This is the actual File menu dispatch, not a direct MKV host call.
+    app.shell.execute_command("subtitle/open/video");
+    assert_ne!(
+        app.shell.dialogs.open,
+        Some(ui_dialogs::ActiveDialog::UnsavedChangesPrompt),
+        "must identify the operation before presenting an unsaved-changes prompt"
+    );
+    frame(app, ctx);
+}
+
+fn settle_file_video(app: &mut EditorApp, ctx: &egui::Context) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while app.shell.mkv_dialog.in_progress {
+        assert!(std::time::Instant::now() < deadline, "MKV worker timed out");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        frame(app, ctx);
+    }
+}
+
+fn choose_file_video_tracks(
+    app: &mut EditorApp,
+    ctx: &egui::Context,
+    tracks: Vec<u64>,
+    mode: MultiTrackMode,
+) {
+    assert_eq!(
+        app.shell.dialogs.open,
+        Some(ui_dialogs::ActiveDialog::MkvImport),
+        "initial scan must present the real track chooser"
+    );
+    // Same queued intent and dialog transition as MkvImportAction::ImportSelected.
+    app.shell.pending_mkv_import = Some((tracks, mode));
+    app.shell.pending_commands.push("mkv/import".to_owned());
+    app.shell.dialogs.open = None;
+    frame(app, ctx);
+    settle_file_video(app, ctx);
+}
+
+fn cancel_file_video_prompt(app: &mut EditorApp, ctx: &egui::Context) {
+    let mut out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        },
+        |ui| app.show(ui, &TestClock),
+    );
+    out.textures_delta.clear();
+    frame(app, ctx);
+}
+
+#[test]
+fn media01_video_menu_merges_with_independently_dirty_second_or_main() {
+    for (main_dirty, second_dirty) in [(false, true), (true, false), (true, true)] {
+        let dir = tempdir().expect("fake case directory");
+        let source = dir.path().join("mixed.mkv");
+        fs::write(&source, mixed_ass_srt()).expect("fake two-track MKV");
+        let mut app = fixture_for_video_menu(dir.path(), main_dirty, second_dirty);
+        let ctx = egui::Context::default();
+        let main = FileVideoDocState::main(&app);
+        let second = FileVideoDocState::second(&app);
+
+        start_file_open_subtitles_from_video(&mut app, &ctx, Some(source));
+        settle_file_video(&mut app, &ctx);
+        choose_file_video_tracks(
+            &mut app,
+            &ctx,
+            vec![1, 2],
+            MultiTrackMode::MergeSeparateStyles,
+        );
+        assert_ne!(
+            app.shell.dialogs.open,
+            Some(ui_dialogs::ActiveDialog::UnsavedChangesPrompt)
+        );
+        assert!(serialize_ass(app.shell.doc.script()).contains(r"\pos(540,340)"));
+        let merged = FileVideoDocState::main(&app);
+        assert_eq!(merged.undo, main.undo + 1);
+        assert_eq!(FileVideoDocState::second(&app), second);
+        app.execute_command("edit/undo").expect("undo explicit Main merge");
+        assert_eq!(FileVideoDocState::main(&app), main);
+        assert_eq!(FileVideoDocState::second(&app), second);
+        app.execute_command("edit/redo").expect("redo explicit Main merge");
+        assert_eq!(FileVideoDocState::main(&app), merged);
+        assert_eq!(FileVideoDocState::second(&app), second);
+        assert_eq!(
+            fs::read(dir.path().join("second.ass")).expect("original Second bytes"),
+            source_script(),
+            "a Main merge must not save Second"
+        );
+    }
+}
+
+#[test]
+fn media01_video_menu_cancel_preserves_documents_at_source_picker_and_track_picker() {
+    let dir = tempdir().expect("fake case directory");
+    let source = dir.path().join("mixed.mkv");
+    fs::write(&source, mixed_ass_srt()).expect("fake two-track MKV");
+    let mut app = fixture_for_video_menu(dir.path(), true, true);
+    let ctx = egui::Context::default();
+    let main = FileVideoDocState::main(&app);
+    let second = FileVideoDocState::second(&app);
+
+    start_file_open_subtitles_from_video(&mut app, &ctx, None);
+    assert_eq!(app.shell.dialogs.open, None, "native file picker canceled");
+    assert_eq!(FileVideoDocState::main(&app), main);
+    assert_eq!(FileVideoDocState::second(&app), second);
+
+    start_file_open_subtitles_from_video(&mut app, &ctx, Some(source));
+    settle_file_video(&mut app, &ctx);
+    assert_eq!(app.shell.dialogs.open, Some(ui_dialogs::ActiveDialog::MkvImport));
+    cancel_file_video_prompt(&mut app, &ctx);
+    assert_eq!(app.shell.dialogs.open, None, "track chooser canceled");
+    assert_eq!(FileVideoDocState::main(&app), main);
+    assert_eq!(FileVideoDocState::second(&app), second);
+}
+
+#[test]
+fn media01_video_menu_selected_or_automatic_replacement_guards_dirty_main() {
+    for automatic in [false, true] {
+        let dir = tempdir().expect("fake case directory");
+        let source = dir.path().join("replace.mkv");
+        let input = if automatic { synthetic_mkv(None) } else { mixed_ass_srt() };
+        fs::write(&source, input).expect("fake MKV");
+        let mut app = fixture_for_video_menu(dir.path(), true, true);
+        let ctx = egui::Context::default();
+        let main = FileVideoDocState::main(&app);
+        let second = FileVideoDocState::second(&app);
+
+        start_file_open_subtitles_from_video(&mut app, &ctx, Some(source));
+        settle_file_video(&mut app, &ctx);
+        if !automatic {
+            choose_file_video_tracks(
+                &mut app,
+                &ctx,
+                vec![1],
+                MultiTrackMode::MergeSeparateStyles,
+            );
+        }
+        assert_eq!(
+            app.shell.dialogs.open,
+            Some(ui_dialogs::ActiveDialog::UnsavedChangesPrompt),
+            "only prompt once replacement intent is known, including auto-import"
+        );
+        assert_eq!(FileVideoDocState::main(&app), main);
+        assert_eq!(FileVideoDocState::second(&app), second);
+        cancel_file_video_prompt(&mut app, &ctx);
+        assert_ne!(app.shell.dialogs.open, Some(ui_dialogs::ActiveDialog::UnsavedChangesPrompt));
+        assert!(app.shell.file_menu.pending_unsaved_action.is_none());
+        assert_eq!(FileVideoDocState::main(&app), main);
+        assert_eq!(FileVideoDocState::second(&app), second);
+        assert_eq!(fs::read(dir.path().join("main.ass")).expect("Main disk file"), source_script());
+        assert_eq!(fs::read(dir.path().join("second.ass")).expect("Second disk file"), source_script());
+    }
+}
+
+#[test]
+fn media01_video_menu_selected_or_automatic_single_track_keeps_second() {
+    for (automatic, second_dirty) in [(false, true), (true, true), (true, false)] {
+        let dir = tempdir().expect("fake case directory");
+        let source = dir.path().join("replace.mkv");
+        let input = if automatic { synthetic_mkv(None) } else { mixed_ass_srt() };
+        fs::write(&source, input).expect("fake MKV");
+        let mut app = fixture_for_video_menu(dir.path(), false, second_dirty);
+        let ctx = egui::Context::default();
+        let main = FileVideoDocState::main(&app);
+        let second = FileVideoDocState::second(&app);
+
+        start_file_open_subtitles_from_video(&mut app, &ctx, Some(source));
+        settle_file_video(&mut app, &ctx);
+        if !automatic {
+            choose_file_video_tracks(
+                &mut app,
+                &ctx,
+                vec![1],
+                MultiTrackMode::MergeSeparateStyles,
+            );
+        }
+        assert_ne!(app.shell.dialogs.open, Some(ui_dialogs::ActiveDialog::UnsavedChangesPrompt));
+        let opened = FileVideoDocState::main(&app);
+        assert_ne!(opened.instance, main.instance, "single-track Open is not Merge");
+        assert_eq!(opened.undo, 0);
+        assert!(opened.script.contains("SRT"));
+        assert_eq!(FileVideoDocState::second(&app), second);
+        assert_eq!(fs::read(dir.path().join("second.ass")).expect("Second disk file"), source_script());
+    }
+}
+
+
+
+fn click_file_video_confirmation(app: EditorApp, label_key: &str) -> egui_kittest::Harness<'static, EditorApp> {
+    use egui_kittest::kittest::Queryable as _;
+
+    let label = app
+        .shell
+        .catalog
+        .get(label_key)
+        .expect("localized prompt action")
+        .to_owned();
+    let mut harness = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(1280.0, 800.0))
+        .with_accessibility_check(false)
+        .build_ui_state(|ui, st: &mut EditorApp| st.show(ui, &TestClock), app);
+    harness.run_steps(2);
+    harness.get_by_label(label.as_str()).click();
+    harness.run_steps(3);
+    harness
+}
+
+#[test]
+fn media01_video_menu_separate_prompts_only_for_documents_being_replaced() {
+    for confirm in [None, Some("btn-cancel"), Some("btn-save"), Some("btn-dont-save")] {
+        let dir = tempdir().expect("fake case directory");
+        let source = dir.path().join("separate.mkv");
+        fs::write(&source, mixed_ass_srt()).expect("fake two-track MKV");
+        let mut app = fixture_for_video_menu(dir.path(), false, confirm.is_some());
+        let ctx = egui::Context::default();
+        let main = FileVideoDocState::main(&app);
+        let second = FileVideoDocState::second(&app);
+        let second_path = dir.path().join("second.ass");
+
+        start_file_open_subtitles_from_video(&mut app, &ctx, Some(source));
+        settle_file_video(&mut app, &ctx);
+        choose_file_video_tracks(&mut app, &ctx, vec![1, 2], MultiTrackMode::SeparateScripts);
+        if let Some(button) = confirm {
+            assert_eq!(
+                app.shell.dialogs.open,
+                Some(ui_dialogs::ActiveDialog::UnsavedChangesPrompt),
+                "Separate replaces this dirty Second, so confirmation is required"
+            );
+            assert_eq!(FileVideoDocState::main(&app), main);
+            assert_eq!(FileVideoDocState::second(&app), second);
+            let harness = click_file_video_confirmation(app, button);
+            let app = harness.state();
+            if button == "btn-cancel" {
+                assert_eq!(FileVideoDocState::main(app), main);
+                assert_eq!(FileVideoDocState::second(app), second);
+                assert_eq!(fs::read(&second_path).expect("original Second"), source_script());
+                continue;
+            }
+            assert_ne!(FileVideoDocState::main(app).instance, main.instance);
+            let new_second = FileVideoDocState::second(app);
+            assert_ne!(new_second.instance, second.instance);
+            assert!(new_second.script.contains(r"\pos(540,340)"));
+            let old_file = fs::read_to_string(&second_path).expect("old Second file");
+            if button == "btn-save" {
+                assert!(old_file.contains("Unsaved Second"), "Save writes Second before replacement");
+            } else {
+                assert_eq!(old_file.as_bytes(), source_script(), "Don't Save does not write Second");
+            }
+        } else {
+            assert_ne!(
+                app.shell.dialogs.open,
+                Some(ui_dialogs::ActiveDialog::UnsavedChangesPrompt),
+                "clean replacement requires no prompt"
+            );
+            assert_ne!(FileVideoDocState::main(&app).instance, main.instance);
+            assert_ne!(FileVideoDocState::second(&app).instance, second.instance);
+            assert_eq!(fs::read(&second_path).expect("original Second"), source_script());
+        }
+    }
+}
+
+#[test]
+fn media01_video_menu_failed_or_stale_separate_cannot_discard_either_side() {
+    for stale in [false, true] {
+        let dir = tempdir().expect("fake case directory");
+        let source = dir.path().join("separate.mkv");
+        fs::write(&source, mixed_ass_srt()).expect("fake two-track MKV");
+        let mut app = fixture_for_video_menu(dir.path(), true, true);
+        let ctx = egui::Context::default();
+        let before_main = FileVideoDocState::main(&app);
+        let second = FileVideoDocState::second(&app);
+
+        start_file_open_subtitles_from_video(&mut app, &ctx, Some(source.clone()));
+        settle_file_video(&mut app, &ctx);
+        if !stale {
+            // Change only the tiny synthetic container after scanning, before extraction.
+            fs::write(&source, b"not a container").expect("break the synthetic source");
+        }
+        choose_file_video_tracks(&mut app, &ctx, vec![1, 2], MultiTrackMode::SeparateScripts);
+        assert_eq!(FileVideoDocState::main(&app), before_main);
+        assert_eq!(FileVideoDocState::second(&app), second);
+        if stale {
+            assert_eq!(
+                app.shell.dialogs.open,
+                Some(ui_dialogs::ActiveDialog::UnsavedChangesPrompt)
+            );
+            app.shell.install_doc(document::DocumentController::new(ScriptFile::new_default()));
+            let newer_main = FileVideoDocState::main(&app);
+            let harness = click_file_video_confirmation(app, "btn-dont-save");
+            let app = harness.state();
+            assert_eq!(FileVideoDocState::main(app), newer_main, "stale confirmation cannot install");
+            assert_eq!(FileVideoDocState::second(app), second, "no Second discard without import");
+        }
+        assert_eq!(fs::read(dir.path().join("main.ass")).expect("Main file"), source_script());
+        assert_eq!(fs::read(dir.path().join("second.ass")).expect("Second file"), source_script());
+    }
+}
