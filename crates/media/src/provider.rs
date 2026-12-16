@@ -278,12 +278,15 @@ impl VideoProvider for FfmsVideo {
     }
 
     fn stream_metadata(&self) -> crate::VideoStreamMetadata {
-        let tags = self.info().source;
-        crate::VideoStreamMetadata {
-            rotation_deg: tags.rotation_deg,
-            colorspace: tags.colorspace,
-            ..crate::VideoStreamMetadata::default()
-        }
+        FfmsVideo::stream_metadata(self)
+    }
+
+    fn last_frame_props(&self) -> crate::VideoFrameProps {
+        FfmsVideo::last_frame_props(self)
+    }
+
+    fn selected_track(&self) -> Option<i32> {
+        FfmsVideo::selected_track(self)
     }
 
     fn decode_frame_into(
@@ -304,6 +307,9 @@ pub fn open_video(
     cancel: &AtomicBool,
     on_progress: impl FnMut(i64, i64),
 ) -> Result<Box<dyn VideoProvider>, MediaError> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(MediaError::Cancelled);
+    }
     Ok(match kind {
         ProviderKind::BestSource => Box::new(BestSourceProvider::open_with_progress(
             path,
@@ -311,7 +317,12 @@ pub fn open_video(
             cancel,
             on_progress,
         )?),
-        ProviderKind::Ffms2 => Box::new(FfmsVideo::open_with_progress(path, cancel, on_progress)?),
+        ProviderKind::Ffms2 => Box::new(FfmsVideo::open_track_with_progress(
+            path,
+            opts.track,
+            cancel,
+            on_progress,
+        )?),
         ProviderKind::Quick => Box::new(QuickVideo::open(path, opts.track, opts.threads)?),
     })
 }
@@ -588,6 +599,19 @@ enum AudioState {
     Failed(String),
 }
 
+const fn initial_audio_phase(
+    has_cached_audio: bool,
+    index_audio: bool,
+) -> (AudioPhaseMode, AudioState) {
+    if has_cached_audio {
+        (AudioPhaseMode::SkipCached, AudioState::Ready)
+    } else if index_audio {
+        (AudioPhaseMode::IndexIfPresent, AudioState::Pending)
+    } else {
+        (AudioPhaseMode::Disabled, AudioState::NoAudio)
+    }
+}
+
 impl HybridVideo {
     /// Opens `path`. `cancel` aborts the (blocking) fast open; the background index is cancelled
     /// by dropping the returned value. `on_progress` only reports the fast open (FFMS2 indexing).
@@ -597,6 +621,9 @@ impl HybridVideo {
         cancel: &AtomicBool,
         on_progress: impl FnMut(i64, i64),
     ) -> Result<Self, MediaError> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(MediaError::Cancelled);
+        }
         let (bs_opts, audio_opts, existing_entries) = index_options(path, opts)?;
         let progress = Arc::new(Shared {
             audio: PhaseProgress::new(),
@@ -648,13 +675,8 @@ impl HybridVideo {
         let (vtx, vrx) = mpsc::channel();
         let (atx, arx) = mpsc::channel();
         let audio_indexing = Arc::new(AtomicBool::new(cached_audio.is_none() && opts.index_audio));
-        let (audio_mode, audio_status) = if cached_audio.is_some() {
-            (AudioPhaseMode::SkipCached, AudioState::Ready)
-        } else if opts.index_audio {
-            (AudioPhaseMode::IndexIfPresent, AudioState::Pending)
-        } else {
-            (AudioPhaseMode::Disabled, AudioState::NoAudio)
-        };
+        let (audio_mode, audio_status) =
+            initial_audio_phase(cached_audio.is_some(), opts.index_audio);
         let worker = spawn_index_worker(WorkerArgs {
             path: path.to_path_buf(),
             bs_opts,
@@ -717,7 +739,8 @@ impl HybridVideo {
         }
         // Open only the cached video index on the critical path; audio opens asynchronously
         // via `finish_with_cached_video` so cached audio loading never stalls the first frame.
-        if let Ok(bs) = BestSourceProvider::open_cached_only(path, bs_opts) {
+        if let Ok(mut bs) = BestSourceProvider::open_cached_only(path, bs_opts) {
+            bs.share_cancel(Arc::clone(bg_cancel));
             // Audio cache attach runs on the worker thread and calls `store.touch(&args.path)`.
             // Only spawn a lightweight mtime touch when audio indexing is disabled so cached open
             // avoids synchronous disk metadata writes on the critical path.
@@ -1021,6 +1044,7 @@ impl HybridVideo {
                 ));
             }
             Ok(Ok(mut bs)) => {
+                bs.share_cancel(Arc::clone(&self.cancel));
                 if let (Some(packet), Some(verified)) = (self.active.time_map(), bs.time_map()) {
                     self.verified_timeline_matches = packet.agrees_with(verified);
                     self.verified_frame_numbers_match = packet.pts_ns == verified.pts_ns;
@@ -1143,6 +1167,23 @@ impl HybridVideo {
         if let Some((max_cache, max_dec)) = self.limits {
             candidate.set_limits(max_cache, max_dec);
         }
+        let (timeline_matches, frame_numbers_match) = if let (Some(prev_map), Some(next_map)) =
+            (self.active.time_map(), candidate.time_map())
+        {
+            (
+                prev_map.agrees_with(next_map),
+                prev_map.pts_ns == next_map.pts_ns,
+            )
+        } else {
+            let next_info = candidate.info();
+            let exact_same = self.active.is_frame_exact()
+                && candidate.is_frame_exact()
+                && cur.num_frames == next_info.num_frames
+                && cur.frame_pts_ms == next_info.frame_pts_ms;
+            (exact_same, exact_same)
+        };
+        self.verified_timeline_matches = timeline_matches;
+        self.verified_frame_numbers_match = frame_numbers_match;
         self.active = candidate;
         self.partial = None;
         self.fallback_notice = Some(msg);
@@ -1156,28 +1197,40 @@ impl HybridVideo {
         tone_map_hdr: bool,
         err: MediaError,
     ) -> Result<i64, MediaError> {
-        let cancel = AtomicBool::new(false);
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(MediaError::Cancelled);
+        }
         let target_track = self.active.selected_track().unwrap_or(self.video_track);
 
         match self.active.kind() {
             ProviderKind::BestSource => {
-                if let Ok(ff) = FfmsVideo::open_track_with_progress(
+                match FfmsVideo::open_track_with_progress(
                     &self.path,
                     target_track,
-                    &cancel,
+                    self.cancel.as_ref(),
                     |_, _| {},
                 ) {
-                    let msg = format!("BestSource decode failed ({err}); fell back to FFMS2.");
-                    if let Some(pts) = self.try_accept_fallback(
-                        Box::new(ff),
-                        msg,
-                        frame_index,
-                        out_rgba,
-                        tone_map_hdr,
-                    ) {
-                        self.runtime_fallback_error = Some(err);
-                        return Ok(pts);
+                    Ok(ff) => {
+                        let msg = format!("BestSource decode failed ({err}); fell back to FFMS2.");
+                        if let Some(pts) = self.try_accept_fallback(
+                            Box::new(ff),
+                            msg,
+                            frame_index,
+                            out_rgba,
+                            tone_map_hdr,
+                        ) {
+                            self.runtime_fallback_error = Some(err);
+                            return Ok(pts);
+                        }
+                        if self.cancel.load(Ordering::Acquire) {
+                            return Err(MediaError::Cancelled);
+                        }
                     }
+                    Err(MediaError::Cancelled) => return Err(MediaError::Cancelled),
+                    Err(_) => {}
+                }
+                if self.cancel.load(Ordering::Acquire) {
+                    return Err(MediaError::Cancelled);
                 }
                 if let Ok(q) = QuickVideo::open(&self.path, target_track, 4) {
                     let msg =
@@ -1192,31 +1245,44 @@ impl HybridVideo {
                         self.runtime_fallback_error = Some(err);
                         return Ok(pts);
                     }
+                    if self.cancel.load(Ordering::Acquire) {
+                        return Err(MediaError::Cancelled);
+                    }
                 }
             }
             ProviderKind::Quick => {
-                if let Ok(ff) = FfmsVideo::open_track_with_progress(
+                match FfmsVideo::open_track_with_progress(
                     &self.path,
                     target_track,
-                    &cancel,
+                    self.cancel.as_ref(),
                     |_, _| {},
                 ) {
-                    let msg = format!("Quick decode failed ({err}); fell back to FFMS2.");
-                    if let Some(pts) = self.try_accept_fallback(
-                        Box::new(ff),
-                        msg,
-                        frame_index,
-                        out_rgba,
-                        tone_map_hdr,
-                    ) {
-                        self.runtime_fallback_error = Some(err);
-                        return Ok(pts);
+                    Ok(ff) => {
+                        let msg = format!("Quick decode failed ({err}); fell back to FFMS2.");
+                        if let Some(pts) = self.try_accept_fallback(
+                            Box::new(ff),
+                            msg,
+                            frame_index,
+                            out_rgba,
+                            tone_map_hdr,
+                        ) {
+                            self.runtime_fallback_error = Some(err);
+                            return Ok(pts);
+                        }
+                        if self.cancel.load(Ordering::Acquire) {
+                            return Err(MediaError::Cancelled);
+                        }
                     }
+                    Err(MediaError::Cancelled) => return Err(MediaError::Cancelled),
+                    Err(_) => {}
                 }
             }
             ProviderKind::Ffms2 => {}
         }
 
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(MediaError::Cancelled);
+        }
         Err(err)
     }
 }
@@ -1244,6 +1310,9 @@ fn open_fast_provider(
     cancel: &AtomicBool,
     mut on_progress: impl FnMut(i64, i64),
 ) -> Result<(Box<dyn VideoProvider>, Option<String>), MediaError> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(MediaError::Cancelled);
+    }
     let resolved_ffms_track = if track >= 0 {
         crate::list_video_tracks(path)
             .ok()
@@ -1252,11 +1321,17 @@ fn open_fast_provider(
     } else {
         track
     };
+    if cancel.load(Ordering::Acquire) {
+        return Err(MediaError::Cancelled);
+    }
     match fast {
         FastOpen::Quick => {
             match QuickVideo::open_with_partial(path, track, quick_threads, Some(partial.clone())) {
                 Ok(q) => Ok((Box::new(q), None)),
                 Err(quick_err) => {
+                    if cancel.load(Ordering::Acquire) {
+                        return Err(MediaError::Cancelled);
+                    }
                     let ff = match FfmsVideo::open_track_with_progress(
                         path,
                         resolved_ffms_track,
@@ -1289,8 +1364,8 @@ fn open_fast_provider(
             ) {
                 Ok(ff) => Ok((Box::new(ff), None)),
                 Err(ff_err) => {
-                    if matches!(ff_err, MediaError::Cancelled) {
-                        return Err(ff_err);
+                    if matches!(ff_err, MediaError::Cancelled) || cancel.load(Ordering::Acquire) {
+                        return Err(MediaError::Cancelled);
                     }
                     let q = match QuickVideo::open_with_partial(
                         path,
@@ -2096,7 +2171,12 @@ mod tests {
         ) -> Result<i64, MediaError> {
             let bytes = crate::checked_rgba_frame_bytes(self.info.width, self.info.height)?;
             out_rgba.resize(bytes, 255);
-            Ok(self.info.frame_pts_ms.get(frame_index).copied().unwrap_or(0))
+            Ok(self
+                .info
+                .frame_pts_ms
+                .get(frame_index)
+                .copied()
+                .unwrap_or(0))
         }
     }
 

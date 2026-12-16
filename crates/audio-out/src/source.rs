@@ -181,7 +181,7 @@ impl PcmSource for AudioCache<f32> {
     }
 
     fn read_f32(&self, start_frame: u64, out: &mut [f32]) -> usize {
-        self.read_frames(start_frame, out).unwrap_or(0)
+        self.read_cached_frames(start_frame, out).unwrap_or(0)
     }
 }
 
@@ -226,7 +226,7 @@ fn read_f32_large_channels(
     while done < total {
         let want = step_frames.min(total - done);
         let n = cache
-            .read_frames(start_frame + done as u64, &mut scratch[..want * ch])
+            .read_cached_frames(start_frame + done as u64, &mut scratch[..want * ch])
             .unwrap_or(0);
         if n == 0 {
             break;
@@ -268,7 +268,7 @@ impl PcmSource for AudioCache<i16> {
         while done < total {
             let want = step_frames.min(total - done);
             let n = self
-                .read_frames(start_frame + done as u64, &mut scratch[..want * ch])
+                .read_cached_frames(start_frame + done as u64, &mut scratch[..want * ch])
                 .unwrap_or(0);
             if n == 0 {
                 break;

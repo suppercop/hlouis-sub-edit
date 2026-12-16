@@ -214,6 +214,12 @@ impl FastCfrScale {
 }
 
 #[inline]
+fn is_identity_vfr(input: &Timecodes, output: &Timecodes) -> bool {
+    (input.cfr_rational().is_none() || output.cfr_rational().is_none())
+        && (std::ptr::eq(input, output) || input == output)
+}
+
+#[inline]
 #[must_use]
 /// Maps a `[start, end]` centisecond pair across `input -> output` timecodes using Aegisub
 /// `Export -> Transform Framerate` semantics (`floor` for `Start`, `ceil` for `End` on CFR->CFR
@@ -248,6 +254,9 @@ pub fn map_event_times_transform(
             let new_end = AssTime::from_cs(end_cs as u32);
             return (new_start, new_end);
         }
+    }
+    if std::ptr::eq(input, output) || input == output {
+        return (old_start, old_end);
     }
     map_event_times(old_start, old_end, input, output)
 }
@@ -311,6 +320,9 @@ pub fn transform_framerate_in_place(
     let sec = script
         .events_section_mut()
         .ok_or(FrameToolsError::MissingEventsSection)?;
+    if is_identity_vfr(input, output) {
+        return Ok(0);
+    }
     let changed = match FastCfrScale::try_new(input, output) {
         Some(fs) => {
             if let Some(fd) = fs.fast_div {
@@ -409,6 +421,9 @@ pub fn transform_framerate(
     let sec = script
         .events_section()
         .ok_or(FrameToolsError::MissingEventsSection)?;
+    if is_identity_vfr(input, output) {
+        return Ok(EditCommand::Batch(Vec::new()));
+    }
     let cmd = match FastCfrScale::try_new(input, output) {
         Some(fs) => {
             if let Some(fd) = fs.fast_div {

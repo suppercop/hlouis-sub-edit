@@ -2067,24 +2067,23 @@ impl WorkerState {
             // The software canvas is SDR RGBA8; HDR passthrough uses a separate scRGB surface.
             video.decode_frame_with_options_into(frame_index, rgba, true)
         };
-        if let Some(notice) = video.take_fallback_notice()
-            && let Some(tx) = evt_tx
+        if let Some(tx) = evt_tx
+            && let Some(notice) = video.take_fallback_notice()
         {
             let _ = tx.send(PlayerEvent::ProviderNotice(notice));
         }
         let pts_ms = decode_res.map_err(|err| err.to_string())?;
-        let info = video.info();
-        let (width, height) = (info.width, info.height);
-        let sar = info.sar();
-        if ((width, height) != prev_dims || video.kind() != prev_kind)
-            && let Some(tx) = evt_tx
-        {
-            let pos_frame = u32::try_from(frame_index).unwrap_or(0);
-            let _ = tx.send(PlayerEvent::PacketReady {
-                info: info.clone(),
-                position: (pts_ms, pos_frame),
-            });
-        }
+        let (width, height, sar, backend_changed, dims_changed) = {
+            let info = video.info();
+            let (w, h) = (info.width, info.height);
+            (
+                w,
+                h,
+                info.sar(),
+                video.kind() != prev_kind,
+                (w, h) != prev_dims,
+            )
+        };
         let expected_len =
             media::checked_rgba_frame_bytes(width, height).map_err(|e| e.to_string())?;
         if rgba.len() != expected_len {
@@ -2097,33 +2096,29 @@ impl WorkerState {
         let deint_field = resolve_deinterlace_field(self.deinterlace_mode, &props);
         let source_pts = video.presentation_ns(frame_index);
         let exact = prefetched.is_some() || video.decoded_frame_exact(frame_index);
+        if backend_changed || dims_changed {
+            self.handle_software_backend_transition(
+                frame_index,
+                pts_ms,
+                backend_changed,
+                dims_changed,
+                evt_tx,
+            );
+        } else {
+            let stream_rotation_deg = video.stream_metadata().rotation_deg;
+            if stream_rotation_deg != self.display_rotation_deg {
+                self.display_rotation_deg = stream_rotation_deg;
+                if let Some(tx) = evt_tx {
+                    let _ = tx.send(PlayerEvent::VideoDisplayRotation(stream_rotation_deg));
+                }
+            }
+        }
         self.sar = sar;
-        if !exact || video.kind() != prev_kind || deint_field == DeinterlaceField::Off {
+        if !exact || backend_changed || deint_field == DeinterlaceField::Off {
             self.sw_temporal_ring.clear();
         }
         if deint_field != DeinterlaceField::Off {
-            if exact {
-                self.sw_next = prefetch_sw_neighbor(
-                    video,
-                    &mut self.sw_temporal_ring,
-                    &mut self.sw_deint_scratch[2],
-                    frame_index,
-                    width,
-                    height,
-                );
-            }
-            deinterlace_software_rgba(
-                &mut self.sw_temporal_ring,
-                &mut self.sw_deint_scratch,
-                frame_index,
-                width,
-                height,
-                rgba,
-                deint_field,
-            );
-            if !exact {
-                self.sw_temporal_ring.clear();
-            }
+            self.apply_software_deinterlace(frame_index, width, height, exact, deint_field, rgba)?;
         }
         let decode_ms = t_decode.elapsed().as_secs_f32() * 1000.0;
         let meta = DecodedSwMeta {
@@ -3058,12 +3053,16 @@ fn worker_loop(
         } else if !state.playing
             && let Some(target) = state.pending_prefetch.take()
         {
-            prefetch_paused_frame(&mut state, target);
+            prefetch_paused_frame(&mut state, target, Some(evt_tx));
         }
     }
 }
 
-fn prefetch_paused_frame(state: &mut WorkerState, target: usize) {
+fn prefetch_paused_frame(
+    state: &mut WorkerState,
+    target: usize,
+    evt_tx: Option<&mpsc::Sender<PlayerEvent>>,
+) {
     if state.video.is_none()
         || state
             .clean_paused_cache
@@ -3077,13 +3076,13 @@ fn prefetch_paused_frame(state: &mut WorkerState, target: usize) {
     {
         return;
     }
-    if let Ok(Some(frame)) = state.decode_hardware(target, false, None) {
+    if let Ok(Some(frame)) = state.decode_hardware(target, false, evt_tx) {
         state.cache_clean_hw_frame(&frame);
         return;
     }
     let mut rgba = state.buffer_pool.pop().unwrap_or_default();
     if state
-        .decode_software_uncached(target, true, &mut rgba, None)
+        .decode_software_uncached(target, true, &mut rgba, evt_tx)
         .is_err()
         || !rgba.is_empty()
     {
@@ -3422,7 +3421,7 @@ fn handle_open_video(
         fast: fast_open_for_video_provider(state.video_provider),
         bestsource,
         activity: state.instant_open.then(|| Arc::clone(&state.activity)),
-        cancel: state.instant_open.then(|| Arc::clone(cancel)),
+        cancel: Some(Arc::clone(cancel)),
         instant_open: state.instant_open,
         index_audio: !state.instant_open,
         store: configured_store(state.index_cache_max_mb),
@@ -3488,6 +3487,7 @@ fn handle_open_video(
                         || path.display().to_string(),
                         |n| n.to_string_lossy().into_owned(),
                     );
+                    let selected_track = video.selected_track();
                     state.display_rotation_deg = rotation_deg;
                     state.sar = info.sar();
                     state.video = Some(video);
@@ -3504,13 +3504,8 @@ fn handle_open_video(
                     let _ = evt_tx.send(PlayerEvent::VideoDisplayRotation(rotation_deg));
                     if let Ok(tracks) = media::list_video_tracks(path) {
                         let entries = crate::factory::to_video_track_entries(tracks);
-                        let active_stream_index = (track >= 0).then_some(track).or_else(|| {
-                            entries
-                                .iter()
-                                .find(|e| e.is_default)
-                                .or_else(|| entries.first())
-                                .map(|e| e.stream_index)
-                        });
+                        let active_stream_index =
+                            resolve_active_video_track_index(track, selected_track, &entries);
                         let _ = evt_tx.send(PlayerEvent::VideoTracks {
                             entries,
                             active_stream_index,
@@ -3770,6 +3765,123 @@ fn remap_position(
         fallback
     };
     u32::try_from(frame).unwrap_or(u32::MAX)
+}
+
+#[must_use]
+fn resolve_active_video_track_index(
+    requested_track: i32,
+    selected_track: Option<i32>,
+    entries: &[app_core::media::VideoTrackInfo],
+) -> Option<i32> {
+    selected_track
+        .or_else(|| (requested_track >= 0).then_some(requested_track))
+        .or_else(|| {
+            entries
+                .iter()
+                .find(|e| e.is_default)
+                .or_else(|| entries.first())
+                .map(|e| e.stream_index)
+        })
+}
+
+impl WorkerState {
+    fn apply_software_deinterlace(
+        &mut self,
+        frame_index: usize,
+        width: u32,
+        height: u32,
+        exact: bool,
+        deint_field: DeinterlaceField,
+        rgba: &mut [u8],
+    ) -> Result<(), String> {
+        let video = self
+            .video
+            .as_mut()
+            .ok_or_else(|| "no video loaded".to_owned())?;
+        if exact {
+            self.sw_next = prefetch_sw_neighbor(
+                video,
+                &mut self.sw_temporal_ring,
+                &mut self.sw_deint_scratch[2],
+                frame_index,
+                width,
+                height,
+            );
+        }
+        deinterlace_software_rgba(
+            &mut self.sw_temporal_ring,
+            &mut self.sw_deint_scratch,
+            frame_index,
+            width,
+            height,
+            rgba,
+            deint_field,
+        );
+        if !exact {
+            self.sw_temporal_ring.clear();
+        }
+        Ok(())
+    }
+
+    #[cold]
+    fn handle_software_backend_transition(
+        &mut self,
+        frame_index: usize,
+        pts_ms: i64,
+        backend_changed: bool,
+        dims_changed: bool,
+        evt_tx: Option<&mpsc::Sender<PlayerEvent>>,
+    ) {
+        let Some(video) = self.video.as_ref() else {
+            return;
+        };
+        let stream_rotation_deg = video.stream_metadata().rotation_deg;
+        let timeline_preserved = !dims_changed
+            && !backend_changed
+            && video.verified_timeline_matches()
+            && video.verified_frame_numbers_match();
+        let selected_track = video.selected_track();
+        if let Some(tx) = evt_tx {
+            let pos_frame = u32::try_from(frame_index).unwrap_or(0);
+            let _ = tx.send(PlayerEvent::PacketReady {
+                info: video.info().clone(),
+                position: (pts_ms, pos_frame),
+            });
+            if backend_changed
+                && let Some(path) = self.current_video_path.as_deref()
+                && let Ok(tracks) = media::list_video_tracks(path)
+            {
+                let entries = crate::factory::to_video_track_entries(tracks);
+                let active_stream_index =
+                    resolve_active_video_track_index(-1, selected_track, &entries);
+                let _ = tx.send(PlayerEvent::VideoTracks {
+                    entries,
+                    active_stream_index,
+                });
+            }
+        }
+        reconcile_caches_on_backend_change(self, timeline_preserved, stream_rotation_deg, evt_tx);
+    }
+}
+
+fn reconcile_caches_on_backend_change(
+    state: &mut WorkerState,
+    preserve_cached_frames: bool,
+    rotation_deg: i32,
+    evt_tx: Option<&mpsc::Sender<PlayerEvent>>,
+) {
+    reconcile_caches_after_upgrade(state, preserve_cached_frames);
+    if !preserve_cached_frames {
+        state.displayed_pts = None;
+        state.displayed_pts_ns = None;
+        state.displayed_exact = false;
+    }
+    if rotation_deg != state.display_rotation_deg {
+        state.display_rotation_deg = rotation_deg;
+        if let Some(tx) = evt_tx {
+            let _ = tx.send(PlayerEvent::VideoDisplayRotation(rotation_deg));
+        }
+    }
 }
 
 fn reconcile_caches_after_upgrade(state: &mut WorkerState, preserve_cached_frames: bool) {
@@ -6555,7 +6667,9 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(false));
         let ctx = egui::Context::default();
 
-        handle_open_video(&clip, -1, 1, &cancel, &mut state, &tx, &latest, &queued, &ctx);
+        handle_open_video(
+            &clip, -1, 1, &cancel, &mut state, &tx, &latest, &queued, &ctx,
+        );
 
         let mut ready_info = None;
         let mut published_tracks = None;
@@ -6572,11 +6686,7 @@ mod tests {
 
         let ready_info = ready_info.expect("VideoReady emitted");
         let (entries, active_stream_index) = published_tracks.expect("VideoTracks emitted");
-        let selected = state
-            .video
-            .as_ref()
-            .expect("video opened")
-            .selected_track();
+        let selected = state.video.as_ref().expect("video opened").selected_track();
         assert_eq!(
             selected, active_stream_index,
             "VideoTracks active_stream_index must equal the actual FFMS2 selected_track"
@@ -6590,5 +6700,76 @@ mod tests {
             (ready_info.width, ready_info.height),
             "published VideoTracks entry dimensions must match VideoReady"
         );
+    }
+
+    #[test]
+    fn media_05_12_and_16_track_resolution_and_backend_fallback_cache_reconciliation() {
+        let entries = vec![
+            app_core::media::VideoTrackInfo {
+                stream_index: 0,
+                label: "Track 0".to_owned(),
+                codec: "h264".to_owned(),
+                width: 640,
+                height: 360,
+                is_default: false,
+            },
+            app_core::media::VideoTrackInfo {
+                stream_index: 2,
+                label: "Track 2".to_owned(),
+                codec: "hevc".to_owned(),
+                width: 1920,
+                height: 1080,
+                is_default: true,
+            },
+        ];
+        assert_eq!(
+            resolve_active_video_track_index(-1, Some(0), &entries),
+            Some(0),
+            "authoritative decoder selected_track must override is_default fallback"
+        );
+        assert_eq!(
+            resolve_active_video_track_index(-1, None, &entries),
+            Some(2)
+        );
+        assert_eq!(
+            resolve_active_video_track_index(2, Some(2), &entries),
+            Some(2)
+        );
+
+        let mut state = test_state();
+        state.display_rotation_deg = 0;
+        state.displayed_pts = Some(400);
+        state.displayed_pts_ns = Some(400_000_000);
+        state.displayed_exact = true;
+        state.clean_paused_cache.push_back(CleanPausedFrame {
+            frame_index: 5,
+            source_pts: Some(200_000_000),
+            pts_ms: 200,
+            width: 2,
+            height: 2,
+            rgba: vec![255; 16],
+            yuv: None,
+        });
+        state.sw_temporal_ring.push_back(SwRgbFrame {
+            frame_index: 5,
+            width: 2,
+            height: 2,
+            channels: [vec![1; 4], vec![2; 4], vec![3; 4]],
+        });
+        state.sw_next = Some((6, 240, media::VideoFrameProps::default()));
+
+        let (tx, rx) = mpsc::channel();
+        reconcile_caches_on_backend_change(&mut state, false, 90, Some(&tx));
+        assert!(state.clean_paused_cache.is_empty());
+        assert!(state.sw_temporal_ring.is_empty());
+        assert!(state.sw_next.is_none());
+        assert_eq!(state.displayed_pts, None);
+        assert_eq!(state.displayed_pts_ns, None);
+        assert!(!state.displayed_exact);
+        assert_eq!(state.display_rotation_deg, 90);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(PlayerEvent::VideoDisplayRotation(90))
+        ));
     }
 }

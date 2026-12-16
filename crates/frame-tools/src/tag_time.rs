@@ -131,6 +131,9 @@ pub fn convert_time_ms(t_ms: i64, input: &Timecodes, output: &Timecodes) -> i64 
 #[inline(never)]
 #[allow(clippy::cast_possible_truncation)]
 fn convert_time_ms_slow(t_ms: i64, input: &Timecodes, output: &Timecodes) -> i64 {
+    if std::ptr::eq(input, output) || input == output {
+        return t_ms;
+    }
     let f = input.time_ms_to_frame(t_ms, TimeType::Exact);
     let in_f0 = input.frame_to_time_ms(f, TimeType::Exact);
     let in_f1 = input.frame_to_time_ms(f.saturating_add(1), TimeType::Exact);
@@ -213,6 +216,13 @@ pub fn transform_text_time_tags(
     input: &Timecodes,
     output: &Timecodes,
 ) -> Option<String> {
+    if old_start_ms == new_start_ms
+        && old_end_ms == new_end_ms
+        && (input.cfr_rational().is_none() || output.cfr_rational().is_none())
+        && (std::ptr::eq(input, output) || input == output)
+    {
+        return None;
+    }
     let bytes = text.as_bytes();
     let mut rel_open = bytes.iter().position(|&b| b == b'{')?;
 

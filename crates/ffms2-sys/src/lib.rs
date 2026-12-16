@@ -173,6 +173,20 @@ pub struct FFMS_VideoProperties {
     pub LastEndPTS: i64,
 }
 
+impl Default for FFMS_Frame {
+    fn default() -> Self {
+        // SAFETY: All-zeros is a valid initial C ABI state for `FFMS_Frame`.
+        unsafe { std::mem::zeroed() }
+    }
+}
+
+impl Default for FFMS_VideoProperties {
+    fn default() -> Self {
+        // SAFETY: All-zeros is a valid initial C ABI state for `FFMS_VideoProperties`.
+        unsafe { std::mem::zeroed() }
+    }
+}
+
 pub type TIndexCallback =
     Option<unsafe extern "C" fn(current: i64, total: i64, ic_private: *mut c_void) -> c_int>;
 

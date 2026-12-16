@@ -477,7 +477,7 @@ mod ffi {
     use super::{MediaError, VideoInfo};
     use ffms2_sys::{
         FFMS_CreateIndexer, FFMS_CreateVideoSource, FFMS_DestroyIndex, FFMS_DestroyVideoSource,
-        FFMS_DoIndexing2, FFMS_ErrorInfo, FFMS_GetFirstTrackOfType, FFMS_GetFrame,
+        FFMS_DoIndexing2, FFMS_ErrorInfo, FFMS_Frame, FFMS_GetFirstTrackOfType, FFMS_GetFrame,
         FFMS_GetFrameInfo, FFMS_GetNumFrames, FFMS_GetPixFmt, FFMS_GetTimeBase,
         FFMS_GetTrackFromVideo, FFMS_GetVersion, FFMS_GetVideoProperties, FFMS_IEH_ABORT,
         FFMS_Index, FFMS_Init, FFMS_LOG_WARNING, FFMS_RESIZER_FAST_BILINEAR, FFMS_SEEK_NORMAL,
@@ -632,9 +632,147 @@ mod ffi {
         }
     }
 
+    /// Normalizes arbitrary container display rotation angles to `{0, 90, 180, 270}` clockwise.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn normalize_rotation_deg(raw_deg: i32) -> i32 {
+        let rem = raw_deg.rem_euclid(360);
+        ((rem + 45) / 90 * 90) % 360
+    }
+
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation)]
+    pub(crate) fn ffms_stream_metadata_from_props(
+        props: &FFMS_VideoProperties,
+        probe: Option<&FFMS_Frame>,
+    ) -> crate::VideoStreamMetadata {
+        let rotation_deg = normalize_rotation_deg(props.Rotation);
+        let props_colorspace = if props.ColorSpace == 0 {
+            bestsource_sys::AVCOL_SPC_UNSPECIFIED
+        } else {
+            props.ColorSpace
+        };
+        let props_nits = if props.HasMasteringDisplayLuminance != 0
+            && props.MasteringDisplayMaxLuminance.is_finite()
+            && props.MasteringDisplayMaxLuminance > 0.0
+        {
+            props.MasteringDisplayMaxLuminance as f32
+        } else {
+            0.0
+        };
+        let Some(f) = probe else {
+            return crate::VideoStreamMetadata {
+                interlaced_frame: false,
+                top_field_first: props.TopFieldFirst != 0,
+                colorspace: props_colorspace,
+                primaries: bestsource_sys::AVCOL_PRI_UNSPECIFIED,
+                transfer: bestsource_sys::AVCOL_TRC_UNSPECIFIED,
+                max_cll: if props.HasContentLightLevel != 0 {
+                    props.ContentLightLevelMax
+                } else {
+                    0
+                },
+                max_fall: if props.HasContentLightLevel != 0 {
+                    props.ContentLightLevelAverage
+                } else {
+                    0
+                },
+                mastering_max_nits: props_nits,
+                rotation_deg,
+            };
+        };
+        let interlaced_frame = f.InterlacedFrame != 0;
+        let top_field_first = if interlaced_frame {
+            f.TopFieldFirst != 0
+        } else {
+            props.TopFieldFirst != 0
+        };
+        let colorspace = if f.ColorSpace != bestsource_sys::AVCOL_SPC_UNSPECIFIED
+            && (f.ColorSpace != 0 || props_colorspace == bestsource_sys::AVCOL_SPC_UNSPECIFIED)
+        {
+            f.ColorSpace
+        } else {
+            props_colorspace
+        };
+        let primaries = if f.ColorPrimaries != 0 {
+            f.ColorPrimaries
+        } else {
+            bestsource_sys::AVCOL_PRI_UNSPECIFIED
+        };
+        let transfer = if f.TransferCharateristics != 0 {
+            f.TransferCharateristics
+        } else {
+            bestsource_sys::AVCOL_TRC_UNSPECIFIED
+        };
+        let (max_cll, max_fall) = if f.HasContentLightLevel != 0 {
+            (f.ContentLightLevelMax, f.ContentLightLevelAverage)
+        } else if props.HasContentLightLevel != 0 {
+            (props.ContentLightLevelMax, props.ContentLightLevelAverage)
+        } else {
+            (0, 0)
+        };
+        let mastering_max_nits = if f.HasMasteringDisplayLuminance != 0
+            && f.MasteringDisplayMaxLuminance.is_finite()
+            && f.MasteringDisplayMaxLuminance > 0.0
+        {
+            f.MasteringDisplayMaxLuminance as f32
+        } else {
+            props_nits
+        };
+        crate::VideoStreamMetadata {
+            interlaced_frame,
+            top_field_first,
+            colorspace,
+            primaries,
+            transfer,
+            max_cll,
+            max_fall,
+            mastering_max_nits,
+            rotation_deg,
+        }
+    }
+
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation)]
+    pub(crate) fn ffms_frame_props_from_frame(
+        frame: &FFMS_Frame,
+        stream_meta: &crate::VideoStreamMetadata,
+    ) -> crate::VideoFrameProps {
+        let mut out = *stream_meta;
+        out.interlaced_frame = frame.InterlacedFrame != 0;
+        out.top_field_first = frame.TopFieldFirst != 0;
+        if frame.ColorSpace != 0 && frame.ColorSpace != bestsource_sys::AVCOL_SPC_UNSPECIFIED {
+            out.colorspace = frame.ColorSpace;
+        }
+        if frame.ColorPrimaries != 0
+            && frame.ColorPrimaries != bestsource_sys::AVCOL_PRI_UNSPECIFIED
+        {
+            out.primaries = frame.ColorPrimaries;
+        }
+        if frame.TransferCharateristics != 0
+            && frame.TransferCharateristics != bestsource_sys::AVCOL_TRC_UNSPECIFIED
+        {
+            out.transfer = frame.TransferCharateristics;
+        }
+        if frame.HasContentLightLevel != 0 {
+            out.max_cll = frame.ContentLightLevelMax;
+            out.max_fall = frame.ContentLightLevelAverage;
+        }
+        if frame.HasMasteringDisplayLuminance != 0
+            && frame.MasteringDisplayMaxLuminance.is_finite()
+            && frame.MasteringDisplayMaxLuminance > 0.0
+        {
+            out.mastering_max_nits = frame.MasteringDisplayMaxLuminance as f32;
+        }
+        out
+    }
+
     pub(crate) struct RawVideoSource {
         source: VideoGuard,
         info: VideoInfo,
+        selected_track: i32,
+        stream_meta: crate::VideoStreamMetadata,
+        last_frame_props: crate::VideoFrameProps,
     }
 
     // SAFETY: `RawVideoSource` owns the underlying `FFMS_VideoSource` exclusively and is only
@@ -654,6 +792,9 @@ mod ffi {
             cancel: &AtomicBool,
             mut on_progress: impl FnMut(i64, i64),
         ) -> Result<Self, MediaError> {
+            if cancel.load(Ordering::Acquire) {
+                return Err(MediaError::Cancelled);
+            }
             ensure_init();
             let path_str = path.to_str().ok_or(MediaError::InvalidPath)?;
             let c_path = CString::new(path_str)?;
@@ -714,14 +855,36 @@ mod ffi {
                 VideoGuard(NonNull::new(src_ptr).ok_or_else(|| MediaError::Ffms(err.message()))?);
             drop(index);
 
-            let (width, height, tags) = configure_rgba_output(source.0)?;
+            let (width, height, tags, stream_meta) = configure_rgba_output(source.0)?;
             let info = extract_video_info(source.0, width, height, tags)?;
 
-            Ok(Self { source, info })
+            Ok(Self {
+                source,
+                info,
+                selected_track: track_idx,
+                stream_meta,
+                last_frame_props: stream_meta,
+            })
         }
 
         pub(crate) fn info(&self) -> &VideoInfo {
             &self.info
+        }
+
+        pub(crate) const fn selected_track(&self) -> Option<i32> {
+            if self.selected_track >= 0 {
+                Some(self.selected_track)
+            } else {
+                None
+            }
+        }
+
+        pub(crate) const fn stream_metadata(&self) -> crate::VideoStreamMetadata {
+            self.stream_meta
+        }
+
+        pub(crate) const fn last_frame_props(&self) -> crate::VideoFrameProps {
+            self.last_frame_props
         }
 
         pub(crate) fn decode_frame_into(
@@ -775,6 +938,7 @@ mod ffi {
             // SAFETY: `src_ptr` is non-null and has at least `(height - 1) * linesize + row_bytes <= isize::MAX` readable bytes.
             let src_slice = unsafe { std::slice::from_raw_parts(src_ptr, readable_bytes) };
             super::copy_rgba_plane(src_slice, linesize, width, height, out_rgba)?;
+            self.last_frame_props = ffms_frame_props_from_frame(frame, &self.stream_meta);
 
             let pts_ms = self
                 .info
@@ -831,7 +995,15 @@ mod ffi {
 
     fn configure_rgba_output(
         source: NonNull<FFMS_VideoSource>,
-    ) -> Result<(u32, u32, super::SourceVideoMetadata), MediaError> {
+    ) -> Result<
+        (
+            u32,
+            u32,
+            super::SourceVideoMetadata,
+            crate::VideoStreamMetadata,
+        ),
+        MediaError,
+    > {
         let mut err = ErrorBuf::new();
         let mut err_info = err.as_info();
 
@@ -844,10 +1016,6 @@ mod ffi {
             return Err(MediaError::InvalidMetadata);
         }
 
-        let rotation_deg = match props.Rotation.rem_euclid(360) {
-            deg @ (90 | 180 | 270) => deg,
-            _ => 0,
-        };
         // SAFETY: `source` is valid and `NumFrames > 0`.
         let probe_ptr = unsafe { FFMS_GetFrame(source.as_ptr(), 0, &raw mut err_info) };
         if probe_ptr.is_null() {
@@ -857,10 +1025,11 @@ mod ffi {
         let probe = unsafe { &*probe_ptr };
         let width = u32::try_from(probe.EncodedWidth).map_err(|_| MediaError::InvalidMetadata)?;
         let height = u32::try_from(probe.EncodedHeight).map_err(|_| MediaError::InvalidMetadata)?;
+        let stream_meta = ffms_stream_metadata_from_props(props, Some(probe));
         let tags = super::SourceVideoMetadata {
             verified_cfr: None,
-            rotation_deg,
-            colorspace: probe.ColorSpace,
+            rotation_deg: stream_meta.rotation_deg,
+            colorspace: stream_meta.colorspace,
             color_range: probe.ColorRange,
         };
         let _ = crate::checked_rgba_frame_bytes(width, height)?;
@@ -889,7 +1058,7 @@ mod ffi {
             return Err(MediaError::Ffms(err.message()));
         }
 
-        Ok((width, height, tags))
+        Ok((width, height, tags, stream_meta))
     }
 
     fn extract_video_info(
@@ -1027,6 +1196,24 @@ impl FfmsVideo {
     #[must_use]
     pub fn info(&self) -> &VideoInfo {
         self.inner.info()
+    }
+
+    /// Returns the absolute container stream index selected by `FFMS2`.
+    #[must_use]
+    pub const fn selected_track(&self) -> Option<i32> {
+        self.inner.selected_track()
+    }
+
+    /// Returns stream-level colorimetry, HDR metadata, interlacing, and display rotation.
+    #[must_use]
+    pub const fn stream_metadata(&self) -> VideoStreamMetadata {
+        self.inner.stream_metadata()
+    }
+
+    /// Returns metadata captured from the most recently decoded frame.
+    #[must_use]
+    pub const fn last_frame_props(&self) -> VideoFrameProps {
+        self.inner.last_frame_props()
     }
 
     /// Decodes frame `frame_index` to tightly-packed RGBA8 (`width * height * 4`) in `out_rgba`.
@@ -1505,10 +1692,8 @@ mod tests {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!(
-            "hlouis-media12-05-{}-{nanos}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("hlouis-media12-05-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("temp dir");
 
         let clip_mkv = dir.join("multi_hdr_interlaced.mkv");
@@ -1536,7 +1721,7 @@ mod tests {
                 "-level:v:1",
                 "3",
                 "-vf:v:1",
-                "setfield=tff",
+                "setfield=tff,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc:range=tv",
                 "-flags:v:1",
                 "+ilme+ildct",
                 "-field_order:v:1",
@@ -1656,5 +1841,51 @@ mod tests {
         assert_eq!(ffms_rot.selected_track(), Some(0));
         drop(ffms_rot);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn media_12_ffms_props_mapping_handles_rotation_field_order_and_hdr() {
+        let mut vp = ffms2_sys::FFMS_VideoProperties {
+            Rotation: -91,
+            ColorSpace: bestsource_sys::AVCOL_SPC_BT709,
+            TopFieldFirst: 1,
+            ..Default::default()
+        };
+        let mut frame = ffms2_sys::FFMS_Frame {
+            InterlacedFrame: 1,
+            TopFieldFirst: 0,
+            ColorSpace: bestsource_sys::AVCOL_SPC_BT2020_NCL,
+            ColorPrimaries: bestsource_sys::AVCOL_PRI_BT2020,
+            TransferCharateristics: bestsource_sys::AVCOL_TRC_SMPTE2084,
+            HasContentLightLevel: 1,
+            ContentLightLevelMax: 1000,
+            ContentLightLevelAverage: 400,
+            HasMasteringDisplayLuminance: 1,
+            MasteringDisplayMaxLuminance: 4000.0,
+            ..Default::default()
+        };
+
+        let meta = ffi::ffms_stream_metadata_from_props(&vp, Some(&frame));
+        assert_eq!(meta.rotation_deg, 270);
+        assert!(meta.interlaced_frame);
+        assert!(!meta.top_field_first);
+        assert_eq!(meta.colorspace, bestsource_sys::AVCOL_SPC_BT2020_NCL);
+        assert_eq!(meta.primaries, bestsource_sys::AVCOL_PRI_BT2020);
+        assert_eq!(meta.transfer, bestsource_sys::AVCOL_TRC_SMPTE2084);
+        assert_eq!(meta.max_cll, 1000);
+        assert_eq!(meta.max_fall, 400);
+        assert!((meta.mastering_max_nits - 4000.0).abs() < 1e-3);
+        assert!(meta.is_hdr());
+
+        frame.TopFieldFirst = 1;
+        let updated = ffi::ffms_frame_props_from_frame(&frame, &meta);
+        assert!(updated.interlaced_frame);
+        assert!(updated.top_field_first);
+        assert_eq!(updated.rotation_deg, 270);
+
+        vp.Rotation = 90;
+        let stream_only = ffi::ffms_stream_metadata_from_props(&vp, None);
+        assert_eq!(stream_only.rotation_deg, 90);
+        assert!(stream_only.top_field_first);
     }
 }

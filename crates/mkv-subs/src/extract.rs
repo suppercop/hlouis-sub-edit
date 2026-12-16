@@ -621,6 +621,21 @@ fn validate_selected_tracks(
                 codec: info.codec_id,
             });
         }
+        for enc in &info.encodings {
+            match enc.algo {
+                CompressionAlgo::Encrypted => {
+                    return Err(MkvError::InvalidFormat(format!(
+                        "track {num} uses Matroska encryption which is not supported"
+                    )));
+                }
+                CompressionAlgo::Unsupported(algo) => {
+                    return Err(MkvError::InvalidFormat(format!(
+                        "track {num} uses unsupported ContentEncoding/ContentCompAlgo {algo}"
+                    )));
+                }
+                CompressionAlgo::Zlib | CompressionAlgo::HeaderStripping(_) => {}
+            }
+        }
         selected.push(info);
     }
     Ok(selected)
@@ -1121,6 +1136,11 @@ fn apply_content_encodings_with_scope(
                 restored.extend_from_slice(prefix);
                 restored.extend_from_slice(&cur);
                 cur = restored;
+            }
+            CompressionAlgo::Encrypted => {
+                return Err(MkvError::InvalidFormat(format!(
+                    "track {track} uses Matroska encryption which is not supported"
+                )));
             }
             CompressionAlgo::Unsupported(algo) => {
                 return Err(MkvError::InvalidFormat(format!(

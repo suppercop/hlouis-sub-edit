@@ -1399,4 +1399,24 @@ mod tests {
             super::bs_partial_index_free(std::ptr::null_mut());
         }
     }
+
+    #[test]
+    fn media_11_retained_display_frame_oom_does_not_leak_avframe() {
+        unsafe extern "C" {
+            fn bs_test_retained_frame_oom_no_leak_check() -> c_int;
+        }
+        // SAFETY: Deterministic C++ self-test allocating/freeing an in-memory AVFrame.
+        let rc = unsafe { bs_test_retained_frame_oom_no_leak_check() };
+        assert_eq!(rc, super::BS_OK);
+    }
+
+    #[test]
+    fn media_02_streaming_audio_io_error_propagates_instead_of_short_eof() {
+        unsafe extern "C" {
+            fn bs_test_audio_io_error_check() -> c_int;
+        }
+        // SAFETY: Deterministic C++ self-test using custom in-memory AVIOContext callbacks.
+        let rc = unsafe { bs_test_audio_io_error_check() };
+        assert_eq!(rc, super::BS_OK);
+    }
 }

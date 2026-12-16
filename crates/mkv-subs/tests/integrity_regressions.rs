@@ -749,7 +749,10 @@ fn media_15_encrypted_default_track_records_encoding_and_rejects_extraction() {
         !tracks[0].encodings.is_empty(),
         "encrypted track must preserve an encoding entry in TrackInfo::encodings"
     );
-    assert!(tracks[1].encodings.is_empty());
+    assert_eq!(
+        tracks[1].encodings,
+        [] as [mkv_subs::ContentEncodingInfo; 0]
+    );
 
     let err = extract_tracks(Cursor::new(&mkv), &[1], None, |_, _| {})
         .expect_err("encrypted track extraction must be rejected");

@@ -700,6 +700,7 @@ impl PriorityDecode {
         state.seeking_block = block;
     }
 
+    #[cfg(test)]
     fn is_seeking(&self) -> bool {
         if self.is_canceled() {
             return false;
@@ -1469,6 +1470,13 @@ impl DecodeProgress<'_> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PriorityBlockOutcome {
+    AlreadyCached,
+    Decoded,
+    EofEmpty,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn decode_priority_block(
     path: &Path,
@@ -1481,12 +1489,12 @@ fn decode_priority_block(
     pcm: &mut Vec<i16>,
     block: usize,
     is_center: bool,
-) -> Result<bool, String> {
+) -> Result<PriorityBlockOutcome, String> {
     if blocks.cache.has_block(block).map_err(|e| e.to_string())? {
         if is_center {
             priority.fire_ready_play(block);
         }
-        return Ok(false);
+        return Ok(PriorityBlockOutcome::AlreadyCached);
     }
     if audio.is_none() {
         *audio = Some(StreamingAudio::open_track(path, resolved_track).map_err(|e| e.to_string())?);
@@ -1502,14 +1510,78 @@ fn decode_priority_block(
         .map_err(|e| e.to_string())?;
     *next = Some(block + 1);
     if got == 0 {
-        return Ok(false);
+        return Ok(PriorityBlockOutcome::EofEmpty);
     }
-    convert_to_i16(bytes, stream.info(), pcm);
-    blocks.write_with_cache_hook(block, pcm, BlockState::Provisional, || {
+    let required_bytes = got.saturating_mul(stream.info().frame_bytes());
+    if bytes.len() < required_bytes {
+        return Err(format!(
+            "priority audio decoder returned truncated PCM payload ({} bytes for {got} frames)",
+            bytes.len()
+        ));
+    }
+    convert_to_i16(&bytes[..required_bytes], stream.info(), pcm);
+    let inserted = blocks.write_with_cache_hook(block, pcm, BlockState::Provisional, || {
         if is_center {
             priority.fire_ready_play(block);
         }
+    })?;
+    Ok(if inserted {
+        PriorityBlockOutcome::Decoded
+    } else if blocks.cache.has_block(block).unwrap_or(false) {
+        PriorityBlockOutcome::AlreadyCached
+    } else {
+        PriorityBlockOutcome::EofEmpty
     })
+}
+
+#[derive(Clone, Copy)]
+struct PriorityBlockReq {
+    block: usize,
+    is_center: bool,
+    generation: u64,
+}
+
+fn notify_priority_block_outcome(
+    result: Result<PriorityBlockOutcome, String>,
+    req: PriorityBlockReq,
+    audio: &mut Option<StreamingAudio>,
+    blocks: &AudioBlocks,
+    priority: &PriorityDecode,
+    decode: &DecodeProgress<'_>,
+) -> bool {
+    match result {
+        Ok(PriorityBlockOutcome::Decoded) => {
+            let start = req.block as u64 * BLOCK_FRAMES as u64;
+            let end = (req.block as u64 + 1) * BLOCK_FRAMES as u64;
+            decode.notify_data_changed(blocks, start..end, req.is_center);
+            true
+        }
+        Ok(PriorityBlockOutcome::AlreadyCached) => {
+            // The sequential decoder may have just landed the requested block between
+            // periodic DataChanged batches; wake the UI so `pending_play` starts now.
+            if req.is_center {
+                priority.fire_ready_play(req.block);
+                decode.ctx.request_repaint();
+            }
+            true
+        }
+        Ok(PriorityBlockOutcome::EofEmpty) => {
+            if req.is_center {
+                priority.disarm_play();
+                decode.ctx.request_repaint();
+            }
+            true
+        }
+        Err(e) => {
+            *audio = None;
+            priority.failed(req.generation);
+            decode.send(Msg::Error(format!(
+                "cannot decode audio at block {}: {e}",
+                req.block
+            )));
+            false
+        }
+    }
 }
 
 fn fill_priority(
@@ -1587,28 +1659,19 @@ fn fill_priority(
                 block,
                 block == center,
             );
-            match result {
-                Ok(true) => {
-                    let start = block as u64 * BLOCK_FRAMES as u64;
-                    let end = (block as u64 + 1) * BLOCK_FRAMES as u64;
-                    decode.notify_data_changed(blocks, start..end, block == center);
-                }
-                Ok(false) => {
-                    // The sequential decoder may have just landed the requested block between
-                    // periodic DataChanged batches; wake the UI so `pending_play` starts now.
-                    if block == center {
-                        priority.fire_ready_play(block);
-                        decode.ctx.request_repaint();
-                    }
-                }
-                Err(e) => {
-                    audio = None;
-                    priority.failed(generation);
-                    decode.send(Msg::Error(format!(
-                        "cannot decode audio at block {block}: {e}"
-                    )));
-                    break;
-                }
+            if !notify_priority_block_outcome(
+                result,
+                PriorityBlockReq {
+                    block,
+                    is_center: block == center,
+                    generation,
+                },
+                &mut audio,
+                blocks,
+                priority,
+                decode,
+            ) {
+                break;
             }
         }
         priority.set_seeking(None);
@@ -1754,6 +1817,41 @@ fn fill(
     fill_with_track_probe(info, blocks, priority, None, decode, read)
 }
 
+fn convert_and_write_audio_block(
+    blocks: &AudioBlocks,
+    info: &media::AudioInfo,
+    block: usize,
+    got: usize,
+    count: usize,
+    bytes: &[u8],
+    pcm: &mut Vec<i16>,
+) -> Result<(), String> {
+    if got > count {
+        return Err(format!(
+            "audio decoder returned invalid frame count ({got} > {count})"
+        ));
+    }
+    let required_bytes = got.saturating_mul(info.frame_bytes());
+    if bytes.len() < required_bytes {
+        return Err(format!(
+            "audio decoder returned truncated PCM payload ({} bytes for {got} frames, expected \
+             {required_bytes})",
+            bytes.len()
+        ));
+    }
+    convert_to_i16(&bytes[..required_bytes], info, pcm);
+    let expected_samples = got.saturating_mul(usize::try_from(info.channels).unwrap_or(1));
+    if pcm.len() != expected_samples {
+        return Err(format!(
+            "audio sample conversion mismatch ({} samples for {got} frames, expected \
+             {expected_samples})",
+            pcm.len()
+        ));
+    }
+    blocks.write(block, pcm, BlockState::Exact)?;
+    Ok(())
+}
+
 fn fill_with_track_probe(
     info: &media::AudioInfo,
     blocks: &AudioBlocks,
@@ -1790,8 +1888,7 @@ fn fill_with_track_probe(
         if got == 0 {
             break;
         }
-        convert_to_i16(&bytes, info, &mut pcm);
-        blocks.write(block, &pcm, BlockState::Exact)?;
+        convert_and_write_audio_block(blocks, info, block, got, count, &bytes, &mut pcm)?;
         let block_start = frame;
         frame += got as u64;
         block += 1;
@@ -2263,13 +2360,27 @@ impl NativeAudio {
             return;
         };
         let _trace = perf_metrics::frame_trace::span("ui.audio_pending");
+        let decision = decide_play_start(loaded, pending.start, pending.end);
+        if decision == PlayStartDecision::OutOfRange {
+            self.stop();
+            return;
+        }
         if let Some(priority) = &loaded.priority
             && priority.was_triggered(pending.id)
+            && decision == PlayStartDecision::PlayNow
         {
             self.pending_play = None;
             return;
         }
         let now = Instant::now();
+        if now >= pending.hard_deadline && decision != PlayStartDecision::PlayNow {
+            // Never substitute uncached silence when the hard wait deadline expires without PCM.
+            self.stop();
+            events.push(MediaEvent::Error(
+                "Audio is not ready for playback. Try again.".into(),
+            ));
+            return;
+        }
         if let Some(output) = &self.out
             && should_start_pending_play(pending, loaded, now)
         {
@@ -2626,11 +2737,8 @@ fn decide_play_start(loaded: &Loaded, s: u64, e: u64) -> PlayStartDecision {
     PlayStartDecision::PlayNow
 }
 
-fn should_start_pending_play(pending: &PendingPlay, loaded: &Loaded, now: Instant) -> bool {
+fn should_start_pending_play(pending: &PendingPlay, loaded: &Loaded, _now: Instant) -> bool {
     decide_play_start(loaded, pending.start, pending.end) == PlayStartDecision::PlayNow
-        || loaded.priority.as_ref().is_some_and(|priority| {
-            now >= pending.hard_deadline || (now >= pending.deadline && !priority.is_seeking())
-        })
 }
 
 fn read_mono_samples(
@@ -6772,7 +6880,10 @@ mod tests {
             deadline: now,
             hard_deadline: now,
         };
-        assert_ne!(decide_play_start(&loaded, start, end), PlayStartDecision::PlayNow);
+        assert_ne!(
+            decide_play_start(&loaded, start, end),
+            PlayStartDecision::PlayNow
+        );
         assert!(
             !should_start_pending_play(&pending, &loaded, now + Duration::from_secs(5)),
             "must NEVER force playback start on timeout when requested PCM block is absent"
@@ -6861,8 +6972,10 @@ mod tests {
         let output_gen = Arc::new(AtomicU64::new(0));
         let ctx = egui::Context::default();
 
-        let src: Arc<dyn PcmSource> =
-            Arc::new(LayoutPcmSource::new(Arc::clone(&blocks.cache), ChannelLayout::Mono));
+        let src: Arc<dyn PcmSource> = Arc::new(LayoutPcmSource::new(
+            Arc::clone(&blocks.cache),
+            ChannelLayout::Mono,
+        ));
         let maybe_out =
             AudioOutput::open_default_with_options(src, OutputOptions::from_mode(SpatialMode::Off));
         let armed_id = maybe_out.as_ref().ok().map(|out| {
@@ -6907,7 +7020,10 @@ mod tests {
             }
             priority.finish();
             handle.join().expect("join fill_priority");
-            assert!(got_block_1, "priority loop should still decode valid block 1");
+            assert!(
+                got_block_1,
+                "priority loop should still decode valid block 1"
+            );
         });
 
         assert!(!blocks.cache.has_block(2).unwrap_or(true));
@@ -6917,5 +7033,55 @@ mod tests {
                 "fill_priority must NEVER fire ready play on an empty EOF block"
             );
         }
+    }
+
+    #[test]
+    fn media_08_decode_priority_block_returns_eof_empty_distinct_from_already_cached() {
+        const SR: u32 = 48_000;
+        let total = (BLOCK_FRAMES * 4) as u64;
+        let info = test_audio_info(1, total);
+        let blocks = prepare_cache(&info).expect("cache");
+        let b0 = vec![500i16; BLOCK_FRAMES];
+        blocks
+            .write(0, &b0, BlockState::Exact)
+            .expect("seed block 0");
+
+        let dir = tempfile::tempdir().expect("wav dir");
+        let wav_path = dir.path().join("priority_outcome.wav");
+        let actual_samples = BLOCK_FRAMES;
+        let claimed_data_bytes = u32::try_from(total * 2).expect("data size");
+        let mut wav = Vec::with_capacity(44 + actual_samples * 2);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&claimed_data_bytes.saturating_add(36).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&SR.to_le_bytes());
+        wav.extend_from_slice(&(SR * 2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&claimed_data_bytes.to_le_bytes());
+        wav.resize(44 + actual_samples * 2, 0);
+        std::fs::write(&wav_path, &wav).expect("write wav");
+
+        let priority = PriorityDecode::default();
+        let mut audio = None;
+        let mut next = None;
+        let mut bytes = Vec::new();
+        let mut pcm = Vec::new();
+
+        let cached_outcome = decode_priority_block(
+            &wav_path, -1, &blocks, &priority, &mut audio, &mut next, &mut bytes, &mut pcm, 0, true,
+        )
+        .expect("cached outcome");
+        assert_eq!(cached_outcome, PriorityBlockOutcome::AlreadyCached);
+
+        let eof_outcome = decode_priority_block(
+            &wav_path, -1, &blocks, &priority, &mut audio, &mut next, &mut bytes, &mut pcm, 2, true,
+        )
+        .expect("eof outcome");
+        assert_eq!(eof_outcome, PriorityBlockOutcome::EofEmpty);
     }
 }

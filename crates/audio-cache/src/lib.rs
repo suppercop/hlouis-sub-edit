@@ -1710,6 +1710,187 @@ impl<S: PcmSample> AudioCache<S> {
         self.read_frames_reload_slow(start_frame, avail, first_block, last_block, out)
     }
 
+    #[inline]
+    fn slot_valid_frames(&self, slot: &BlockSlot<S>) -> usize {
+        if slot.state == BlockState::Empty {
+            return 0;
+        }
+        if let Some(ref data) = slot.data {
+            self.samples_to_frames(data.len())
+                .min(self.config.block_frames)
+        } else if slot.on_disk {
+            let frame_bytes = S::BYTES.saturating_mul(usize::from(self.config.channels).max(1));
+            let spilled_frames = slot.spilled_bytes.checked_div(frame_bytes).unwrap_or(0);
+            spilled_frames.min(self.config.block_frames)
+        } else {
+            0
+        }
+    }
+
+    fn contiguous_cached_prefix(
+        &self,
+        slots: &[BlockSlot<S>],
+        start_frame: u64,
+        max_frames: usize,
+    ) -> (usize, Option<(usize, u64, usize, usize)>) {
+        let mut cached = 0usize;
+        let mut b = self.frame_to_block(start_frame);
+        let mut in_block = self.frame_in_block(start_frame);
+        let mut first_reload = None;
+        while cached < max_frames {
+            let Some(slot) = slots.get(b) else {
+                break;
+            };
+            let valid = self.slot_valid_frames(slot);
+            if valid <= in_block {
+                break;
+            }
+            let want_here = (self.config.block_frames - in_block).min(max_frames - cached);
+            let avail_here = valid - in_block;
+            let take = want_here.min(avail_here);
+            if first_reload.is_none() && slot.data.is_none() && slot.on_disk {
+                let to_read = slot.spilled_bytes.min(self.block_bytes);
+                let sample_count = (to_read / S::BYTES).min(self.block_samples);
+                first_reload = Some((b, slot.revision, to_read, sample_count));
+            }
+            cached += take;
+            if take < want_here {
+                break;
+            }
+            b += 1;
+            in_block = 0;
+        }
+        (cached, first_reload)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_cached_frames_reload_slow(
+        &self,
+        start_frame: u64,
+        avail: usize,
+        out: &mut [S],
+    ) -> Result<usize, AudioCacheError> {
+        let first_block = self.frame_to_block(start_frame);
+        loop {
+            let (cached_avail, reload_target) = {
+                let inner = self
+                    .inner
+                    .read()
+                    .map_err(|_| AudioCacheError::LockPoisoned)?;
+                self.contiguous_cached_prefix(&inner.slots, start_frame, avail)
+            };
+            if cached_avail == 0 {
+                return Ok(0);
+            }
+            let last_block = self.frame_to_block(start_frame + cached_avail as u64 - 1);
+            let pinned = first_block..=last_block;
+            if let Some((b, rev, to_read, sample_count)) = reload_target {
+                self.reload_single_spilled_block(&pinned, b, rev, to_read, sample_count)?;
+                continue;
+            }
+
+            let mut inner = self
+                .inner
+                .write()
+                .map_err(|_| AudioCacheError::LockPoisoned)?;
+            let (verified_avail, still_needs_reload) =
+                self.contiguous_cached_prefix(&inner.slots, start_frame, avail);
+            if still_needs_reload.is_some() {
+                continue;
+            }
+            if verified_avail == 0 {
+                return Ok(0);
+            }
+            let verified_last = self.frame_to_block(start_frame + verified_avail as u64 - 1);
+            for b in first_block..=verified_last {
+                if inner.slots.get(b).is_some_and(|s| s.data.is_some()) {
+                    inner.lru_push_back(b);
+                }
+            }
+            let ch = usize::from(self.config.channels);
+            if first_block == verified_last {
+                let in_block = self.frame_in_block(start_frame);
+                Self::copy_slot_slice(
+                    inner.slots.get(first_block),
+                    in_block * ch,
+                    &mut out[..verified_avail * ch],
+                    false,
+                );
+            } else {
+                self.copy_range_from_slots(
+                    &inner.slots,
+                    start_frame,
+                    first_block,
+                    verified_avail,
+                    out,
+                    false,
+                );
+            }
+            return Ok(verified_avail);
+        }
+    }
+
+    /// Reads only genuinely cached contiguous PCM frames (`Exact` or `Provisional`) starting at
+    /// `start_frame`, stopping at the first uncached (`BlockState::Empty`) frame instead of
+    /// zero-filling gaps. Preserves genuine decoded silence stored in cached blocks.
+    ///
+    /// # Errors
+    /// Returns [`AudioCacheError`] on lock poisoning or disk-spill reload failure.
+    #[inline]
+    pub fn read_cached_frames(
+        &self,
+        start_frame: u64,
+        out: &mut [S],
+    ) -> Result<usize, AudioCacheError> {
+        let req_frames = self.samples_to_frames(out.len());
+        let total_frames = self.total_frames.load(Ordering::Acquire);
+        if req_frames == 0 || start_frame >= total_frames {
+            return Ok(0);
+        }
+        let avail = usize::try_from(total_frames - start_frame)
+            .unwrap_or(req_frames)
+            .min(req_frames);
+
+        {
+            let inner = self
+                .inner
+                .read()
+                .map_err(|_| AudioCacheError::LockPoisoned)?;
+            let (cached_avail, reload_target) =
+                self.contiguous_cached_prefix(&inner.slots, start_frame, avail);
+            if cached_avail == 0 {
+                return Ok(0);
+            }
+            if reload_target.is_none() {
+                let cached_samples = self.frames_to_samples(cached_avail);
+                let first_block = self.frame_to_block(start_frame);
+                let last_block = self.frame_to_block(start_frame + cached_avail as u64 - 1);
+                if first_block == last_block {
+                    let in_samples = self.frames_to_samples(self.frame_in_block(start_frame));
+                    Self::copy_slot_slice(
+                        inner.slots.get(first_block),
+                        in_samples,
+                        &mut out[..cached_samples],
+                        true,
+                    );
+                } else {
+                    self.copy_range_from_slots(
+                        &inner.slots,
+                        start_frame,
+                        first_block,
+                        cached_avail,
+                        out,
+                        true,
+                    );
+                }
+                return Ok(cached_avail);
+            }
+        }
+
+        self.read_cached_frames_reload_slow(start_frame, avail, out)
+    }
+
     fn copy_range_from_slots(
         &self,
         slots: &[BlockSlot<S>],
@@ -2697,5 +2878,55 @@ mod tests {
         assert_eq!(cache.sequential_frontier(), 0);
         assert_eq!(cache.ram_bytes().expect("ram 0"), 0);
         assert_eq!(cache.read_frames(0, &mut past).expect("read 0"), 0);
+    }
+
+    #[test]
+    fn media_08_read_cached_frames_stops_at_empty_blocks_and_keeps_genuine_silence() {
+        let dir = tempdir().expect("spill dir");
+        let bf = 64usize;
+        let mut cfg = AudioCacheConfig::new(48_000, 1, (bf * 4) as u64, bf * 2 * 2);
+        cfg.block_frames = bf;
+        cfg.spill_dir = Some(dir.path().to_path_buf());
+        let cache = AudioCache::<i16>::new(cfg).expect("cache");
+
+        // Block 0: non-zero PCM (spills when block 3 enters); Block 1: genuine silence;
+        // Block 2: Empty; Block 3: PCM.
+        cache
+            .put_block(0, vec![1_000i16; bf].into_boxed_slice())
+            .expect("put b0");
+        cache
+            .put_block(1, vec![0i16; bf].into_boxed_slice())
+            .expect("put b1 silence");
+        cache
+            .put_block(3, vec![2_000i16; bf].into_boxed_slice())
+            .expect("put b3");
+
+        let mut out = vec![99i16; bf * 3];
+        // Reloads spilled b0, reads genuine silence b1, and stops BEFORE Empty block 2.
+        assert_eq!(
+            cache.read_cached_frames(0, &mut out).expect("read 0.."),
+            bf * 2
+        );
+        assert!(out[..bf].iter().all(|&s| s == 1_000));
+        assert!(out[bf..bf * 2].iter().all(|&s| s == 0));
+
+        // Reading directly at Empty block 2 returns 0 frames without zero-filling.
+        out.fill(99);
+        assert_eq!(
+            cache
+                .read_cached_frames((bf * 2) as u64, &mut out)
+                .expect("read empty b2"),
+            0
+        );
+        assert!(out.iter().all(|&s| s == 99));
+
+        // Direct read on genuine silence block 1 succeeds with `bf` zero frames.
+        assert_eq!(
+            cache
+                .read_cached_frames(bf as u64, &mut out[..bf])
+                .expect("read silence b1"),
+            bf
+        );
+        assert!(out[..bf].iter().all(|&s| s == 0));
     }
 }
