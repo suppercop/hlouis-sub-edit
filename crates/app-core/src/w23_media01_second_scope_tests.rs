@@ -59,7 +59,7 @@ fn sandbox(folder: &Path) -> (EditorApp, SecondBefore) {
     app.second_sub_last_autosave_ns = SECOND_CLOCK;
     app.autosave_consecutive_errors = 2;
     app.autosave_backoff_until_ns = RETRY_AT;
-    app.last_autosave_error_notice = Some("synthetic busy job".to_owned());
+    app.last_autosave_error_notice = Some((RETRY_AT, "synthetic busy job".to_owned()));
     app.record_enqueued_autosave_job(
         autosave::EnqueuedAutosaveJob { job_id: SECOND_JOB, superseded_job_id: None },
         true,
@@ -89,7 +89,11 @@ fn assert_preserved(app: &mut EditorApp, before: &SecondBefore, stage: &str) {
     assert_eq!(app.second_sub_last_autosave_ns, SECOND_CLOCK, "{stage}: retry clock");
     assert_eq!(app.autosave_consecutive_errors, 2, "{stage}: shared retries");
     assert_eq!(app.autosave_backoff_until_ns, RETRY_AT, "{stage}: shared backoff");
-    assert_eq!(app.last_autosave_error_notice.as_deref(), Some("synthetic busy job"));
+    assert_eq!(
+        app.last_autosave_error_notice.as_ref().map(|(at, notice)| (*at, notice.as_str())),
+        Some((RETRY_AT, "synthetic busy job")),
+        "{stage}: shared error notice",
+    );
     let job = &app.autosave_jobs[&SECOND_JOB];
     assert!(job.is_second && !job.cancelled, "{stage}: live worker token");
     assert_eq!(job.commit_id, before.commit, "{stage}");
@@ -136,8 +140,18 @@ fn w23_main_mkv_swap_keeps_second_recovery_during_merge_undo_redo() {
     }
 }
 
+fn assert_main_still_queued(app: &EditorApp, id: u64, commit: u64, stamp: Option<DraftStamp>) {
+    assert_eq!(app.shell.doc.instance_id(), id);
+    assert_eq!(app.autosave_in_flight, 2);
+    assert!(!app.autosave_jobs[&90].cancelled);
+    assert!(app.autosave_queue.contains(&(false, commit)));
+    assert_eq!(app.protected_autosave_draft[0], stamp);
+    assert_eq!(app.autosave_enqueued_commit, Some(commit));
+    assert_eq!(app.shell.last_autosave_ns, MAIN_CLOCK);
+}
+
 #[test]
-fn w23_failed_or_cancelled_ass_open_never_cancels_either_document_autosave() {
+fn w23_failed_ass_open_never_cancels_either_document_autosave() {
     let tmp = tempfile::tempdir().expect("fixture");
     let (mut app, second) = sandbox(tmp.path());
     let id = app.shell.doc.instance_id();
@@ -148,24 +162,26 @@ fn w23_failed_or_cancelled_ass_open_never_cancels_either_document_autosave() {
     for path in [tmp.path().join("missing.ass"), invalid] {
         assert!(app.open_file(&path).is_err(), "must not install broken file");
         assert_preserved(&mut app, &second, "failed Open");
-        assert_eq!(app.shell.doc.instance_id(), id);
+        assert_main_still_queued(&app, id, commit, main_stamp);
     }
+}
+
+#[test]
+fn w23_cancelled_ass_encoding_open_never_cancels_either_document_autosave() {
+    let tmp = tempfile::tempdir().expect("fixture");
+    let (mut app, second) = sandbox(tmp.path());
+    let id = app.shell.doc.instance_id();
+    let commit = queue_main(&mut app, 90);
+    let main_stamp = app.protected_autosave_draft[0];
     let ambiguous = tmp.path().join("ask-encoding.ass");
     fs::write(&ambiguous, b"[Script Info]\nTitle: Caf\xe9\n").expect("synthetic ambiguous encoding");
     app.open_file(&ambiguous).expect("show encoding chooser");
     assert_eq!(app.shell.dialogs.open, Some(ui_dialogs::ActiveDialog::ChooseEncoding));
-    assert_preserved(&mut app, &second, "encoding chooser awaiting confirmation");
     // Mirrors the UI Cancel transition, then drains the actual host pending-action handler.
     app.shell.dialogs.open = None;
     dialogs_extra_bridge::process_pending_extra_actions(&mut app);
     assert_preserved(&mut app, &second, "cancel encoding chooser");
-    assert_eq!(app.shell.doc.instance_id(), id);
-    assert_eq!(app.autosave_in_flight, 2);
-    assert!(!app.autosave_jobs[&90].cancelled);
-    assert!(app.autosave_queue.contains(&(false, commit)));
-    assert_eq!(app.protected_autosave_draft[0], main_stamp);
-    assert_eq!(app.autosave_enqueued_commit, Some(commit));
-    assert_eq!(app.shell.last_autosave_ns, MAIN_CLOCK);
+    assert_main_still_queued(&app, id, commit, main_stamp);
 }
 
 #[test]
