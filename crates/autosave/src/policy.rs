@@ -834,7 +834,9 @@ mod tests {
         assert_eq!(groups.len(), 3);
 
         // Newest document first: ep03 (2026-12-02) -> ep01 (1700003600) -> ep02 (1700001800).
-        let ep03_utc = parse_aegisub_timestamp_secs("2026-12-02-19-47-52").expect("parse ep03");
+        let ep03_utc =
+            u64::try_from(parse_aegisub_timestamp_secs("2026-12-02-19-47-52").expect("parse ep03"))
+                .expect("fixture timestamp is post-epoch");
         assert_eq!(groups[0].display_name, "ep03");
         assert_eq!(groups[0].versions.len(), 1);
         assert_eq!(groups[0].versions[0].timestamp_unix_secs, ep03_utc);
@@ -862,7 +864,9 @@ mod tests {
 
     #[test]
     fn format_autosave_timestamp_with_offset_shifts_local_date_and_time() {
-        let utc_secs = parse_aegisub_timestamp_secs("2026-12-02-19-47-52").expect("parse");
+        let utc_secs =
+            u64::try_from(parse_aegisub_timestamp_secs("2026-12-02-19-47-52").expect("parse"))
+                .expect("fixture timestamp is post-epoch");
         assert_eq!(
             format_autosave_timestamp_with_offset(utc_secs, 0),
             "2026-12-02 19:47:52"
