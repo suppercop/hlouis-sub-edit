@@ -391,8 +391,12 @@ fn temp_race(existing: bool) {
     let root = fixture.path();
     let dest = root.join("episode.ass");
     let reference = root.join("winner.ass");
-    ui_dialogs_extra::export_script_to_path(&script(), &Default::default(), &reference)
-        .expect("serialize expected winner");
+    ui_dialogs_extra::export_script_to_path(
+        &script(),
+        &ui_dialogs_extra::ExportOptions::default(),
+        &reference,
+    )
+    .expect("serialize expected winner");
     let winner = fs::read(reference).expect("expected winner bytes");
     let original_modified = if existing {
         let mut original = winner.clone();
@@ -485,8 +489,12 @@ fn w23_core01_export_winner_child() {
     let Some(path) = std::env::var_os("HLOUIS_CORE01_EXPORT_WINNER_PATH") else {
         return;
     };
-    ui_dialogs_extra::export_script_to_path(&script(), &Default::default(), Path::new(&path))
-        .expect("winner Export first");
+    ui_dialogs_extra::export_script_to_path(
+        &script(),
+        &ui_dialogs_extra::ExportOptions::default(),
+        Path::new(&path),
+    )
+    .expect("winner Export first");
 }
 
 #[test]

@@ -10,7 +10,6 @@ workspace = true
 [dependencies]
 ass-core = { path = "../ass-core" }
 autosave = { path = "../autosave" }
-document = { path = "../document" }
 edit-ops = { path = "../edit-ops" }
 egui = { workspace = true, features = ["default_fonts"] }
 encoding_rs = "0.8"
@@ -24,6 +23,9 @@ styles-catalog = { path = "../styles-catalog" }
 subtitle-formats = { path = "../subtitle-formats" }
 frame-tools = { path = "../frame-tools" }
 ui-theme = { path = "../ui-theme" }
+
+[target.'cfg(not(windows))'.dependencies]
+document = { path = "../document" }
 
 [dev-dependencies]
 # Tests use a per-process temp profile instead of the real %APPDATA% / %LOCALAPPDATA%.

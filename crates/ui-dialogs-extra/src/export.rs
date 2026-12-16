@@ -4300,35 +4300,27 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{\\k50}ha{\\k50}lo{\\k5
     }
 
     #[cfg(windows)]
-    #[test]
-    fn w23_core01_windows_export_uses_one_consent_after_observing_target() {
-        struct PathOnlyPicker(PathBuf);
-        impl crate::NativeFileDialogHook for PathOnlyPicker {
-            fn pick_files(&self, _: &str, _: &[(&str, &[&str])]) -> Vec<PathBuf> {
-                panic!("Export must use its separate picker");
-            }
-            fn save_file(
-                &self,
-                _: &str,
-                _: Option<&str>,
-                _: &[(&str, &[&str])],
-            ) -> Option<PathBuf> {
-                panic!("Windows Export must not request the native overwrite prompt");
-            }
-            fn pick_export_destination(
-                &self,
-                _: &str,
-                _: Option<&str>,
-                _: &[(&str, &[&str])],
-            ) -> Result<Option<PathBuf>, String> {
-                Ok(Some(self.0.clone()))
-            }
+    struct PathOnlyPicker(PathBuf);
+    #[cfg(windows)]
+    impl crate::NativeFileDialogHook for PathOnlyPicker {
+        fn pick_files(&self, _: &str, _: &[(&str, &[&str])]) -> Vec<PathBuf> {
+            panic!("Export must use its separate picker");
         }
+        fn save_file(&self, _: &str, _: Option<&str>, _: &[(&str, &[&str])]) -> Option<PathBuf> {
+            panic!("Windows Export must not request the native overwrite prompt");
+        }
+        fn pick_export_destination(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: &[(&str, &[&str])],
+        ) -> Result<Option<PathBuf>, String> {
+            Ok(Some(self.0.clone()))
+        }
+    }
 
-        let dir = tempfile::tempdir().expect("Export consent fixture");
-        let path = dir.path().join("existing.ass");
-        let picker = PathOnlyPicker(path.clone());
-        let catalog = Catalog::for_locale(Locale::Vi);
+    #[cfg(windows)]
+    fn assert_localized_export_consent(catalog: &Catalog) {
         assert!(catalog.get("dlg-export-overwrite-title").is_some());
         assert!(catalog.get("dlg-export-overwrite-replace").is_some());
         let mut prompt = String::new();
@@ -4338,6 +4330,16 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{\\k50}ha{\\k50}lo{\\k5
             &mut prompt,
         ));
         assert!(prompt.contains("existing.ass"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn w23_core01_windows_export_uses_one_consent_after_observing_target() {
+        let dir = tempfile::tempdir().expect("Export consent fixture");
+        let path = dir.path().join("existing.ass");
+        let picker = PathOnlyPicker(path.clone());
+        let catalog = Catalog::for_locale(Locale::Vi);
+        assert_localized_export_consent(&catalog);
         let mut state = ExportDialogState::default();
         let mut script = ScriptFile::new_default();
         script
@@ -4366,19 +4368,16 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{\\k50}ha{\\k50}lo{\\k5
         };
         fs::write(&path, b"original!").expect("existing file");
 
-        assert_eq!(
-            pick_export_path(
-                &picker,
-                &mut state,
-                &script,
-                None,
-                &catalog,
-                &mut runners,
-                &[]
-            ),
-            ExportDialogAction::None
-        );
-        assert!(state.pending_overwrite.is_some());
+        let ask_for_consent =
+            |state: &mut ExportDialogState, runners: &mut ExportFilterRunners<'_>| {
+                assert_eq!(
+                    pick_export_path(&picker, state, &script, None, &catalog, runners, &[]),
+                    ExportDialogAction::None
+                );
+                assert!(state.pending_overwrite.is_some());
+            };
+
+        ask_for_consent(&mut state, &mut runners);
         assert_eq!(
             fs::read(&path).expect("no write before consent"),
             b"original!"
@@ -4399,18 +4398,7 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{\\k50}ha{\\k50}lo{\\k5
         );
         assert_eq!(calls.get(), 0, "cancel never runs filters");
 
-        assert_eq!(
-            pick_export_path(
-                &picker,
-                &mut state,
-                &script,
-                None,
-                &catalog,
-                &mut runners,
-                &[]
-            ),
-            ExportDialogAction::None
-        );
+        ask_for_consent(&mut state, &mut runners);
         autosave::write_atomic(&path, b"published").expect("other app publishes during consent");
         assert_eq!(
             respond_to_export_overwrite(&mut state, &script, None, &catalog, &mut runners, true),
@@ -4433,18 +4421,7 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{\\k50}ha{\\k50}lo{\\k5
         );
 
         // This time the same observed version remains until the sole Replace button.
-        assert_eq!(
-            pick_export_path(
-                &picker,
-                &mut state,
-                &script,
-                None,
-                &catalog,
-                &mut runners,
-                &[]
-            ),
-            ExportDialogAction::None
-        );
+        ask_for_consent(&mut state, &mut runners);
         assert!(matches!(
             respond_to_export_overwrite(&mut state, &script, None, &catalog, &mut runners, true),
             ExportDialogAction::Exported { lines: 1, .. }
