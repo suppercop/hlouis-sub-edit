@@ -87,7 +87,7 @@ Copy-Item -LiteralPath $sameExe -Destination $dllExe
 $unknownExe = Join-Path $fixture "unparseable.exe"
 [IO.File]::WriteAllBytes($unknownExe, [byte[]]@(0x4d, 0x5a))
 
-function Assert-Compare([string]$Name, [string]$PrExe, [switch]$Suppress, [double]$Ceiling = 100.0, [bool]$ShouldFail, [string]$RequiredStatus, [string]$ForbiddenStatus = "", [switch]$NoBaseline, [string]$Evidence = "", [switch]$MissingReferenceEntry, [switch]$UnexpectedRecheckId, [switch]$GroupedMetric) {
+function Assert-Compare([string]$Name, [string]$PrExe, [switch]$Suppress, [double]$Ceiling = 100.0, [bool]$ShouldFail, [string]$RequiredStatus, [string]$ForbiddenStatus = "", [switch]$NoBaseline, [string]$Evidence = "", [switch]$MissingReferenceEntry, [switch]$UnexpectedRecheckId, [switch]$GroupedMetric, [string]$BaselineExe = $mainExe) {
     $case = Join-Path $fixture $Name
     $criterion = Join-Path $case "criterion"
     $relName = if ($GroupedMetric) { "media_hot_paths/rgba_upload_prep_1080p" } else { "sample" }
@@ -105,7 +105,7 @@ function Assert-Compare([string]$Name, [string]$PrExe, [switch]$Suppress, [doubl
     $prManifest = Join-Path $case "pr-manifest.json"
     $buildBase = @{targetCache = "isolated-base"; cargoFresh = $false; recipeSha = 'B' * 64; features = @("fixture")}
     $buildPr = @{targetCache = "runner-workspace"; cargoFresh = $true; recipeSha = 'B' * 64; features = @("fixture")}
-    $fixturesForMain = if ($MissingReferenceEntry) { @{} } else { @{$id = @{crate = "fixture"; target = "fixture"; exe = $mainExe; build = $buildBase}} }
+    $fixturesForMain = if ($MissingReferenceEntry) { @{} } else { @{$id = @{crate = "fixture"; target = "fixture"; exe = $BaselineExe; build = $buildBase}} }
     @{benchmarks = $fixturesForMain} | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $mainManifest
     @{benchmarks = @{$id = @{crate = "fixture"; target = "fixture"; exe = $PrExe; build = $buildPr}}} |
         ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $prManifest
@@ -133,6 +133,13 @@ function Assert-Compare([string]$Name, [string]$PrExe, [switch]$Suppress, [doubl
         if ($Evidence -eq "IDENTICAL") {
             if ($record.verdict -ne $Evidence -or $record.pr.runtime -notmatch '^[0-9A-F]{64}$' -or
                 $record.pr.runtime -cne $record.base.runtime -or $record.differences.Count) { throw "$Name has incorrect matching fingerprints." }
+        } elseif ($Evidence -eq "rich-count-only") {
+            if ($record.verdict -cne "IDENTICAL" -or $record.reason -cne $Evidence -or $record.pr.runtime -ceq $record.base.runtime -or
+                $record.pr.rich.countlessRuntime -notmatch '\A[0-9A-F]{64}\z' -or
+                $record.pr.rich.countlessRuntime -cne $record.base.rich.countlessRuntime -or
+                $record.pr.rich.records[0].count -ne 26 -or $record.base.rich.records[0].count -ne 25) {
+                throw "$Name must report both decoded count lists and equal full runtime after count-only canonicalization."
+            }
         } elseif ($Evidence -in @(".text", ".rdata", "import-directory", "DLL")) {
             if ($record.verdict -ne "DIFFERENT" -or $record.differences -cnotcontains $Evidence -or
                 $record.pr.runtime -notmatch '^[0-9A-F]{64}$' -or $record.base.runtime -notmatch '^[0-9A-F]{64}$') {
@@ -429,5 +436,123 @@ Check "only_approved_hosted_pr_uploads_allowlist_even_when_bench_is_red" {
     }
 }
 
+function New-RichFixture([string]$Name, [uint32]$Key, [uint32]$Count, [uint32]$Tool = 0x010490A5, [string]$Fault = "") {
+    # Synthetic, non-runnable PE bytes. The real PE header remains at 0x80.
+    $path = Join-Path $fixture "$Name.exe"
+    $bytes = [IO.File]::ReadAllBytes($mainExe)
+    Set-U32 $bytes 0x40 ([uint32]0x536E6144 -bxor $Key)
+    foreach ($o in @(0x44, 0x48, 0x4c)) { Set-U32 $bytes $o $Key }
+    Set-U32 $bytes 0x50 ($Tool -bxor $Key)
+    Set-U32 $bytes 0x54 ($Count -bxor $Key)
+    Set-U32 $bytes 0x58 ([uint32]0x01058FCF -bxor $Key)
+    Set-U32 $bytes 0x5c ([uint32]12 -bxor $Key)
+    Set-U32 $bytes 0x60 0x68636952
+    Set-U32 $bytes 0x64 $Key
+    switch ($Fault) {
+        "key" { Set-U32 $bytes 0x64 ($Key -bxor 1) }
+        "dans" { Set-U32 $bytes 0x40 ([uint32]0x536E6145 -bxor $Key) }
+        "padding" { Set-U32 $bytes 0x48 ($Key -bxor 1) }
+        "duplicate" { Set-U32 $bytes 0x70 0x68636952 }
+        "duplicate-dans" { Set-U32 $bytes 0x54 ([uint32]0x536E6144 -bxor $Key) }
+        "truncated" { Set-U32 $bytes 0x60 0; Set-U32 $bytes 0x7c 0x68636952 }
+        "shifted" {
+            $blob = [byte[]]::new(40)
+            [Buffer]::BlockCopy($bytes, 0x40, $blob, 0, 40)
+            [Array]::Clear($bytes, 0x40, 40)
+            [Buffer]::BlockCopy($blob, 0, $bytes, 0x44, 40)
+        }
+        "misaligned" { Set-U32 $bytes 0x60 0; Set-U32 $bytes 0x62 0x68636952; Set-U32 $bytes 0x66 $Key }
+        "broken-pair" { Set-U32 $bytes 0x60 0; Set-U32 $bytes 0x64 0x68636952; Set-U32 $bytes 0x68 $Key }
+        "outside" { $bytes[0x70] = 0x7b }
+        "import" { $bytes[0x4a0] = 0x77 }
+    }
+    [IO.File]::WriteAllBytes($path,$bytes)
+    return $path
+}
+function Assert-RichDecision([string]$PrExe,[string]$BaseExe,[string]$Verdict,[string]$Reason,[string]$ExpectedFault = "") {
+    $ref = @{crate = "fixture"; target = "fixture"; exe = $BaseExe}
+    $cur = @{crate = "fixture"; target = "fixture"; exe = $PrExe}
+    $cmp = Get-BenchExecutableComparison $cur $ref @{} -Detailed
+    if ($cmp.verdict -cne $Verdict -or $cmp.reason -cne $Reason) {
+        throw "expected $Verdict/$Reason, got $($cmp.verdict)/$($cmp.reason)"
+    }
+    if ($ExpectedFault -and ($cmp.pr.rich.status -cne "invalid" -or $cmp.pr.rich.reason -cne $ExpectedFault)) {
+        throw "Rich structural corruption was not reported as $ExpectedFault."
+    }
+    if ($Reason -eq "toolchain-mismatch" -and ($cmp.pr.rich.records.Count -ne 2 -or $cmp.base.rich.records.Count -ne 2)) {
+        throw "missing decoded toolchain records"
+    }
+}
+$richBase = New-RichFixture "rich-base" 0x44332211 25
+$richCount = New-RichFixture "rich-count" 0x66554433 26
+Check "rich_count_only_identical_after_recheck" {
+    Assert-Compare "rich-count-only" $richCount -BaselineExe $richBase -Suppress -ShouldFail $false -RequiredStatus IDENTICAL_CODE -Evidence rich-count-only
+}
+Check "rich_count_only_keeps_original_first_pass_regression" {
+    Assert-Compare "rich-first-pass" $richCount -BaselineExe $richBase -ShouldFail $true -RequiredStatus REGRESSION
+}
+Check "rich_count_only_does_not_waive_ceiling_after_recheck" {
+    Assert-Compare "rich-ceiling" $richCount -BaselineExe $richBase -Suppress -Ceiling 10 -ShouldFail $true -RequiredStatus OVER_CEILING -ForbiddenStatus REGRESSION
+}
+Check "rich_build_mismatch_remains_different" {
+    $rich = New-RichFixture "rich-build" 0x66554433 26 -Tool 0x010490A8
+    Assert-RichDecision $rich $richBase DIFFERENT toolchain-mismatch
+}
+Check "rich_prod_id_mismatch_remains_different" {
+    $rich = New-RichFixture "rich-prod" 0x66554433 26 -Tool 0x010590A5
+    Assert-RichDecision $rich $richBase DIFFERENT toolchain-mismatch
+}
+Check "rich_corrupt_key_remains_different" {
+    $rich = New-RichFixture "rich-key" 0x66554433 26 -Fault key
+    Assert-RichDecision $rich $richBase DIFFERENT rich-not-comparable invalid-dans
+}
+Check "rich_corrupt_dans_remains_different" {
+    $rich = New-RichFixture "rich-dans" 0x66554433 26 -Fault dans
+    Assert-RichDecision $rich $richBase DIFFERENT rich-not-comparable invalid-dans
+}
+Check "rich_corrupt_padding_remains_different" {
+    $rich = New-RichFixture "rich-padding" 0x66554433 26 -Fault padding
+    Assert-RichDecision $rich $richBase DIFFERENT rich-not-comparable invalid-padding
+}
+Check "rich_ambiguous_marker_remains_different" {
+    $rich = New-RichFixture "rich-duplicate" 0x66554433 26 -Fault duplicate
+    Assert-RichDecision $rich $richBase DIFFERENT rich-not-comparable ambiguous-rich-marker
+}
+Check "rich_unaligned_marker_remains_different" {
+    $rich = New-RichFixture "rich-unaligned" 0x66554433 26 -Fault misaligned
+    Assert-RichDecision $rich $richBase DIFFERENT rich-not-comparable invalid-rich-boundary
+}
+Check "rich_incomplete_record_pair_remains_different" {
+    $rich = New-RichFixture "rich-broken-pair" 0x66554433 26 -Fault broken-pair
+    Assert-RichDecision $rich $richBase DIFFERENT rich-not-comparable invalid-rich-record-pairs
+}
+Check "rich_count_with_changed_dos_stub_outside_block_remains_different" {
+    $rich = New-RichFixture "rich-stub-outside" 0x66554433 26 -Fault outside
+    Assert-RichDecision $rich $richBase DIFFERENT runtime-fingerprint-mismatch
+}
+Check "rich_count_with_changed_import_data_remains_different" {
+    $rich = New-RichFixture "rich-import-outside" 0x66554433 26 -Fault import
+    Assert-RichDecision $rich $richBase DIFFERENT runtime-fingerprint-mismatch
+}
+Check "rich_key_change_without_count_change_remains_different" {
+    $rich = New-RichFixture "rich-key-only" 0x66554433 25
+    Assert-RichDecision $rich $richBase DIFFERENT rich-encoding-mismatch-without-count-change
+}
+
+Check "rich_second_decoded_dans_is_not_accepted" {
+    $rich = New-RichFixture "rich-second-dans" 0x66554433 26 -Fault duplicate-dans
+    Assert-RichDecision $rich $richBase DIFFERENT rich-not-comparable ambiguous-dans
+}
+Check "rich_trailer_cannot_straddle_e_lfanew" {
+    $rich = New-RichFixture "rich-truncated-trailer" 0x66554433 26 -Fault truncated
+    Assert-RichDecision $rich $richBase DIFFERENT rich-not-comparable invalid-rich-boundary
+}
+Check "rich_valid_block_at_different_offset_remains_different" {
+    $rich = New-RichFixture "rich-shifted-span" 0x66554433 26 -Fault shifted
+    Assert-RichDecision $rich $richBase DIFFERENT rich-span-mismatch
+}
+Check "rich_missing_in_one_image_remains_different" {
+    Assert-RichDecision $richCount $mainExe DIFFERENT rich-not-comparable
+}
 Write-Host "Synthetic fixtures: $fixture"
 if ($failures.Count) { throw "$($failures.Count) benchmark parity tests failed." }

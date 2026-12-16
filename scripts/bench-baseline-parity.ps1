@@ -126,8 +126,85 @@ function Get-BenchRegionDigests([byte[]]$Bytes, [int]$Opt, [int]$Table, $Section
     return $digests
 }
 
+function New-BenchRichStatus([string]$Status, [string]$Reason) {
+    return [PSCustomObject]@{
+        status = $Status; reason = $Reason; start = $null; marker = $null; end = $null; records = @(); countlessRuntime = $null
+    }
+}
+
+function Get-BenchRichMetadata([byte[]]$Bytes, [int]$PeOffset) {
+    # Search for a unique literal Rich trailer only in the DOS stub. A second
+    # match, an unaligned or truncated trailer, or a broken DanS block is not
+    # evidence that bytes can be ignored.
+    $marker = -1
+    for ($from = 0x40; $from + 4 -le $PeOffset; ) {
+        $hit = [Array]::IndexOf($Bytes, [byte]0x52, $from, $PeOffset - $from)
+        if ($hit -lt 0 -or $hit + 4 -gt $PeOffset) { break }
+        if ([BitConverter]::ToUInt32($Bytes, $hit) -eq 0x68636952) {
+            if ($marker -ge 0) { return (New-BenchRichStatus "invalid" "ambiguous-rich-marker") }
+            $marker = $hit
+        }
+        $from = $hit + 1
+    }
+    if ($marker -lt 0) { return (New-BenchRichStatus "absent" "") }
+    if ($marker % 4 -ne 0 -or $marker + 8 -gt $PeOffset) {
+        return (New-BenchRichStatus "invalid" "invalid-rich-boundary")
+    }
+
+    $key = [BitConverter]::ToUInt32($Bytes, $marker + 4)
+    $start = -1
+    for ($o = 0x40; $o + 4 -le $marker; $o += 4) {
+        if (([BitConverter]::ToUInt32($Bytes, $o) -bxor $key) -eq 0x536e6144) {
+            if ($start -ge 0) { return (New-BenchRichStatus "invalid" "ambiguous-dans") }
+            $start = $o
+        }
+    }
+    if ($start -lt 0 -or $start + 16 -gt $marker) {
+        return (New-BenchRichStatus "invalid" "invalid-dans")
+    }
+    for ($o = $start + 4; $o -lt $start + 16; $o += 4) {
+        if (([BitConverter]::ToUInt32($Bytes, $o) -bxor $key) -ne 0) {
+            return (New-BenchRichStatus "invalid" "invalid-padding")
+        }
+    }
+    $recordBytes = $marker - ($start + 16)
+    if ($recordBytes -lt 8 -or $recordBytes % 8 -ne 0) {
+        return (New-BenchRichStatus "invalid" "invalid-rich-record-pairs")
+    }
+    $records = [System.Collections.Generic.List[object]]::new()
+    for ($o = $start + 16; $o -lt $marker; $o += 8) {
+        $tool = [BitConverter]::ToUInt32($Bytes, $o) -bxor $key
+        $records.Add([PSCustomObject]@{
+            prodId = [uint16]($tool -shr 16); build = [uint16]($tool -band 0xffff)
+            count  = [BitConverter]::ToUInt32($Bytes, $o + 4) -bxor $key
+        })
+    }
+    return [PSCustomObject]@{
+        status = "valid"; reason = ""; start = $start; marker = $marker; end = $marker + 8
+        records = $records.ToArray(); countlessRuntime = $null
+    }
+}
+
+function Get-BenchRichCountlessDigest([byte[]]$Bytes, $Rich) {
+    # Use the same bounded span and keep decoded tool IDs in their original
+    # order. Canonicalize the XOR encoding to key zero and zero only the
+    # counters in the decoded block. The literal Rich trailer and every byte
+    # outside this validated block remain unmodified by this rule.
+    [Buffer]::BlockCopy([BitConverter]::GetBytes([uint32]0x536e6144), 0, $Bytes, $Rich.start, 4)
+    [Array]::Clear($Bytes, $Rich.start + 4, 12)
+    $o = $Rich.start + 16
+    foreach ($record in $Rich.records) {
+        $tool = ([uint32]$record.prodId -shl 16) -bor [uint32]$record.build
+        [Buffer]::BlockCopy([BitConverter]::GetBytes([uint32]$tool), 0, $Bytes, $o, 4)
+        [Array]::Clear($Bytes, $o + 4, 4)
+        $o += 8
+    }
+    [Array]::Clear($Bytes, $Rich.marker + 4, 4)
+    return Get-BenchSha256 $Bytes
+}
+
 function New-BenchPeUnavailable([string]$Reason) {
-    return [PSCustomObject]@{ reason = $Reason; text = $null; runtime = $null; localDlls = $null; regions = $null }
+    return [PSCustomObject]@{ reason = $Reason; text = $null; runtime = $null; localDlls = $null; regions = $null; rich = $null }
 }
 
 function Get-BenchPeIdentity([string]$Path, [switch]$Detailed) {
@@ -216,13 +293,21 @@ function Get-BenchPeIdentity([string]$Path, [switch]$Detailed) {
         })
         $localHash = Get-BenchSha256 ([Text.Encoding]::UTF8.GetBytes(($local -join ";")))
         $stage = "runtime-hash"
-        $identity = [PSCustomObject]@{ reason = ""; text = $textHash; runtime = (Get-BenchSha256 $bytes); localDlls = $localHash; regions = $null }
+        $identity = [PSCustomObject]@{ reason = ""; text = $textHash; runtime = (Get-BenchSha256 $bytes); localDlls = $localHash; regions = $null; rich = $null }
         if ($Detailed) {
             # These hashes explain differences only. The gate still depends on
             # the entire normalized image and DLL set, never on selected regions.
             try { $identity.regions = Get-BenchRegionDigests $bytes $opt $table $sections }
             catch { $identity.regions = [ordered]@{ unavailable = "region-diagnostics-failed" } }
         }
+        try {
+            # Keep the previous whole-image and region digests for diagnostics.
+            # The optional second digest has a single narrowly bounded change.
+            $identity.rich = Get-BenchRichMetadata $bytes $pe
+            if ($identity.rich.status -ceq "valid") {
+                $identity.rich.countlessRuntime = Get-BenchRichCountlessDigest $bytes $identity.rich
+            }
+        } catch { $identity.rich = New-BenchRichStatus "invalid" "rich-comparison-unavailable" }
         return $identity
     } catch { return (New-BenchPeUnavailable "$stage-unavailable") }
 }
@@ -261,6 +346,32 @@ function Get-BenchExecutableComparison($Current, $Reference, [hashtable]$Fingerp
         return (New-BenchEvidence "IDENTICAL" "" $a $b)
     }
 
+    $whyDifferent = "runtime-fingerprint-mismatch"
+    if ($a.rich.status -ceq "valid" -and $b.rich.status -ceq "valid") {
+        $sameTools = $a.rich.records.Count -eq $b.rich.records.Count
+        $countsDiffer = $false
+        for ($i = 0; $sameTools -and $i -lt $a.rich.records.Count; $i++) {
+            $pRec = $a.rich.records[$i]
+            $bRec = $b.rich.records[$i]
+            $sameTools = $pRec.prodId -eq $bRec.prodId -and $pRec.build -eq $bRec.build
+            $countsDiffer = $countsDiffer -or $pRec.count -ne $bRec.count
+        }
+        if (!$sameTools) {
+            $whyDifferent = "toolchain-mismatch"
+        } elseif ($a.rich.start -ne $b.rich.start -or $a.rich.end -ne $b.rich.end) {
+            $whyDifferent = "rich-span-mismatch"
+        } elseif ($a.rich.countlessRuntime -and $a.rich.countlessRuntime -ceq $b.rich.countlessRuntime) {
+            if ($countsDiffer -and $a.text -ceq $b.text -and $a.localDlls -ceq $b.localDlls) {
+                return (New-BenchEvidence "IDENTICAL" "rich-count-only" $a $b)
+            }
+            if (!$countsDiffer -and $a.runtime -cne $b.runtime) {
+                $whyDifferent = "rich-encoding-mismatch-without-count-change"
+            }
+        }
+    } elseif ($a.rich.status -cne "absent" -or $b.rich.status -cne "absent") {
+        $whyDifferent = "rich-not-comparable"
+    }
+
     $changes = [System.Collections.Generic.HashSet[string]]::new()
     if ($a.text -cne $b.text) { [void]$changes.Add(".text") }
     if ($a.localDlls -cne $b.localDlls) { [void]$changes.Add("DLL") }
@@ -277,7 +388,7 @@ function Get-BenchExecutableComparison($Current, $Reference, [hashtable]$Fingerp
         }
         if (!$regionChanged) { [void]$changes.Add("other-normalized-image") }
     }
-    return (New-BenchEvidence "DIFFERENT" "runtime-fingerprint-mismatch" $a $b @($changes | Sort-Object))
+    return (New-BenchEvidence "DIFFERENT" $whyDifferent $a $b @($changes | Sort-Object))
 }
 
 function Test-BenchExecutableIdentity($Current, $Reference, [hashtable]$Fingerprints) {
