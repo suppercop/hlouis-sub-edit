@@ -495,45 +495,7 @@ pub(crate) fn apply_mkv_selection_output(
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("mkv_subtitles");
-    if merge_is_edit {
-        let description = app
-            .shell
-            .catalog
-            .get("mkv-import-merge")
-            .unwrap_or("Merge selected tracks into one script");
-        app.shell
-            .doc
-            .replace_script_as_import(
-                primary_script,
-                description,
-                &app.shell.script_name,
-                app.current_path.as_deref(),
-                format!("{stem}.ass"),
-            )
-            .map_err(|e| AppError::Document(e.to_string()))?;
-        if crate::second_sub_bridge::edit_target_is_second(app) {
-            app.set_second_subtitle_edit_target(second_sub::EditTarget::Main);
-        }
-        activate_mkv_history_side(app);
-    } else {
-        app.clear_second_subtitle_state();
-        app.shell
-            .install_doc(DocumentController::new(primary_script));
-        app.on_new_subtitle_doc_loaded();
-        app.transport.invalidate();
-        app.visual_drag.invalidate();
-        app.shell.video.overlay.pending_events.clear();
-        app.spell_sync.reset_keys();
-        app.close_confirmed = false;
-        app.stage1_tracker.reset_lines();
-        app.pending_reconcile = None;
-        app.pending_post_open = None;
-        app.current_path = None;
-        app.shell.script_name = format!("{stem}.ass");
-        app.acquire_session_lock_inner(false);
-    }
-    app.sync_ui_from_doc();
-    app.shell.file_menu.autosave_dir = Some(app.autosave_cfg.autosave_dir.clone());
+    install_mkv_primary(app, primary_script, stem, merge_is_edit)?;
 
     if let Some((info, script)) = secondary_track {
         let label = mkv_path.with_file_name(format!("{stem}.track{}.ass", info.number));
@@ -581,6 +543,54 @@ pub(crate) fn apply_mkv_selection_output(
     }
 
     Ok(imported_lines)
+}
+
+fn install_mkv_primary(
+    app: &mut EditorApp,
+    primary_script: ass_core::ScriptFile,
+    stem: &str,
+    merge_is_edit: bool,
+) -> Result<(), AppError> {
+    if merge_is_edit {
+        let description = app
+            .shell
+            .catalog
+            .get("mkv-import-merge")
+            .unwrap_or("Merge selected tracks into one script");
+        app.shell
+            .doc
+            .replace_script_as_import(
+                primary_script,
+                description,
+                &app.shell.script_name,
+                app.current_path.as_deref(),
+                format!("{stem}.ass"),
+            )
+            .map_err(|e| AppError::Document(e.to_string()))?;
+        if crate::second_sub_bridge::edit_target_is_second(app) {
+            app.set_second_subtitle_edit_target(second_sub::EditTarget::Main);
+        }
+        activate_mkv_history_side(app);
+    } else {
+        app.clear_second_subtitle_state();
+        app.shell
+            .install_doc(DocumentController::new(primary_script));
+        app.on_new_subtitle_doc_loaded();
+        app.transport.invalidate();
+        app.visual_drag.invalidate();
+        app.shell.video.overlay.pending_events.clear();
+        app.spell_sync.reset_keys();
+        app.close_confirmed = false;
+        app.stage1_tracker.reset_lines();
+        app.pending_reconcile = None;
+        app.pending_post_open = None;
+        app.current_path = None;
+        app.shell.script_name = format!("{stem}.ass");
+        app.acquire_session_lock_inner(false);
+    }
+    app.sync_ui_from_doc();
+    app.shell.file_menu.autosave_dir = Some(app.autosave_cfg.autosave_dir.clone());
+    Ok(())
 }
 
 /// Updates the host after the active side of an undoable import changes. The document and its
