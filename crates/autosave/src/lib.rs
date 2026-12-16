@@ -18,10 +18,10 @@
 
 use std::borrow::Cow;
 #[cfg(windows)]
+mod export_destination;
+#[cfg(windows)]
 #[allow(unsafe_code)]
 mod ffi;
-#[cfg(windows)]
-mod export_destination;
 #[cfg(windows)]
 pub use export_destination::{ExportDestination, ExportPublishError};
 mod policy;

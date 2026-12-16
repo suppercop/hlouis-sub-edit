@@ -6,10 +6,10 @@ use ass_core::{
     AssEvent, AssTime, EventEntry, EventKind, EventsSection, KeyValueEntry, KeyValueSection,
     ScriptFile, Section, StyleEntry,
 };
-#[cfg(windows)]
-use autosave::{ExportDestination, ExportPublishError};
 #[cfg(not(windows))]
 use autosave::SaveLockGuard;
+#[cfg(windows)]
+use autosave::{ExportDestination, ExportPublishError};
 #[cfg(not(windows))]
 use document::DiskStamp;
 use egui::{
@@ -1862,11 +1862,13 @@ fn write_export_under_lock(
     expected: &ExportWitness,
     catalog: Option<&Catalog>,
 ) -> Result<(), String> {
-    let changed = || localized_export_error(
-        catalog,
-        "save-document-changed",
-        "This file changed on disk. Choose a different file to preserve both versions.",
-    );
+    let changed = || {
+        localized_export_error(
+            catalog,
+            "save-document-changed",
+            "This file changed on disk. Choose a different file to preserve both versions.",
+        )
+    };
     if expected.path() != dest {
         return Err(changed());
     }
@@ -2037,7 +2039,15 @@ pub fn complete_export_to_path(
     else {
         return ExportDialogAction::None;
     };
-    complete_export_to_observed_path(state, script, timecodes, catalog, runners, dest, expected_dest)
+    complete_export_to_observed_path(
+        state,
+        script,
+        timecodes,
+        catalog,
+        runners,
+        dest,
+        expected_dest,
+    )
 }
 
 fn complete_export_to_observed_path(
@@ -2153,7 +2163,8 @@ pub fn pick_export_path(
             Ok(None) => ExportDialogAction::None,
             Err(detail) => {
                 let mut msg = String::new();
-                if !catalog.format_into("dlg-export-picker-failed", &[("error", &detail)], &mut msg) {
+                if !catalog.format_into("dlg-export-picker-failed", &[("error", &detail)], &mut msg)
+                {
                     msg = format!("Could not select an export file: {detail}");
                 }
                 state.status_message = Some(msg);
@@ -2229,7 +2240,15 @@ fn trigger_native_export(
     for (lbl, exts) in &fmt_exts {
         filters.push((lbl, exts.as_slice()));
     }
-    pick_export_path(hook.as_ref(), state, script, timecodes, catalog, runners, &filters)
+    pick_export_path(
+        hook.as_ref(),
+        state,
+        script,
+        timecodes,
+        catalog,
+        runners,
+        &filters,
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3179,27 +3198,37 @@ fn show_export_overwrite_modal(
         return ExportDialogAction::None;
     };
     let path = witness.path().display().to_string();
-    let title = catalog.get("dlg-export-overwrite-title").unwrap_or("Replace export file?");
+    let title = catalog
+        .get("dlg-export-overwrite-title")
+        .unwrap_or("Replace export file?");
     let mut message = String::new();
-    if !catalog.format_into("dlg-export-overwrite-body", &[("path", &path)], &mut message) {
+    if !catalog.format_into(
+        "dlg-export-overwrite-body",
+        &[("path", &path)],
+        &mut message,
+    ) {
         message = format!("A file already exists at {path}. Replace it?");
     }
-    let modal = egui::Modal::new(egui::Id::new("hlouis_export_overwrite_confirm")).show(
-        ui.ctx(),
-        |ui| {
+    let modal =
+        egui::Modal::new(egui::Id::new("hlouis_export_overwrite_confirm")).show(ui.ctx(), |ui| {
             ui.set_max_width(420.0);
             ui.heading(title);
             ui.label(message);
             ui.horizontal(|ui| {
-                let cancel = ui.button(catalog.get("btn-cancel").unwrap_or("Cancel")).clicked();
+                let cancel = ui
+                    .button(catalog.get("btn-cancel").unwrap_or("Cancel"))
+                    .clicked();
                 let replace = ui
-                    .button(catalog.get("dlg-export-overwrite-replace").unwrap_or("Replace"))
+                    .button(
+                        catalog
+                            .get("dlg-export-overwrite-replace")
+                            .unwrap_or("Replace"),
+                    )
                     .clicked();
                 (cancel, replace)
             })
             .inner
-        },
-    );
+        });
     let (cancel, replace) = modal.inner;
     if replace || cancel || modal.should_close() {
         respond_to_export_overwrite(state, script, timecodes, catalog, runners, replace)
@@ -4267,7 +4296,6 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{\\k50}ha{\\k50}lo{\\k5
         assert_eq!(summary.output_events, actual_events);
     }
 
-
     #[cfg(windows)]
     #[test]
     fn w23_core01_windows_export_uses_one_consent_after_observing_target() {
@@ -4309,11 +4337,13 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{\\k50}ha{\\k50}lo{\\k5
         assert!(prompt.contains("existing.ass"));
         let mut state = ExportDialogState::default();
         let mut script = ScriptFile::new_default();
-        script.ensure_events_section_mut().push_event(AssEvent::dialogue(
-            AssTime::ZERO,
-            AssTime::from_cs(100),
-            "exported fixture",
-        ));
+        script
+            .ensure_events_section_mut()
+            .push_event(AssEvent::dialogue(
+                AssTime::ZERO,
+                AssTime::from_cs(100),
+                "exported fixture",
+            ));
         state.automation_filters.push(ExportAutomationFilterEntry {
             id: "probe".to_owned(),
             name: "Consent callback timing".to_owned(),
@@ -4333,42 +4363,96 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{\\k50}ha{\\k50}lo{\\k5
         };
         fs::write(&path, b"original!").expect("existing file");
 
-        assert_eq!(pick_export_path(&picker, &mut state, &script, None, &catalog, &mut runners, &[]),
-                   ExportDialogAction::None);
+        assert_eq!(
+            pick_export_path(
+                &picker,
+                &mut state,
+                &script,
+                None,
+                &catalog,
+                &mut runners,
+                &[]
+            ),
+            ExportDialogAction::None
+        );
         assert!(state.pending_overwrite.is_some());
-        assert_eq!(fs::read(&path).expect("no write before consent"), b"original!");
-        assert_eq!(calls.get(), 0, "choosing a path is not permission to run filters");
+        assert_eq!(
+            fs::read(&path).expect("no write before consent"),
+            b"original!"
+        );
+        assert_eq!(
+            calls.get(),
+            0,
+            "choosing a path is not permission to run filters"
+        );
         assert_eq!(
             respond_to_export_overwrite(&mut state, &script, None, &catalog, &mut runners, false),
             ExportDialogAction::None,
         );
         assert!(state.pending_overwrite.is_none());
-        assert_eq!(fs::read(&path).expect("cancel leaves file unchanged"), b"original!");
+        assert_eq!(
+            fs::read(&path).expect("cancel leaves file unchanged"),
+            b"original!"
+        );
         assert_eq!(calls.get(), 0, "cancel never runs filters");
 
-        assert_eq!(pick_export_path(&picker, &mut state, &script, None, &catalog, &mut runners, &[]),
-                   ExportDialogAction::None);
+        assert_eq!(
+            pick_export_path(
+                &picker,
+                &mut state,
+                &script,
+                None,
+                &catalog,
+                &mut runners,
+                &[]
+            ),
+            ExportDialogAction::None
+        );
         autosave::write_atomic(&path, b"published").expect("other app publishes during consent");
         assert_eq!(
             respond_to_export_overwrite(&mut state, &script, None, &catalog, &mut runners, true),
             ExportDialogAction::None,
         );
         assert!(state.pending_overwrite.is_none());
-        assert_eq!(fs::read(&path).expect("other app publication survives"), b"published");
+        assert_eq!(
+            fs::read(&path).expect("other app publication survives"),
+            b"published"
+        );
         assert_eq!(calls.get(), 1, "filters run only once after consent");
-        let changed = catalog.get("save-document-changed").expect("localized conflict");
-        assert!(state.status_message.as_deref().is_some_and(|message| message.contains(changed)));
+        let changed = catalog
+            .get("save-document-changed")
+            .expect("localized conflict");
+        assert!(
+            state
+                .status_message
+                .as_deref()
+                .is_some_and(|message| message.contains(changed))
+        );
 
         // This time the same observed version remains until the sole Replace button.
-        assert_eq!(pick_export_path(&picker, &mut state, &script, None, &catalog, &mut runners, &[]),
-                   ExportDialogAction::None);
+        assert_eq!(
+            pick_export_path(
+                &picker,
+                &mut state,
+                &script,
+                None,
+                &catalog,
+                &mut runners,
+                &[]
+            ),
+            ExportDialogAction::None
+        );
         assert!(matches!(
             respond_to_export_overwrite(&mut state, &script, None, &catalog, &mut runners, true),
             ExportDialogAction::Exported { lines: 1, .. }
         ));
         assert!(state.pending_overwrite.is_none());
         assert_eq!(calls.get(), 2);
-        assert!(fs::read_to_string(&path).expect("new subtitles").contains("exported fixture"));
+        assert!(
+            fs::read_to_string(&path)
+                .expect("new subtitles")
+                .contains("exported fixture")
+        );
     }
 
     #[test]

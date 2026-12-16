@@ -115,8 +115,8 @@ pub use export::{
     build_exported_script_with_timecodes, clean_tags_in_place, clean_tags_text,
     complete_export_to_path, encode_ass_for_save, encode_export_text, export_script_to_path,
     export_script_to_path_with_timecodes, export_script_to_string,
-    export_script_to_string_with_timecodes, fix_styles_in_place, pick_export_path, show_export_dialog,
-    show_export_dialog_with_runners, try_encode_export_text,
+    export_script_to_string_with_timecodes, fix_styles_in_place, pick_export_path,
+    show_export_dialog, show_export_dialog_with_runners, try_encode_export_text,
     try_export_script_to_string_with_timecodes,
 };
 pub use fonts_check::{

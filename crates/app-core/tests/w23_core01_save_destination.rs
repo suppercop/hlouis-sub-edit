@@ -378,7 +378,6 @@ fn w23_core01_new_and_named_save_do_not_depend_on_a_non_directory_ancestor() {
     );
 }
 
-
 #[cfg(windows)]
 #[test]
 fn w23_core01_export_rejects_later_publication_from_another_profile() {
@@ -400,7 +399,12 @@ fn temp_race(existing: bool) {
         let last = original.last_mut().expect("nonempty fixture");
         *last ^= 1;
         fs::write(&dest, original).expect("same-size original");
-        Some(fs::metadata(&dest).expect("stat original").modified().expect("mtime"))
+        Some(
+            fs::metadata(&dest)
+                .expect("stat original")
+                .modified()
+                .expect("mtime"),
+        )
     } else {
         None
     };
@@ -465,7 +469,11 @@ fn temp_race(existing: bool) {
         )
         .expect_err("A must not silently replace B");
     assert!(
-        err.contains(catalog.get("save-document-changed").expect("localized conflict")),
+        err.contains(
+            catalog
+                .get("save-document-changed")
+                .expect("localized conflict")
+        ),
         "{err}"
     );
     assert_eq!(fs::read(&dest).expect("winner survives"), winner);
@@ -488,15 +496,24 @@ fn w23_core01_manual_save_still_checks_bytes_at_equal_size_and_mtime() {
     let path = root.join("script.ass");
     let bytes = ass_core::serialize_ass_bytes(&script());
     fs::write(&path, &bytes).expect("create named source");
-    let modified = fs::metadata(&path).expect("stat source").modified().expect("mtime");
+    let modified = fs::metadata(&path)
+        .expect("stat source")
+        .modified()
+        .expect("mtime");
     let mut app = editor(&root.join("autosave"));
     app.open_file(&path).expect("capture loaded Save version");
     app.flush_pending_post_open();
-    app.shell.doc.amend_text(0, "edit", "retained Save draft").expect("dirty doc");
+    app.shell
+        .doc
+        .amend_text(0, "edit", "retained Save draft")
+        .expect("dirty doc");
 
     let mut external = bytes;
     let text = b"CORE-01 fixture";
-    let start = external.windows(text.len()).position(|part| part == text).expect("fixture text");
+    let start = external
+        .windows(text.len())
+        .position(|part| part == text)
+        .expect("fixture text");
     external[start] = b'S';
     fs::write(&path, &external).expect("in-place outside write");
     fs::OpenOptions::new()
@@ -507,7 +524,11 @@ fn w23_core01_manual_save_still_checks_bytes_at_equal_size_and_mtime() {
         .expect("unchanged mtime");
 
     let err = app.save().expect_err("manual Save keeps its byte witness");
-    let changed = app.shell.catalog.get("save-document-changed").expect("localized conflict");
+    let changed = app
+        .shell
+        .catalog
+        .get("save-document-changed")
+        .expect("localized conflict");
     assert!(err.to_string().contains(changed), "{err}");
     assert!(app.shell.doc.is_dirty());
     assert_eq!(fs::read(path).expect("external version survives"), external);

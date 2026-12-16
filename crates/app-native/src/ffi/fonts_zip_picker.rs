@@ -63,7 +63,12 @@ pub(crate) fn pick_fonts_zip_destination(
     suggested_name: &str,
     filter_label: &str,
 ) -> Result<Option<PathBuf>> {
-    pick_save_path_only(owner, title, Some(suggested_name), &[(filter_label, &["zip"])])
+    pick_save_path_only(
+        owner,
+        title,
+        Some(suggested_name),
+        &[(filter_label, &["zip"])],
+    )
 }
 
 pub(crate) fn pick_save_path_only(

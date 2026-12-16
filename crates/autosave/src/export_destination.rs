@@ -70,7 +70,10 @@ impl ExportDestination {
                     version: target.version,
                 })
             });
-        Ok(Self { path: path.to_path_buf(), expected })
+        Ok(Self {
+            path: path.to_path_buf(),
+            expected,
+        })
     }
 
     /// Returns the exact pathname observed at confirmation.
@@ -96,9 +99,7 @@ impl ExportDestination {
                 return Err(ExportPublishError::Busy);
             };
             let current = observe(path).map_err(|err| classify_io_err(path.to_path_buf(), err))?;
-            if self.expected.as_ref().map(|v| &v.version)
-                != current.as_ref().map(|v| &v.version)
-            {
+            if self.expected.as_ref().map(|v| &v.version) != current.as_ref().map(|v| &v.version) {
                 return Err(ExportPublishError::Changed);
             }
             if current.as_ref().is_some_and(|v| v.readonly) {
@@ -175,8 +176,13 @@ mod tests {
         }
 
         let id = crate::TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("core01-attributes-{}-{id}.ass", std::process::id()));
-        let seed = OpenOptions::new().write(true).create_new(true).open(&path).expect("new fixture");
+        let path =
+            std::env::temp_dir().join(format!("core01-attributes-{}-{id}.ass", std::process::id()));
+        let seed = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .expect("new fixture");
         let fixture = OwnedFixture(path);
         std::io::Write::write_all(&mut &seed, b"synthetic").expect("fixture bytes");
         drop(seed);
@@ -185,7 +191,9 @@ mod tests {
         assert!(file.metadata().expect("read attributes").len() > 0);
         let mut byte = [0];
         assert_eq!(
-            file.read(&mut byte).expect_err("no file content permission").kind(),
+            file.read(&mut byte)
+                .expect_err("no file content permission")
+                .kind(),
             io::ErrorKind::PermissionDenied
         );
     }
