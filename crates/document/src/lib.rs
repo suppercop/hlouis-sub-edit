@@ -60,8 +60,6 @@ impl CommitType {
     pub const ATTACHMENTS: Self = Self(1 << 6);
     pub const EXTRADATA: Self = Self(1 << 7);
     pub const EVERYTHING: Self = Self(0xFF);
-    // A private description-history bit, never sent to a document listener.
-    const SCRIPT_SWAP: Self = Self(1 << 31);
 
     /// Combines two commit flags.
     #[inline]
@@ -1660,6 +1658,11 @@ impl DocumentController {
     ) -> Result<(), DocumentError> {
         self.settle_amend()?;
         let previous_len = self.undo.undo_len();
+        if self.desc_cursor != previous_len
+            || self.descs.len() != previous_len.saturating_add(self.undo.redo_len())
+        {
+            return Err(DocumentError::MissingImportedScriptBacking);
+        }
         if self
             .saved_undo_depth
             .is_some_and(|depth| depth > previous_len)
@@ -1704,7 +1707,7 @@ impl DocumentController {
         self.set_script_backings(history);
         self.descs.push_back(DescEntry {
             desc: UndoDescription::from_str_slice(description),
-            commit_type: CommitType::EVERYTHING.union(CommitType::SCRIPT_SWAP),
+            commit_type: CommitType::EVERYTHING,
         });
         self.desc_cursor = self.descs.len();
         let new_len = self.undo.undo_len();
@@ -1786,8 +1789,72 @@ impl DocumentController {
         }
     }
 
+    // The regular UndoHistory fast path intentionally leaves empty batches untouched. Distinguish
+    // a normal no-op from the sparse owned-script marker without looking ahead on the TEXT path.
     #[cold]
     #[inline(never)]
+    fn finish_deferred_history_step(
+        &mut self,
+        redo: bool,
+    ) -> Result<Option<UndoDescription>, DocumentError> {
+        let available = if redo {
+            self.undo.redo_len()
+        } else {
+            self.undo.undo_len()
+        };
+        if available == 0 {
+            return Ok(None);
+        }
+        let index = self
+            .desc_cursor
+            .checked_sub(usize::from(!redo))
+            .ok_or(DocumentError::MissingImportedScriptBacking)?;
+        let Some(accounted) = self
+            .undo
+            .pending_empty_batch_accounted(self.desc_cursor, redo)
+        else {
+            return Err(DocumentError::MissingImportedScriptBacking);
+        };
+        let has_backing = self.script_backings().is_some_and(|history| {
+            history
+                .base
+                .checked_add(index)
+                .is_some_and(|key| history.entries.contains_key(&key))
+        });
+        if accounted || has_backing {
+            return self.finish_import_history_step(index, redo);
+        }
+
+        // An ordinary empty Batch is still a normal undoable edit. It has been checked
+        // above and cannot apply any change to the script.
+        let moved = if redo {
+            self.undo.redo(&mut self.script)?
+        } else {
+            self.undo.undo(&mut self.script)?
+        };
+        if !moved {
+            return Err(DocumentError::MissingImportedScriptBacking);
+        }
+        let (desc, commit_type) = if let Some(entry) = self.descs.get(index) {
+            self.desc_cursor = index + usize::from(redo);
+            (entry.desc.clone(), entry.commit_type)
+        } else {
+            (UndoDescription::EMPTY, CommitType::EVERYTHING)
+        };
+        if commit_type.contains(CommitType::ORDER) {
+            self.clamp_selection();
+        }
+        self.commit_id = self.commit_id.wrapping_add(1);
+        self.non_text_revision = self.non_text_revision.wrapping_add(1);
+        if commit_type.contains(CommitType::ATTACHMENTS) {
+            self.fonts_revision = self.fonts_revision.wrapping_add(1);
+        }
+        self.dirty = self.saved_undo_depth != Some(self.undo.undo_len());
+        self.autosave_dirty = self.dirty;
+        self.notify(commit_type, false);
+        Ok(Some(desc))
+    }
+
     #[cold]
     #[inline(never)]
     fn finish_import_history_step(
@@ -1795,12 +1862,11 @@ impl DocumentController {
         index: usize,
         redo: bool,
     ) -> Result<Option<UndoDescription>, DocumentError> {
-        let marker = CommitType::EVERYTHING.union(CommitType::SCRIPT_SWAP);
         if self.desc_cursor.checked_sub(usize::from(!redo)) != Some(index)
             || self
                 .descs
                 .get(index)
-                .is_none_or(|entry| entry.commit_type != marker)
+                .is_none_or(|entry| entry.commit_type != CommitType::EVERYTHING)
         {
             return Err(DocumentError::MissingImportedScriptBacking);
         }
@@ -1834,7 +1900,6 @@ impl DocumentController {
         self.fonts_revision = self.fonts_revision.wrapping_add(1);
         self.dirty = self.saved_undo_depth != Some(self.undo.undo_len());
         self.autosave_dirty = self.dirty;
-        // A complete replacement always has the public EVERYTHING flags, not the private tag.
         self.notify(CommitType::EVERYTHING, false);
         Ok(Some(desc))
     }
@@ -1845,22 +1910,15 @@ impl DocumentController {
     /// Returns [`DocumentError::Ass`] if reverting fails.
     pub fn undo(&mut self) -> Result<Option<UndoDescription>, DocumentError> {
         self.settle_amend()?;
-        let index = self.desc_cursor.checked_sub(1);
-        let entry = index.map(|i| &self.descs[i]);
-        let commit_type = entry.map_or(CommitType::EVERYTHING, |e| e.commit_type);
-        if commit_type.contains(CommitType::SCRIPT_SWAP)
-            && let Some(index) = index
-        {
-            return self.finish_import_history_step(index, false);
-        }
         if !self.undo.undo_hot(&mut self.script)? {
-            return Ok(None);
+            return self.finish_deferred_history_step(false);
         }
-        let desc = if let Some(entry) = entry {
+        let (desc, commit_type) = if self.desc_cursor > 0 {
             self.desc_cursor -= 1;
-            entry.desc.clone()
+            let e = &self.descs[self.desc_cursor];
+            (e.desc.clone(), e.commit_type)
         } else {
-            UndoDescription::EMPTY
+            (UndoDescription::EMPTY, CommitType::EVERYTHING)
         };
         if commit_type.contains(CommitType::ORDER) {
             self.clamp_selection();
@@ -1882,20 +1940,15 @@ impl DocumentController {
     /// Returns [`DocumentError::Ass`] if re-applying fails.
     pub fn redo(&mut self) -> Result<Option<UndoDescription>, DocumentError> {
         self.settle_amend()?;
-        let index = self.desc_cursor;
-        let entry = self.descs.get(index);
-        let commit_type = entry.map_or(CommitType::EVERYTHING, |e| e.commit_type);
-        if commit_type.contains(CommitType::SCRIPT_SWAP) {
-            return self.finish_import_history_step(index, true);
-        }
         if !self.undo.redo_hot(&mut self.script)? {
-            return Ok(None);
+            return self.finish_deferred_history_step(true);
         }
-        let desc = if let Some(entry) = entry {
+        let (desc, commit_type) = if self.desc_cursor < self.descs.len() {
+            let e = &self.descs[self.desc_cursor];
             self.desc_cursor += 1;
-            entry.desc.clone()
+            (e.desc.clone(), e.commit_type)
         } else {
-            UndoDescription::EMPTY
+            (UndoDescription::EMPTY, CommitType::EVERYTHING)
         };
         if commit_type.contains(CommitType::ORDER) {
             self.clamp_selection();
@@ -3380,6 +3433,59 @@ mod sparse_backing_tests {
             std::mem::size_of::<DescEntry>(),
             std::mem::size_of::<UndoDescription>()
         );
+    }
+
+    #[test]
+    fn ordinary_structural_and_empty_batch_remain_normal_undo_steps() {
+        let mut doc = DocumentController::new(labelled_script('A'));
+        assert!(doc.undo().expect("empty history").is_none());
+        let event = ass_core::AssEvent::dialogue(
+            AssTime::from_cs(100),
+            AssTime::from_cs(200),
+            "ordinary second row".to_owned(),
+        );
+        doc.commit(
+            "add ordinary row",
+            EditCommand::InsertEvent { index: 1, event },
+            CommitType::ORDER,
+        )
+        .expect("ordinary structural edit");
+        assert_eq!(doc.script().events().count(), 2);
+        assert_eq!(
+            doc.undo().expect("structural undo").as_deref(),
+            Some("add ordinary row")
+        );
+        assert_eq!(doc.script().events().count(), 1);
+        assert_eq!(
+            doc.redo().expect("structural redo").as_deref(),
+            Some("add ordinary row")
+        );
+        assert_eq!(doc.script().events().count(), 2);
+
+        doc.commit(
+            "ordinary empty batch",
+            EditCommand::Batch(Vec::new()),
+            CommitType::ORDER,
+        )
+        .expect("ordinary empty edit");
+        assert_eq!(
+            doc.undo().expect("empty-batch undo").as_deref(),
+            Some("ordinary empty batch")
+        );
+        assert_eq!(
+            (doc.desc_cursor, doc.undo.undo_len(), doc.undo.redo_len()),
+            (1, 1, 1)
+        );
+        assert_eq!(
+            doc.redo().expect("empty-batch redo").as_deref(),
+            Some("ordinary empty batch")
+        );
+        assert_eq!(
+            (doc.desc_cursor, doc.undo.undo_len(), doc.undo.redo_len()),
+            (2, 2, 0)
+        );
+        assert_eq!(doc.script().events().count(), 2);
+        assert!(doc.imported_script_identity().is_none());
     }
 
     #[test]

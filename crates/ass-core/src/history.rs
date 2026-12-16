@@ -1567,6 +1567,32 @@ impl UndoHistory {
         Ok(true)
     }
 
+    /// Returns whether a deferred empty batch carries an external byte reservation.
+    ///
+    /// A normal empty command has only the size of EditCommand. The external marker
+    /// is an unallocated batch and records at least a HistoryEntry, plus the backing.
+    #[doc(hidden)]
+    #[must_use]
+    #[cold]
+    #[inline(never)]
+    pub fn pending_empty_batch_accounted(
+        &self,
+        expected_cursor: usize,
+        redo: bool,
+    ) -> Option<bool> {
+        if self.cursor != expected_cursor {
+            return None;
+        }
+        let index = self.cursor.checked_sub(usize::from(!redo))?;
+        let entry = self.entries.get(index)?;
+        match &entry.cmd {
+            EditCommand::Batch(commands) if commands.is_empty() && entry.text_prefix_flags == 0 => {
+                Some(commands.capacity() == 0 && entry.bytes >= std::mem::size_of::<HistoryEntry>())
+            }
+            _ => None,
+        }
+    }
+
     /// Crosses only the accounted empty-batch marker for an external script swap.
     ///
     /// The caller must first prove the inactive backing exists. A mismatched cursor, entry, or
@@ -1612,7 +1638,7 @@ impl UndoHistory {
         true
     }
 
-    /// Undo for the document's ordinary history path; keep the body in sync with [Self::undo].
+    /// Undo for the document, deferring empty batches without moving either history cursor.
     #[doc(hidden)]
     #[inline]
     pub fn undo_hot(&mut self, script: &mut ScriptFile) -> Result<bool, AssError> {
@@ -1633,13 +1659,14 @@ impl UndoHistory {
             EditCommand::ModifyEventTime(ch) => {
                 apply_single_time_change(script, *ch, false)?;
             }
+            EditCommand::Batch(commands) if commands.is_empty() => return Ok(false),
             cmd => cmd.revert(script)?,
         }
         self.cursor -= 1;
         Ok(true)
     }
 
-    /// Redo for the document's ordinary history path; keep the body in sync with [Self::redo].
+    /// Redo for the document, deferring empty batches without moving either history cursor.
     #[doc(hidden)]
     #[inline]
     pub fn redo_hot(&mut self, script: &mut ScriptFile) -> Result<bool, AssError> {
@@ -1660,6 +1687,7 @@ impl UndoHistory {
             EditCommand::ModifyEventTime(ch) => {
                 apply_single_time_change(script, *ch, true)?;
             }
+            EditCommand::Batch(commands) if commands.is_empty() => return Ok(false),
             cmd => cmd.apply(script)?,
         }
         self.cursor += 1;
