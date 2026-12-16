@@ -63,6 +63,23 @@ fn make_karaoke_script() -> ScriptFile {
 }
 
 fn click_dialog_button(app: &Rc<RefCell<EditorApp>>, button_label: &str) {
+    click_dialog_controls(app, &[(egui::accesskit::Role::Button, button_label)]);
+}
+
+fn confirm_resample_using_playres(app: &Rc<RefCell<EditorApp>>) {
+    click_dialog_controls(
+        app,
+        &[
+            (
+                egui::accesskit::Role::RadioButton,
+                "Use PlayRes as original size",
+            ),
+            (egui::accesskit::Role::Button, "OK"),
+        ],
+    );
+}
+
+fn click_dialog_controls(app: &Rc<RefCell<EditorApp>>, controls: &[(egui::accesskit::Role, &str)]) {
     let app_ui = Rc::clone(app);
     let mut ctx_fonts_installed = false;
     let mut harness = Harness::builder()
@@ -78,13 +95,15 @@ fn click_dialog_button(app: &Rc<RefCell<EditorApp>>, button_label: &str) {
         });
     harness.step();
     harness.step();
-    harness
-        .get_all_by_role_and_label(egui::accesskit::Role::Button, button_label)
-        .last()
-        .expect("dialog button")
-        .click();
-    harness.step();
-    harness.step();
+    for &(role, label) in controls {
+        harness
+            .get_all_by_role_and_label(role, label)
+            .last()
+            .expect("dialog control")
+            .click();
+        harness.step();
+        harness.step();
+    }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while app.borrow().is_kara_templater_running() && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -411,7 +430,7 @@ fn select_lines_tpp_resample_properties_jump_to_and_hlouis_select_all_work() {
         a.shell.dialogs.models.resample.dest_x = 1920;
         a.shell.dialogs.models.resample.dest_y = 1080;
     }
-    click_dialog_button(&app, "OK");
+    confirm_resample_using_playres(&app);
     {
         let a = app.borrow();
         let info = a.shell.doc.script().script_info().expect("info");

@@ -229,6 +229,8 @@ fn resample_rejects_empty_manual_canvas_without_losing_draft_or_editing() {
         model.margin_left = -320;
         model.margin_right = -320;
         app.shell.dialogs.resample_extra.manual_ar = true;
+        app.shell.dialogs.resample_extra.original_display_source =
+            ui_dialogs::OriginalDisplaySource::UsePlayRes;
         let err = app
             .execute_command("dialog/resample/apply")
             .expect_err("zero effective width");

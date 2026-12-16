@@ -53,6 +53,38 @@ impl CachedComboLabel {
     }
 }
 
+/// Evidence or an explicit user choice for original display geometry, not the `PlayRes` grid.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum OriginalDisplaySource {
+    #[default]
+    Header,
+    LinkedVideo(u32, u32),
+    AwaitingChoice,
+    UsePlayRes,
+    Entered(u32, u32),
+}
+
+impl OriginalDisplaySource {
+    /// Returns only a choice made by the user, never a previously linked video's cached size.
+    #[must_use]
+    pub const fn explicit_choice(self, play: (u32, u32)) -> Option<(u32, u32)> {
+        match self {
+            Self::UsePlayRes => Some(play),
+            Self::Entered(w, h) if w > 0 && h > 0 && w <= 16_384 && h <= 16_384 => Some((w, h)),
+            _ => None,
+        }
+    }
+
+    /// Whether the editor needs an explicit source geometry choice.
+    #[must_use]
+    pub const fn needs_controls(self) -> bool {
+        matches!(
+            self,
+            Self::AwaitingChoice | Self::UsePlayRes | Self::Entered(..)
+        )
+    }
+}
+
 /// Extra Resample Resolution state held on [`DialogHostState`] (source override, `LayoutRes` /
 /// video metadata, Manual AR mode, and symmetrical margin lock).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +103,9 @@ pub struct ResampleExtraState {
     pub video_ycbcr_matrix: String,
     /// Set only on an ambiguous video mismatch. Never persist or preselect an answer.
     pub needs_aspect_choice: bool,
+    pub original_display_source: OriginalDisplaySource,
+    /// Document that supplied or received this transient geometry choice.
+    pub source_doc_instance: Option<u64>,
     pub manual_ar: bool,
     pub symmetrical: bool,
 }
@@ -90,6 +125,8 @@ impl Default for ResampleExtraState {
             video_height: 0,
             video_ycbcr_matrix: String::new(),
             needs_aspect_choice: false,
+            original_display_source: OriginalDisplaySource::Header,
+            source_doc_instance: None,
             manual_ar: false,
             symmetrical: true,
         }
@@ -97,6 +134,16 @@ impl Default for ResampleExtraState {
 }
 
 impl ResampleExtraState {
+    /// A legacy/linked source is already known; otherwise require a deliberate valid choice.
+    #[must_use]
+    pub const fn can_apply_source_geometry(&self) -> bool {
+        !self.original_display_source.needs_controls()
+            || self
+                .original_display_source
+                .explicit_choice((self.script_width, self.script_height))
+                .is_some()
+    }
+
     /// Resets transient source-override / manual-AR edits back to the given script metadata.
     pub fn reset_from_script(
         &mut self,
@@ -120,6 +167,8 @@ impl ResampleExtraState {
         self.source_override_active = false;
         ycbcr.clone_into(&mut self.source_ycbcr_matrix);
         self.needs_aspect_choice = false;
+        self.original_display_source = OriginalDisplaySource::Header;
+        self.source_doc_instance = None;
         self.manual_ar = false;
 
         resample.dest_x = sw;
@@ -811,6 +860,73 @@ pub(crate) fn show_find_or_replace_dialog(
     out
 }
 
+fn show_original_display_choice(ui: &mut Ui, re: &mut ResampleExtraState, catalog: &Catalog) {
+    if !re.original_display_source.needs_controls() {
+        return;
+    }
+    ui.label(
+        catalog
+            .get("dlg-resample-unknown-source-geometry")
+            .unwrap_or("No LayoutRes or confirmed original video. Confirm PlayRes or enter the original display size."),
+    );
+    ui.horizontal_wrapped(|ui| {
+        let use_play = "dlg-resample-use-playres-as-layout";
+        if ui
+            .radio(
+                re.original_display_source == OriginalDisplaySource::UsePlayRes,
+                catalog
+                    .get(use_play)
+                    .unwrap_or("Use PlayRes as original size"),
+            )
+            .clicked()
+        {
+            re.original_display_source = OriginalDisplaySource::UsePlayRes;
+        }
+        ui.label(format!("{} x {}", re.script_width, re.script_height));
+        let manual = "dlg-resample-enter-original-size";
+        let is_manual = matches!(
+            re.original_display_source,
+            OriginalDisplaySource::Entered(..)
+        );
+        if ui
+            .radio(
+                is_manual,
+                catalog.get(manual).unwrap_or("Enter original size"),
+            )
+            .clicked()
+            && !is_manual
+        {
+            re.original_display_source = OriginalDisplaySource::Entered(0, 0);
+        }
+    });
+    if let OriginalDisplaySource::Entered(w, h) = &mut re.original_display_source {
+        ui.horizontal(|ui| {
+            let width_label = "dlg-resample-original-width";
+            let height_label = "dlg-resample-original-height";
+            let width = ui.add(egui::DragValue::new(w).range(0..=16_384));
+            width.widget_info(|| {
+                labeled_drag_info(
+                    ui.is_enabled(),
+                    f64::from(*w),
+                    catalog.get(width_label).unwrap_or("Original display width"),
+                )
+            });
+            ui.label("x");
+            let height = ui.add(egui::DragValue::new(h).range(0..=16_384));
+            height.widget_info(|| {
+                labeled_drag_info(
+                    ui.is_enabled(),
+                    f64::from(*h),
+                    catalog
+                        .get(height_label)
+                        .unwrap_or("Original display height"),
+                )
+            });
+        });
+    }
+    ui.add_space(5.0);
+}
+
 /// Renders Aegisub 3.5.1 Resample Resolution dialog (`Source Resolution`, `Destination Resolution`,
 /// `Aspect Ratio Handling` 4 radios incl. `Manual`, `Margin offset` + `Symmetrical`, and `Help`).
 #[allow(clippy::too_many_lines)]
@@ -824,6 +940,8 @@ pub(crate) fn show_resample_dialog(
     let re = &mut host.resample_extra;
     let d = &mut host.models.resample;
     let [src_ycbcr_cache, dst_ycbcr_cache] = &mut host.resample_ycbcr_caches;
+
+    show_original_display_choice(ui, re, catalog);
 
     ui.columns(2, |cols| {
         cyber_card_tight(
@@ -1108,16 +1226,23 @@ pub(crate) fn show_resample_dialog(
     });
 
     let validation = d.validate();
-    let valid = !re.needs_aspect_choice && validation.is_ok();
+    let valid = !re.needs_aspect_choice && re.can_apply_source_geometry() && validation.is_ok();
     reserved_status_slot(ui, 18.0, |ui| {
         if let Err(err) = validation {
             ui.colored_label(rgba(palette.error), err.to_string());
         } else if re.needs_aspect_choice {
-            ui.label(
-                catalog
-                    .get("dlg-resample-choose-aspect")
-                    .unwrap_or("Aspect ratio changed. Choose how the video was resized."),
-            );
+            let (key, fallback) = if re.original_display_source.needs_controls() {
+                (
+                    "dlg-resample-choose-aspect-unverified",
+                    "Choose how to handle the aspect ratio.",
+                )
+            } else {
+                (
+                    "dlg-resample-choose-aspect",
+                    "Aspect ratio changed. Choose how the video was resized.",
+                )
+            };
+            ui.label(catalog.get(key).unwrap_or(fallback));
         }
     });
 

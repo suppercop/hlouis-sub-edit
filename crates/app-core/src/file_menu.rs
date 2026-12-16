@@ -1133,6 +1133,9 @@ fn apply_video_mismatch_decision(
                     YCbCrMismatchDecision::NoAction => None,
                 },
             };
+            if crate::resample_source::handle_automatic_missing_layout(app, &opts) {
+                return;
+            }
             if script_props::is_script_blank_for_res_check(app.shell.doc.script())
                 || !crate::dialogs_exec::prompt_for_resample_mode(app, &opts)
             {
@@ -2388,7 +2391,7 @@ mod tests {
         rotation: i32,
     ) -> EditorApp {
         let raw = format!(
-            "[Script Info]\nScriptType: v4.00+\nPlayResX: {}\nPlayResY: {}\nYCbCr Matrix: TV.601\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{{\\pos(240,120)}}Probe\n",
+            "[Script Info]\nScriptType: v4.00+\nPlayResX: {0}\nPlayResY: {1}\nLayoutResX: {0}\nLayoutResY: {1}\nYCbCr Matrix: TV.601\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{{\\pos(240,120)}}Probe\n",
             source.0, source.1
         );
         let mut app = EditorApp::new_without_demo_media(ass_core::parse_ass(&raw).value);

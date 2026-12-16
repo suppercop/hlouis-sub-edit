@@ -19,6 +19,7 @@ pub mod reconcile;
 mod recovery_draft;
 #[cfg(test)]
 mod recovery_owner_tests;
+mod resample_source;
 pub mod scene_detection;
 pub mod second_sub_bridge;
 mod sign_tracker_host;
@@ -4241,7 +4242,7 @@ impl EditorApp {
                     .flush_amend()
                     .map_err(|e| AppError::Document(e.to_string()))?;
                 self.shell.open_active_style_editor(second.as_deref());
-                dialogs_exec::sync_dialog_on_open(self);
+                resample_source::sync_dialog_on_open(self);
             } else {
                 let count = self
                     .shell
@@ -5395,7 +5396,7 @@ impl EditorApp {
             }
             "tool/style_manager" => {
                 self.shell.execute_command("tool/styles_manager");
-                dialogs_exec::sync_dialog_on_open(self);
+                resample_source::sync_dialog_on_open(self);
             }
             "video/deinterlace/off" => {
                 self.shell.settings.video.deinterlace_mode = settings::DeinterlaceMode::Off;
@@ -5472,6 +5473,7 @@ impl EditorApp {
                     );
                 if (!defer_clock_playback
                     && self.execute_transport_command(cmd_id, &FallbackClock)?)
+                    || resample_source::try_handle_command(self, cmd_id)?
                     || dialogs_exec::try_run_dialog_command_with_ctx(self, cmd_id, wake.as_ref())?
                     || second_sub_bridge::try_run_second_sub_command(self, cmd_id)?
                     || visual_tools_bridge::try_run_visual_command(self, cmd_id)
@@ -5501,7 +5503,7 @@ impl EditorApp {
                     if let Some(ref mut sec) = self.second_sub {
                         sec.set_active_line_filter(self.shell.grid.model.line_filter());
                     }
-                    dialogs_exec::sync_dialog_on_open(self);
+                    resample_source::sync_dialog_on_open(self);
                 }
             }
         }
@@ -5966,17 +5968,33 @@ impl EditorApp {
         opts: &ResampleOptions,
         source_ycbcr_matrix: Option<&str>,
     ) -> Result<(), AppError> {
-        let plan =
-            resample_resolution_for_video(self.shell.doc.script(), opts, source_ycbcr_matrix)
-                .map_err(|e| {
-                    if matches!(e, ass_tools::ToolsError::InvalidManualCanvas)
-                        && let Some(message) =
-                            self.shell.catalog.get("error-resample-manual-canvas")
-                    {
-                        return AppError::Edit(message.to_owned());
-                    }
-                    AppError::Edit(e.to_string())
-                })?;
+        self.apply_resample_with_display_layout(opts, source_ycbcr_matrix, None)
+    }
+
+    fn apply_resample_with_display_layout(
+        &mut self,
+        opts: &ResampleOptions,
+        source_ycbcr_matrix: Option<&str>,
+        display_layout: Option<(u32, u32)>,
+    ) -> Result<(), AppError> {
+        let script = self.shell.doc.script();
+        let plan = match display_layout {
+            Some(layout) => ass_tools::resample_resolution_for_video_with_display_layout(
+                script,
+                opts,
+                source_ycbcr_matrix,
+                layout,
+            ),
+            None => resample_resolution_for_video(script, opts, source_ycbcr_matrix),
+        }
+        .map_err(|e| {
+            if matches!(e, ass_tools::ToolsError::InvalidManualCanvas)
+                && let Some(message) = self.shell.catalog.get("error-resample-manual-canvas")
+            {
+                return AppError::Edit(message.to_owned());
+            }
+            AppError::Edit(e.to_string())
+        })?;
         self.commit_and_sync("resample resolution", plan.command, CommitType::EVERYTHING)?;
         if plan.unscaled_templates {
             let key = "notice-resample-templates";
@@ -6654,7 +6672,7 @@ impl EditorApp {
         if let Err(err) = automation_bridge::poll_running_macro(self) {
             self.notify_error(err.to_string());
         }
-        dialogs_exec::sync_dialog_on_open(self);
+        resample_source::sync_dialog_on_open(self);
         file_menu::refresh_microdvd_prompt(self);
         let now_mins = self.resolve_local_now_minutes();
         self.shell.local_now_minutes = now_mins;

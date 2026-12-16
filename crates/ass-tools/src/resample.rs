@@ -345,7 +345,14 @@ pub fn resample_resolution_with_source_matrix(
     opts: &ResampleOptions,
     source_ycbcr_matrix: Option<&str>,
 ) -> Result<EditCommand, ToolsError> {
-    Ok(build_resample(script, opts, source_ycbcr_matrix, LayoutMode::Destination)?.command)
+    Ok(build_resample(
+        script,
+        opts,
+        source_ycbcr_matrix,
+        LayoutMode::Destination,
+        None,
+    )?
+    .command)
 }
 
 /// Atomic document edit plus a warning for the editor when automation must be retuned.
@@ -366,7 +373,27 @@ pub fn resample_resolution_for_video(
     opts: &ResampleOptions,
     source_ycbcr_matrix: Option<&str>,
 ) -> Result<VideoResample, ToolsError> {
-    build_resample(script, opts, source_ycbcr_matrix, LayoutMode::Video)
+    build_resample(script, opts, source_ycbcr_matrix, LayoutMode::Video, None)
+}
+
+/// Resamples with an explicitly established original display size. This supplies the
+/// missing layout, not the authored `PlayRes` coordinate grid.
+///
+/// # Errors
+/// Returns [`ToolsError`] if the source, effective manual canvas, or destination has invalid dimensions.
+pub fn resample_resolution_for_video_with_display_layout(
+    script: &ScriptFile,
+    opts: &ResampleOptions,
+    source_ycbcr_matrix: Option<&str>,
+    source_display_layout: (u32, u32),
+) -> Result<VideoResample, ToolsError> {
+    build_resample(
+        script,
+        opts,
+        source_ycbcr_matrix,
+        LayoutMode::Video,
+        Some(source_display_layout),
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -381,6 +408,7 @@ fn build_resample(
     opts: &ResampleOptions,
     source_ycbcr_matrix: Option<&str>,
     layout_mode: LayoutMode,
+    source_display_layout: Option<(u32, u32)>,
 ) -> Result<VideoResample, ToolsError> {
     if opts.dest_x == 0 || opts.dest_y == 0 {
         return Err(ToolsError::InvalidResolution(opts.dest_x, opts.dest_y));
@@ -389,7 +417,7 @@ fn build_resample(
     let SourceAndLayout {
         play: (play_x, play_y),
         layout: (layout_x, layout_y),
-    } = resolve_source_and_layout(script, opts.source_override)?;
+    } = resolve_source_and_layout(script, opts.source_override, source_display_layout)?;
     let info = script.script_info();
     let scaled_border_and_shadow = info
         .and_then(|s| s.get("ScaledBorderAndShadow"))
@@ -428,8 +456,8 @@ fn build_resample(
 
     push_info(&mut cmds, "PlayResX", opts.dest_x.to_string());
     push_info(&mut cmds, "PlayResY", opts.dest_y.to_string());
-    let has_x = info.and_then(|s| s.get("LayoutResX")).is_some();
-    let has_y = info.and_then(|s| s.get("LayoutResY")).is_some();
+    let has_x = source_display_layout.is_some() || info.and_then(|s| s.get("LayoutResX")).is_some();
+    let has_y = source_display_layout.is_some() || info.and_then(|s| s.get("LayoutResY")).is_some();
     let preserve = layout_mode == LayoutMode::Video
         && has_x
         && has_y
@@ -439,8 +467,9 @@ fn build_resample(
             let read = |k| info.and_then(|s| s.get(k))?.trim().parse::<u32>().ok();
             read("PlayResX") == Some(x)
                 && read("PlayResY") == Some(y)
-                && read("LayoutResX") == Some(layout_x)
-                && read("LayoutResY") == Some(layout_y)
+                && (source_display_layout.is_some()
+                    || (read("LayoutResX") == Some(layout_x)
+                        && read("LayoutResY") == Some(layout_y)))
         });
     // PlayRes is the new coordinate grid. LayoutRes counts the original display units
     // spanning the new canvas, including the added (or removed) borders. E.g. 1920x960
@@ -657,8 +686,14 @@ struct SourceAndLayout {
 fn resolve_source_and_layout(
     script: &ScriptFile,
     override_res: Option<(u32, u32)>,
+    source_display_layout: Option<(u32, u32)>,
 ) -> Result<SourceAndLayout, ToolsError> {
     let info = script.script_info();
+    if let Some((x, y)) = source_display_layout
+        && (x == 0 || y == 0)
+    {
+        return Err(ToolsError::InvalidResolution(x, y));
+    }
     if let Some((x, y)) = override_res {
         if x == 0 || y == 0 {
             return Err(ToolsError::InvalidResolution(x, y));
@@ -669,7 +704,9 @@ fn resolve_source_and_layout(
                 .filter(|&n| n > 0)
         };
         let same_as_play = read_soft("PlayResX") == Some(x) && read_soft("PlayResY") == Some(y);
-        let layout = if same_as_play {
+        let layout = if let Some(layout) = source_display_layout {
+            layout
+        } else if same_as_play {
             (
                 read_soft("LayoutResX").unwrap_or(x),
                 read_soft("LayoutResY").unwrap_or(y),
@@ -696,15 +733,25 @@ fn resolve_source_and_layout(
     };
     let horiz_play = read_opt("PlayResX")?;
     let vert_play = read_opt("PlayResY")?;
-    let horiz_layout = read_opt("LayoutResX")?;
-    let vert_layout = read_opt("LayoutResY")?;
+    let read_layout = |key| {
+        let value = read_opt(key);
+        if source_display_layout.is_some() {
+            // A confirmed source size replaces malformed LayoutRes metadata.
+            Ok(value.ok().flatten())
+        } else {
+            value
+        }
+    };
+    let horiz_layout = read_layout("LayoutResX")?;
+    let vert_layout = read_layout("LayoutResY")?;
     let play_x = horiz_play.or(horiz_layout).unwrap_or(640);
     let play_y = vert_play.or(vert_layout).unwrap_or(480);
-    let layout_x = horiz_layout.unwrap_or(play_x);
-    let layout_y = vert_layout.unwrap_or(play_y);
     Ok(SourceAndLayout {
         play: (play_x, play_y),
-        layout: (layout_x, layout_y),
+        layout: source_display_layout.unwrap_or((
+            horiz_layout.unwrap_or(play_x),
+            vert_layout.unwrap_or(play_y),
+        )),
     })
 }
 

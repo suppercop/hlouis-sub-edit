@@ -28,7 +28,8 @@ pub use karaoke::{
 };
 pub use resample::{
     AspectRatioMode, ResampleOptions, VideoResample, resample_resolution,
-    resample_resolution_for_video, resample_resolution_with_source_matrix,
+    resample_resolution_for_video, resample_resolution_for_video_with_display_layout,
+    resample_resolution_with_source_matrix,
 };
 pub use select::{MatchMode, SelectField, SelectLinesOptions, SelectionAction, select_lines};
 pub use shift::{
