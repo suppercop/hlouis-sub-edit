@@ -536,6 +536,86 @@ function Assert-SymmetricBuildFixture([string]$Case, [string]$PrInput, [string]$
     }
 }
 
+
+function New-FontsRichPreflightFixture([string]$Name, [object[]]$Records) {
+    # Non-runnable PE fixture: shift the synthetic PE header, sections and debug file pointer
+    # to make room for every decoded Rich record from the fonts shard.
+    $path = Join-Path $fixture "$Name.exe"
+    $original = [IO.File]::ReadAllBytes($mainExe)
+    $bytes = [byte[]]::new($original.Length + 0x80)
+    [Buffer]::BlockCopy($original, 0, $bytes, 0, 0x80)
+    [Buffer]::BlockCopy($original, 0x80, $bytes, 0x100, $original.Length - 0x80)
+    Set-U32 $bytes 0x3c 0x100
+    Set-U32 $bytes 0x21c 0x280 # .text file position
+    Set-U32 $bytes 0x244 0x480 # .rdata file position
+    Set-U32 $bytes 0x498 0x4c0 # CodeView file position
+
+    $key = [uint32]0x44332211
+    Set-U32 $bytes 0x80 ([uint32]0x536e6144 -bxor $key)
+    foreach ($o in @(0x84, 0x88, 0x8c)) { Set-U32 $bytes $o $key }
+    $o = 0x90
+    foreach ($record in $Records) {
+        $tool = ([uint32]$record[0] -shl 16) -bor [uint32]$record[1]
+        Set-U32 $bytes $o ($tool -bxor $key)
+        Set-U32 $bytes ($o + 4) ([uint32]$record[2] -bxor $key)
+        $o += 8
+    }
+    Set-U32 $bytes $o 0x68636952
+    Set-U32 $bytes ($o + 4) $key
+    [IO.File]::WriteAllBytes($path, $bytes)
+    return $path
+}
+
+# Exact decoded ProdID/build/count triples from run 49778289680, job 153354750386,
+# BENCH_BUILD_PREFLIGHT for fonts::fonts. Only slots 7 and 8 trade places.
+$fontsPrRecords = @(
+    @(147, 30729, 12),
+    @(257, 36815, 2),
+    @(259, 36815, 4),
+    @(260, 36815, 11),
+    @(261, 36815, 24),
+    @(257, 33145, 5),
+    @(260, 37029, 1),
+    @(1, 0, 144),
+    @(0, 0, 16),
+    @(258, 37029, 1)
+)
+$fontsBaseRecords = @(
+    @(147, 30729, 12),
+    @(257, 36815, 2),
+    @(259, 36815, 4),
+    @(260, 36815, 11),
+    @(261, 36815, 24),
+    @(257, 33145, 5),
+    @(1, 0, 144),
+    @(260, 37029, 1),
+    @(0, 0, 16),
+    @(258, 37029, 1)
+)
+$fontsPrExe = New-FontsRichPreflightFixture "fonts-reordered-pr" $fontsPrRecords
+$fontsBaseExe = New-FontsRichPreflightFixture "fonts-reordered-base" $fontsBaseRecords
+
+Check "symmetry_preflight_allows_fonts_rich_record_reordering" {
+    Assert-SymmetricBuildFixture "pf-fonts-reordered" $fontsPrExe $fontsBaseExe
+}
+Check "symmetry_preflight_rejects_added_rich_tool_identity_before_any_exec" {
+    $added = New-FontsRichPreflightFixture "fonts-added-tool" ($fontsBaseRecords + ,@(2, 12345, 1))
+    Assert-SymmetricBuildFixture "pf-fonts-added" $added $fontsBaseExe toolchain-mismatch
+}
+Check "symmetry_preflight_rejects_missing_rich_tool_identity_before_any_exec" {
+    $missing = New-FontsRichPreflightFixture "fonts-missing-tool" ($fontsBaseRecords[0..8])
+    Assert-SymmetricBuildFixture "pf-fonts-missing" $missing $fontsBaseExe toolchain-mismatch
+}
+Check "symmetry_preflight_ignores_rich_count_changes_in_fonts_records" {
+    $changed = $fontsBaseRecords.Clone()
+    $changed[7] = @(260, 37029, 2)
+    $differentCount = New-FontsRichPreflightFixture "fonts-changed-count" $changed
+    Assert-SymmetricBuildFixture "pf-fonts-count" $differentCount $fontsBaseExe
+}
+Check "reordered_rich_bytes_do_not_waive_the_runtime_regression_gate" {
+    Assert-Compare "rich-reordered-regression" $fontsPrExe -BaselineExe $fontsBaseExe -Suppress -ShouldFail $true -RequiredStatus REGRESSION -ForbiddenStatus IDENTICAL_CODE
+}
+
 Check "symmetry_preflight_blocks_build_mismatch_before_any_exec" {
     $rich = New-RichFixture "pf-build" 0x66554433 26 -Tool 0x010490A8
     Assert-SymmetricBuildFixture "pf-build-flow" $rich $richBase toolchain-mismatch

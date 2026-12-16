@@ -102,11 +102,17 @@ function Get-BenchBuildAsymmetry($Pr, $Base, $PrRich, $BaseRich) {
         return "invalid-rich"
     }
     if ($PrRich.status -ceq "valid" -and $BaseRich.status -ceq "valid") {
-        if ($PrRich.records.Count -ne $BaseRich.records.Count) { return "toolchain-mismatch" }
-        for ($i = 0; $i -lt $PrRich.records.Count; $i++) {
-            $prTool = $PrRich.records[$i]; $baseTool = $BaseRich.records[$i]
-            if ($prTool.prodId -ne $baseTool.prodId -or $prTool.build -ne $baseTool.build) { return "toolchain-mismatch" }
+        # Preflight compares tool identities, not linker record order or use counts.
+        # The separate runtime-equivalence check still compares the original order.
+        $prTools = [System.Collections.Generic.HashSet[uint32]]::new()
+        $baseTools = [System.Collections.Generic.HashSet[uint32]]::new()
+        foreach ($record in $PrRich.records) {
+            [void]$prTools.Add(([uint32]$record.prodId -shl 16) -bor [uint32]$record.build)
         }
+        foreach ($record in $BaseRich.records) {
+            [void]$baseTools.Add(([uint32]$record.prodId -shl 16) -bor [uint32]$record.build)
+        }
+        if (!$prTools.SetEquals($baseTools)) { return "toolchain-mismatch" }
     }
     # Absent metadata or an unsupported general PE fingerprint is not positive
     # evidence of different tool identities. Keep the ordinary strict gate.
