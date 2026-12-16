@@ -594,4 +594,157 @@ mod tests {
             "in-place ShapeToClip lost prefix: {end_text}"
         );
     }
+
+    #[test]
+    fn auto04_shape_to_clip_all_drawing_rows_convert_independently() {
+        let mut s = ScriptFile::new_default();
+        let sec = s.ensure_events_section_mut();
+        sec.push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(100),
+            r"{\p1}m 0 0 l 10 0 10 10",
+        ));
+        sec.push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(100),
+            r"{\pos(20,30)\p2}m 0 0 l 40 0 40 20",
+        ));
+
+        let cfg = ClipShapeConfig {
+            direction: ClipShapeDirection::ShapeToClip,
+            ..ClipShapeConfig::default()
+        };
+        let (cmd, count) = apply_clip_shape(&s, &[0, 1], &cfg)
+            .expect("ok")
+            .expect("edit");
+        assert_eq!(count, 2);
+        cmd.apply(&mut s).expect("apply");
+        let sec = s.events_section().expect("sec");
+        assert_eq!(
+            sec.get_event(0).expect("e0").text(),
+            r"{\clip(m 0 0 l 10 0 10 10)}"
+        );
+        assert_eq!(
+            sec.get_event(1).expect("e1").text(),
+            r"{\clip(2,m 40 60 l 80 60 80 80)}"
+        );
+
+        // Explicit single donor + text target behavior remains intact.
+        let mut mixed = ScriptFile::new_default();
+        let msec = mixed.ensure_events_section_mut();
+        msec.push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(100),
+            r"{\p1}m 0 0 l 10 0 10 10",
+        ));
+        msec.push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(100),
+            "Target",
+        ));
+        let (mcmd, mcount) = apply_clip_shape(&mixed, &[0, 1], &cfg)
+            .expect("ok")
+            .expect("mixed");
+        assert_eq!(mcount, 1);
+        mcmd.apply(&mut mixed).expect("apply mixed");
+        let msec = mixed.events_section().expect("msec");
+        assert_eq!(
+            msec.get_event(0).expect("m0").text(),
+            r"{\p1}m 0 0 l 10 0 10 10"
+        );
+        assert_eq!(
+            msec.get_event(1).expect("m1").text(),
+            r"{\clip(m 0 0 l 10 0 10 10)}Target"
+        );
+    }
+
+    #[test]
+    fn auto04_clip_to_shape_scales_rect_and_unscaled_vector_at_nondefault_p() {
+        // Rectangular clip at \p2 (factor 2) and \p4 (factor 8).
+        for (scale, expected) in [
+            (
+                2u8,
+                r"{\an7\pos(0,0)\bord0\shad0\p2}m 20 40 l 220 40 220 140 20 140",
+            ),
+            (
+                4u8,
+                r"{\an7\pos(0,0)\bord0\shad0\p4}m 80 160 l 880 160 880 560 80 560",
+            ),
+        ] {
+            let mut s = ScriptFile::new_default();
+            s.ensure_events_section_mut().push_event(AssEvent::dialogue(
+                AssTime::ZERO,
+                AssTime::from_cs(100),
+                r"{\clip(10,20,110,70)}Hi",
+            ));
+            let cfg = ClipShapeConfig {
+                direction: ClipShapeDirection::ClipToShape,
+                insert_below_layer: false,
+                scale,
+                ..ClipShapeConfig::default()
+            };
+            let (cmd, n) = apply_clip_shape(&s, &[0], &cfg).expect("ok").expect("edit");
+            assert_eq!(n, 1);
+            cmd.apply(&mut s).expect("apply");
+            assert_eq!(
+                s.events().next().expect("e0").text(),
+                expected,
+                "rect clip scale {scale}"
+            );
+        }
+
+        // Unscaled vector clip (`\clip(m ...)`) has implicit ASS scale 1 -> must scale by 2^(p-1).
+        let mut vec_s = ScriptFile::new_default();
+        vec_s
+            .ensure_events_section_mut()
+            .push_event(AssEvent::dialogue(
+                AssTime::ZERO,
+                AssTime::from_cs(100),
+                r"{\clip(m 10 20 l 110 20 110 70 10 70)}Hi",
+            ));
+        let (vcmd, _) = apply_clip_shape(
+            &vec_s,
+            &[0],
+            &ClipShapeConfig {
+                direction: ClipShapeDirection::ClipToShape,
+                insert_below_layer: false,
+                scale: 2,
+                ..ClipShapeConfig::default()
+            },
+        )
+        .expect("ok")
+        .expect("vec");
+        vcmd.apply(&mut vec_s).expect("apply vec");
+        assert_eq!(
+            vec_s.events().next().expect("v0").text(),
+            r"{\an7\pos(0,0)\bord0\shad0\p2}m 20 40 l 220 40 220 140 20 140"
+        );
+
+        // Explicit-scale vector clip (`\clip(2,m ...)`) preserves its own subpixel coordinates.
+        let mut exp_s = ScriptFile::new_default();
+        exp_s
+            .ensure_events_section_mut()
+            .push_event(AssEvent::dialogue(
+                AssTime::ZERO,
+                AssTime::from_cs(100),
+                r"{\clip(2,m 20 40 l 220 40 220 140 20 140)}Hi",
+            ));
+        let (ecmd, _) = apply_clip_shape(
+            &exp_s,
+            &[0],
+            &ClipShapeConfig {
+                direction: ClipShapeDirection::ClipToShape,
+                insert_below_layer: false,
+                scale: 1,
+                ..ClipShapeConfig::default()
+            },
+        )
+        .expect("ok")
+        .expect("exp");
+        ecmd.apply(&mut exp_s).expect("apply exp");
+        assert_eq!(
+            exp_s.events().next().expect("ex0").text(),
+            r"{\an7\pos(0,0)\bord0\shad0\p2}m 20 40 l 220 40 220 140 20 140"
+        );
+    }
 }

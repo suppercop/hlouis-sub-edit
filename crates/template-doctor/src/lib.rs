@@ -3515,4 +3515,58 @@ mod tests {
             assert_eq!(errs.first().map(|e| e.0), Some(1), "{code:?}: {errs:?}");
         }
     }
+
+    #[test]
+    fn auto11_fheight_recognized_and_non_ascii_columns_use_char_indices() {
+        let mut script = script_from_events(&[
+            ("Comment", "template syl", r"{\pos($x,$y)\fs$fheight}$fheight"),
+            ("Comment", "template syl", r"Thử {\blub2} $lcentr"),
+            ("Comment", "code once", r#"s = "Tiếng"; if 1 != 2 then y = unknown_fn_xyz(1) end"#),
+            ("Dialogue", "karaoke", r"{\k20}Tiếng{\k-5}bad"),
+            ("Comment", "template Tiếng bogusmod", "hi"),
+            ("Comment", "template syl", r#"Tiếng !"Việt" + (!"#),
+            ("Comment", "template syl", r#"Tieng !"Viet" + (!"#),
+            ("Comment", "code once", r#"local s = "Tiếng" + (!"#),
+            ("Comment", "code once", r#"local s = "Tieng" + (!"#),
+        ]);
+
+        let fast = lint_script(&script);
+        let plain = lint_script_plain(&script);
+        assert_eq!(fast, plain, "FAST and plain paths must match");
+        assert!(!fast.iter().any(|d| d.line_index == 0), "$fheight: {fast:?}");
+
+        let col_of = |line: usize, code: &str| {
+            fast.iter()
+                .find(|d| d.line_index == line && d.code == code)
+                .map(|d| d.column)
+        };
+        assert_eq!(col_of(1, "W_UNKNOWN_TAG"), Some(6));
+        assert_eq!(col_of(1, "W_UNKNOWN_VAR"), Some(14));
+        assert_eq!(col_of(2, "E_LUA_C_NEQ"), Some(19));
+        assert_eq!(col_of(2, "W_LUA_UNKNOWN_FN"), Some(33));
+        assert_eq!(col_of(3, "E_KARA_BAD_K"), Some(13));
+        let bad_mod = fast
+            .iter()
+            .find(|d| {
+                d.line_index == 4
+                    && d.code == "E_UNKNOWN_MODIFIER"
+                    && d.target == DiagnosticTarget::Effect
+                    && d.message_en.contains("bogusmod")
+            })
+            .expect("E_UNKNOWN_MODIFIER");
+        assert_eq!(bad_mod.column, 16);
+
+        assert_eq!(col_of(5, "E_LUA_SYNTAX"), col_of(6, "E_LUA_SYNTAX"));
+        assert!(col_of(5, "E_LUA_SYNTAX").is_some());
+        assert_eq!(col_of(7, "E_LUA_SYNTAX"), col_of(8, "E_LUA_SYNTAX"));
+        assert!(col_of(7, "E_LUA_SYNTAX").is_some());
+
+        let fix = fix_all_safe(&script);
+        assert_eq!(fix.applied_fixes, 1);
+        fix.command.apply(&mut script).expect("apply safe fix");
+        assert_eq!(
+            script.events().nth(2).expect("ev2").text(),
+            r#"s = "Tiếng"; if 1 ~= 2 then y = unknown_fn_xyz(1) end"#
+        );
+    }
 }

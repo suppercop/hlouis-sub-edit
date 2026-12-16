@@ -2234,3 +2234,110 @@ fn h14a_kt_matches_karaskel_and_preserves_all_tags_property() {
         verify_line(&line);
     }
 }
+
+#[test]
+fn auto08_bracket_reads_trigger_lazy_kara_styleref_and_furi_in_fast_mode() {
+    let cases = [
+        (
+            "template line noblank notext,!line[\"kara\"][1].text!",
+            r"{\k40}ka{\k30}ra",
+            vec!["ka"],
+        ),
+        (
+            "template line noblank notext,!line['kara'].n!",
+            r"{\k40}ka{\k30}ra",
+            vec!["2"],
+        ),
+        (
+            "template line noblank notext,!line[ [[kara]] ][1].text!",
+            r"{\k40}ka",
+            vec!["ka"],
+        ),
+        (
+            "template syl noblank notext,!line[\"styleref\"].fontsize!",
+            r"{\k40}ka",
+            vec!["40"],
+        ),
+        (
+            "template syl noblank notext,!line['styleref'].name!",
+            r"{\k40}ka",
+            vec!["Default"],
+        ),
+        (
+            "template line noblank notext,!line[\"furi\"][1].text!",
+            r"{\k40}漢|り",
+            vec!["り"],
+        ),
+        (
+            "template line noblank notext,!line['furi'].n!",
+            r"{\k40}漢|り",
+            vec!["1"],
+        ),
+        (
+            "template line noblank notext,!orgline[\"kara\"][1].text!",
+            r"{\k40}ka",
+            vec!["ka"],
+        ),
+        (
+            "template line noblank notext,!(function() local k = \"k\"..\"ara\"; return line[k][1].text end)()!",
+            r"{\k40}ka",
+            vec!["ka"],
+        ),
+    ];
+
+    for (tpl_eff, kara_line, expected) in cases {
+        let ass = format!(
+            "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,{tpl_eff}\n\
+             Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{kara_line}\n",
+            base_header()
+        );
+        let (script, _) = run_ass_both(&ass);
+        let texts: Vec<&str> = fx_lines(&script).into_iter().map(AssEvent::text).collect();
+        assert_eq!(texts, expected, "bracket read mismatch for {tpl_eff}");
+    }
+
+    let plain_text = analyze_lua_sources(["return line[\"text\"]"].into_iter());
+    assert!(!plain_text.usage.need_line_kara);
+    assert!(!plain_text.usage.need_styleref);
+    assert!(!plain_text.usage.need_line_furi);
+}
+
+#[test]
+fn auto08_duplicate_style_resolution_picks_last_across_templater() {
+    let header = "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n\
+         [V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+         Style: Default,Arial,40,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\
+         Style: Dup,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,11,12,13,1\n\
+         Style: Dup,Arial,60,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,21,22,23,1\n\
+         Style: Dup-furigana,Arial,10,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,1,1,2,10,10,10,1\n\
+         Style: dup-furigana,Arial,30,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,1,1,2,10,10,10,1\n\n\
+         [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n";
+
+    let ass = format!(
+        "{header}\
+         Comment: 0,0:00:00.00,0:00:00.00,Dup,,0,0,0,template syl noblank,!line.styleref.fontsize!-!styles[\"Dup\"].fontsize!-!line.eff_margin_l!-!line.height!-!$swidth!-!aegisub.text_extents(\"Dup\", \"a\")!|\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Dup,,0,0,0,template furi noblank,!syl.height!:\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Dup,,0,0,0,karaoke,{{\\k50}}a|f\n"
+    );
+
+    let engine = KaraTemplater::new(EngineConfig::default());
+    let mut fast_script = parse_ass(&ass).value;
+    let mut plain_script = fast_script.clone();
+    engine
+        .apply_impl::<true>(&mut fast_script, &CountingExtents(std::cell::Cell::new(0)))
+        .expect("fast apply");
+    engine
+        .apply_impl::<false>(&mut plain_script, &CountingExtents(std::cell::Cell::new(0)))
+        .expect("plain apply");
+
+    let fast_fx: Vec<&str> = fx_lines(&fast_script)
+        .into_iter()
+        .map(AssEvent::text)
+        .collect();
+    let plain_fx: Vec<&str> = fx_lines(&plain_script)
+        .into_iter()
+        .map(AssEvent::text)
+        .collect();
+    assert_eq!(fast_fx, plain_fx);
+    assert_eq!(fast_fx, vec!["60-60-21-60-30-30|a", "30:f"]);
+}

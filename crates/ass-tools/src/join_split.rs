@@ -1105,4 +1105,82 @@ mod tests {
             vec![r"{\an8}Thử{\b1}nghiệm{\i1}", r"{\c&H00FF00&}nhanh"]
         );
     }
+
+    #[test]
+    fn auto12_split_by_karaoke_prefix_kt_and_tags_do_not_emit_phantom_lines() {
+        // 1) Single visible syllable preceded by `{\an8}{\kt100\k20}` cannot split into 2 lines.
+        let mut single = ScriptFile::new_default();
+        single
+            .ensure_events_section_mut()
+            .push_event(AssEvent::dialogue(
+                AssTime::from_cs(0),
+                AssTime::from_cs(200),
+                r"{\an8}{\kt100\k20}OnlyOne",
+            ));
+        let cmd_single = split_line(&single, 0, SplitMode::ByKaraoke).expect("split single");
+        let EditCommand::Batch(single_cmds) = cmd_single else {
+            panic!("expected Batch");
+        };
+        assert!(
+            single_cmds.is_empty(),
+            "single visible syllable with \\kt prefix must not split: {single_cmds:?}"
+        );
+
+        // 2) `{\b1\kt100\k20}` keeps `{\b1}` on the syllable without a 0ms tag-only line.
+        let mut multi = ScriptFile::new_default();
+        multi
+            .ensure_events_section_mut()
+            .push_event(AssEvent::dialogue(
+                AssTime::from_cs(0),
+                AssTime::from_cs(200),
+                r"{\k30}a{\b1\kt100\k20}b",
+            ));
+        split_line(&multi, 0, SplitMode::ByKaraoke)
+            .expect("split multi")
+            .apply(&mut multi)
+            .expect("apply multi");
+        let evs: Vec<_> = multi.events().collect();
+        assert_eq!(evs.len(), 2);
+        assert_eq!(
+            (evs[0].start(), evs[0].end(), evs[0].text()),
+            (AssTime::from_cs(0), AssTime::from_cs(30), "a")
+        );
+        assert_eq!(
+            (evs[1].start(), evs[1].end(), evs[1].text()),
+            (AssTime::from_cs(100), AssTime::from_cs(120), r"{\b1}b")
+        );
+
+        // 3) Consecutive empty `\kt` tags (`{\kt100}{\kt150}`) advance cursor without an empty line.
+        let mut chain = ScriptFile::new_default();
+        chain
+            .ensure_events_section_mut()
+            .push_event(AssEvent::dialogue(
+                AssTime::from_cs(0),
+                AssTime::from_cs(200),
+                r"{\k30}a{\kt100}{\kt150}b",
+            ));
+        let sel = BTreeSet::from([0]);
+        split_selected_by_karaoke(&chain, &sel)
+            .expect("split chain")
+            .apply(&mut chain)
+            .expect("apply chain");
+        let chain_evs: Vec<_> = chain.events().collect();
+        assert_eq!(chain_evs.len(), 2);
+        assert_eq!(
+            (
+                chain_evs[0].start(),
+                chain_evs[0].end(),
+                chain_evs[0].text()
+            ),
+            (AssTime::from_cs(0), AssTime::from_cs(30), "a")
+        );
+        assert_eq!(
+            (
+                chain_evs[1].start(),
+                chain_evs[1].end(),
+                chain_evs[1].text()
+            ),
+            (AssTime::from_cs(150), AssTime::from_cs(200), "b")
+        );
+    }
 }

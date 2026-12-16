@@ -1215,4 +1215,27 @@ mod tests {
         </svg>"##;
         let _ = import_svg_to_ass_events(svg, &SvgImportConfig::default());
     }
+
+    #[test]
+    fn auto06_merge_same_color_merges_adjacent_only_preserving_painter_order() {
+        let svg = r##"<svg viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg">
+            <rect x="0" y="0" width="40" height="40" fill="#ff0000"/>
+            <rect x="5" y="5" width="30" height="30" fill="#ff0000"/>
+            <circle cx="20" cy="20" r="10" fill="#0000ff"/>
+            <rect x="15" y="15" width="10" height="10" fill="#ff0000"/>
+        </svg>"##;
+        let events = import_svg_to_ass_events(svg, &SvgImportConfig::default()).expect("svg");
+        assert_eq!(
+            events.len(),
+            3,
+            "adjacent red pair merges, but interleaved red after blue stays on top: {events:?}"
+        );
+        assert!(events[0].text().contains(r"\1c&H0000FF&"));
+        assert!(events[0].text().contains("m 0 0"));
+        assert!(events[0].text().contains("m 5 5"));
+        assert!(!events[0].text().contains("m 15 15"));
+        assert!(events[1].text().contains(r"\1c&HFF0000&"));
+        assert!(events[2].text().contains(r"\1c&H0000FF&"));
+        assert!(events[2].text().contains("m 15 15"));
+    }
 }
