@@ -1841,7 +1841,7 @@ pub(crate) fn run_file_menu_host_command(
                 {
                     app.shell.fonts_check.destination = dest.to_string_lossy().into_owned();
                 }
-            } else {
+            } else if app.shell.fonts_check.mode == FontsCollectorMode::CopyToZip {
                 let title = app
                     .shell
                     .catalog
@@ -1853,10 +1853,10 @@ pub(crate) fn run_file_menu_host_command(
                     .catalog
                     .get("dlg-fmt-zip")
                     .unwrap_or("ZIP Archive (*.zip)");
-                if let Some(dest) = app
-                    .file_dialogs
-                    .as_mut()
-                    .and_then(|d| d.pick_save_filtered(&title, "fonts.zip", &[(zip_lbl, &["zip"])]))
+                if let Some(dialogs) = app.file_dialogs.as_mut()
+                    && let Some(dest) = dialogs
+                        .pick_fonts_zip_destination(&title, "fonts.zip", zip_lbl)
+                        .map_err(AppError::Document)?
                 {
                     app.shell.fonts_check.destination = dest.to_string_lossy().into_owned();
                 }
@@ -2118,6 +2118,100 @@ mod tests {
     use super::*;
     use ass_core::{AssEvent, AssTime};
     use tempfile::tempdir;
+
+    struct FontsZipPicker {
+        title: &'static str,
+        filter_label: &'static str,
+        result: Option<Result<Option<PathBuf>, String>>,
+    }
+
+    impl crate::media::FileDialogs for FontsZipPicker {
+        fn pick_file(&mut self, _kind: PickKind) -> Option<PathBuf> {
+            panic!("ZIP Browse must preserve a filename, not open an existing file")
+        }
+
+        fn pick_save(&mut self, _suggested_name: &str) -> Option<PathBuf> {
+            panic!(
+                "ZIP Browse must not use the overwrite-capable Save picker: {} / {} / {:?}",
+                self.title, self.filter_label, self.result
+            )
+        }
+
+        fn pick_folder(&mut self) -> Option<PathBuf> {
+            panic!("ZIP Browse must keep the filename picker")
+        }
+
+        fn pick_fonts_zip_destination(
+            &mut self,
+            title: &str,
+            suggested_name: &str,
+            filter_label: &str,
+        ) -> Result<Option<PathBuf>, String> {
+            assert_eq!(title, self.title);
+            assert_eq!(suggested_name, "fonts.zip");
+            assert_eq!(filter_label, self.filter_label);
+            self.result.take().expect("one picker call per Browse")
+        }
+    }
+
+    #[test]
+    fn ass05_zip_browse_keeps_a_filename_without_using_the_replace_picker() {
+        let dir = tempdir().expect("create fake ZIP folder");
+        let selected = dir.path().join("Phông chữ.zip");
+        fs::write(&selected, b"existing ZIP fixture").expect("seed old bytes");
+        let ctx = egui::Context::default();
+        for locale in [Locale::En, Locale::Vi] {
+            let mut app = EditorApp::new_without_demo_media(ScriptFile::new_default());
+            app.shell.catalog = Catalog::for_locale(locale);
+            app.shell.fonts_check.mode = FontsCollectorMode::CopyToZip;
+            let title = app
+                .shell
+                .catalog
+                .get("dlg-pick-save-fonts-zip")
+                .expect("localized picker title");
+            let filter_label = app
+                .shell
+                .catalog
+                .get("dlg-fmt-zip")
+                .expect("localized ZIP filter");
+            let original = dir
+                .path()
+                .join("previous.zip")
+                .to_string_lossy()
+                .into_owned();
+            let selected_display = selected.to_string_lossy();
+            for (answer, expected, error) in [
+                (Ok(Some(selected.clone())), selected_display.as_ref(), None),
+                (Ok(None), original.as_str(), None),
+                (
+                    Err("picker setup failed".to_owned()),
+                    original.as_str(),
+                    Some("picker setup failed"),
+                ),
+            ] {
+                app.shell.fonts_check.destination.clone_from(&original);
+                app.file_dialogs = Some(Box::new(FontsZipPicker {
+                    title,
+                    filter_label,
+                    result: Some(answer),
+                }));
+                let actual =
+                    run_file_menu_host_command(&mut app, "file/fonts_collector/browse", &ctx);
+                if let Some(expected_error) = error {
+                    assert!(
+                        matches!(actual, Err(AppError::Document(message)) if message == expected_error)
+                    );
+                } else {
+                    actual.expect("ZIP Browse succeeded or was cancelled");
+                }
+                assert_eq!(app.shell.fonts_check.destination, expected);
+                assert_eq!(
+                    fs::read(&selected).expect("read original ZIP bytes after browsing"),
+                    b"existing ZIP fixture"
+                );
+            }
+        }
+    }
 
     #[test]
     fn f12_fonts_collector_defers_duplicate_before_document_write() {

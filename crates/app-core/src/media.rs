@@ -666,6 +666,16 @@ pub trait FileDialogs {
     ) -> Option<std::path::PathBuf> {
         self.pick_save(suggested_name)
     }
+    /// Picks a filename for a Fonts Collector ZIP. A chosen path is only a naming request:
+    /// the collector keeps existing archives and writes a numbered sibling on collision.
+    fn pick_fonts_zip_destination(
+        &mut self,
+        title: &str,
+        suggested_name: &str,
+        filter_label: &str,
+    ) -> Result<Option<std::path::PathBuf>, String> {
+        Ok(self.pick_save_filtered(title, suggested_name, &[(filter_label, &["zip"])]))
+    }
     /// Picks a save destination starting inside an optional initial directory `dir`.
     fn pick_save_in_dir(
         &mut self,
