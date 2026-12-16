@@ -315,40 +315,6 @@ fn has_bom_prefix(bytes: &[u8]) -> bool {
         || bytes.starts_with(&[0x00, 0x00, 0xFE, 0xFF])
 }
 
-fn looks_like_bomless_utf16(bytes: &[u8]) -> bool {
-    let sample = &bytes[..bytes.len().min(4096)];
-    if bytes.len() < 4 || !sample.contains(&0) {
-        return false;
-    }
-    let sample_pairs = sample.as_chunks::<2>().0;
-    let pairs = sample_pairs.len();
-    let mut even_nul = 0usize;
-    let mut odd_nul = 0usize;
-    for &pair in sample_pairs {
-        if pair[0] == 0 && pair[1] != 0 {
-            even_nul += 1;
-        } else if pair[1] == 0 && pair[0] != 0 {
-            odd_nul += 1;
-        }
-    }
-    let even_len = bytes.len().is_multiple_of(2);
-    if even_len
-        && ((odd_nul * 3 >= pairs && even_nul * 10 <= pairs)
-            || (even_nul * 3 >= pairs && odd_nul * 10 <= pairs))
-    {
-        return true;
-    }
-    if std::str::from_utf8(bytes).is_ok() {
-        return false;
-    }
-    let even_prefix = &bytes[..bytes.len() & !1];
-    let le_cjk = ((odd_nul >= 2 && even_nul * 10 <= odd_nul) || (odd_nul == 1 && even_nul == 0))
-        && (even_len || !UTF_16LE.decode_without_bom_handling(even_prefix).1);
-    let be_cjk = ((even_nul >= 2 && odd_nul * 10 <= even_nul) || (even_nul == 1 && odd_nul == 0))
-        && (even_len || !UTF_16BE.decode_without_bom_handling(even_prefix).1);
-    le_cjk || be_cjk
-}
-
 fn normalize_encoding_alias(trimmed: &str) -> &str {
     if trimmed.len() > 10
         && trimmed[..9].eq_ignore_ascii_case("unicode (")
@@ -396,8 +362,12 @@ fn decode_local_encoding(bytes: &[u8]) -> (Cow<'_, str>, String, bool, Option<St
     // Matching Aegisub's "Local" semantics: honor explicit BOMs and clean UTF-8 files,
     // and otherwise decode with the OS active ANSI code page (`GetACP()` on Windows) or
     // auto-detect when unmapped / CP65001 on non-UTF-8 inputs.
-    if has_bom_prefix(bytes) || looks_like_bomless_utf16(bytes) {
-        let (cow, detected) = decode_bytes_cow(bytes);
+    let explicit_unicode = if has_bom_prefix(bytes) {
+        Some(decode_bytes_cow(bytes))
+    } else {
+        ass_core::charset::decode_bomless_wide(bytes)
+    };
+    if let Some((cow, detected)) = explicit_unicode {
         let warn = replacement_warning(detected.name, detected.had_errors);
         return (cow, detected.name.to_owned(), detected.has_bom, warn);
     }
@@ -591,7 +561,14 @@ pub fn open_subtitle_bytes(
             let (cow, enc_name, bom, warn) = vtt::decode_vtt_bytes(bytes);
             (cow, enc_name.to_owned(), bom, warn)
         } else {
-            decode_with_options(bytes, opts.encoding.as_deref())?
+            let label = opts.encoding.as_deref().or_else(|| {
+                if format == SubtitleFormat::Ttxt {
+                    ttxt::declared_encoding(bytes)
+                } else {
+                    None
+                }
+            });
+            decode_with_options(bytes, label)?
         };
     let mut res = open_subtitle_text(&text, format, opts)?;
     res.detected_encoding = detected_encoding;
@@ -682,6 +659,18 @@ enum TargetWriteEncoding {
     Utf32Be,
     Viscii,
     Extra(ext_encodings::ExtraEncoding),
+}
+
+impl TargetWriteEncoding {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Whatwg(enc) => enc.name(),
+            Self::Utf32Le => "UTF-32LE",
+            Self::Utf32Be => "UTF-32BE",
+            Self::Viscii => "VISCII",
+            Self::Extra(extra) => extra.canonical_name(),
+        }
+    }
 }
 
 fn resolve_write_encoding(label: &str) -> Result<TargetWriteEncoding, SubtitleFormatError> {
@@ -919,8 +908,18 @@ fn write_subtitle_bytes_inner(
         return ebu_stl::write_ebu_stl_inner(script, &stl_opts, allow_lossy);
     }
 
-    let target = resolve_write_encoding(&opts.encoding)?;
-    let text = write_subtitle_text(script, format, opts)?;
+    let requested = resolve_write_encoding(&opts.encoding)?;
+    // WebVTT has only one wire encoding, even when the saved dialog choice was legacy.
+    let target = if format == SubtitleFormat::WebVtt {
+        TargetWriteEncoding::Whatwg(UTF_8)
+    } else {
+        requested
+    };
+    let text = if format == SubtitleFormat::Ttxt {
+        ttxt::write_ttxt_with_encoding(script, target.name())
+    } else {
+        write_subtitle_text(script, format, opts)?
+    };
     let has_bom = bom_override.unwrap_or_else(|| {
         matches!(
             target,

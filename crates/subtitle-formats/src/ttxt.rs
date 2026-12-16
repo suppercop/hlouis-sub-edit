@@ -445,14 +445,37 @@ fn ass_to_ttxt_plain_into(text: &str, out: &mut String) {
     crate::txt::strip_ass_blocks_with_breaks_into(text, "\n", false, out);
 }
 
+// Only ASCII-compatible inputs start with a literal "<?xml". UTF-8 with a BOM
+// and UTF-16/32 go through the Unicode detector; never scan cue contents for a label.
+pub(crate) fn declared_encoding(bytes: &[u8]) -> Option<&str> {
+    let header = bytes.strip_prefix(b"<?xml")?;
+    if !header.first().is_some_and(u8::is_ascii_whitespace) {
+        return None;
+    }
+    let end = header[..header.len().min(256)]
+        .windows(2)
+        .position(|w| w == b"?>")?;
+    let attrs = std::str::from_utf8(&header[..end]).ok()?;
+    let label = extract_xml_attr(attrs, "encoding")?;
+    if !label.is_ascii() || label.eq_ignore_ascii_case("UTF-8") {
+        // Keep legacy files mislabeled as UTF-8 readable by the normal fallback.
+        return None;
+    }
+    Some(label)
+}
+
 /// Serializes `script` to GPAC MPEG-4 Timed Text (`.ttxt` v1.1) XML,
 /// matching Aegisub 3.5.1 `subtitle_format_ttxt.cpp`.
 #[must_use]
 pub fn write_ttxt(script: &ScriptFile) -> String {
+    write_ttxt_with_encoding(script, "UTF-8")
+}
+
+pub(crate) fn write_ttxt_with_encoding(script: &ScriptFile, encoding: &str) -> String {
     let cues = recombine_dialogues(script);
 
     let mut out = String::with_capacity(640 + cues.len() * 96);
-    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    let _ = writeln!(out, "<?xml version=\"1.0\" encoding=\"{encoding}\"?>");
     out.push_str("<TextStream version=\"1.1\">\n");
     out.push_str("  <TextStreamHeader width=\"400\" height=\"60\" layer=\"0\" translation_x=\"0\" translation_y=\"0\">\n");
     out.push_str("    <TextSampleDescription horizontalJustification=\"center\" verticalJustification=\"bottom\" backColor=\"0 0 0 0\" verticalText=\"no\" fillTextRegion=\"no\" continuousKaraoke=\"no\" scroll=\"None\">\n");

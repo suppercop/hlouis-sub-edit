@@ -1263,18 +1263,22 @@ fn serialize_bytes_in_format(
     fps: f64,
     encoding_label: &str,
 ) -> Result<Vec<u8>, String> {
+    let encoding = resolve_export_encoding_label(encoding_label);
+    if format == ExportFormat::Srt && !script.has_bom && encoding.eq_ignore_ascii_case("UTF-8") {
+        // The UTF-8 SRT serializer already owns the final bytes. No transcoder or BOM step.
+        return Ok(subtitle_formats::srt::write_srt(script).into_bytes());
+    }
     let opts = WriteOptions {
-        encoding: resolve_export_encoding_label(encoding_label).to_owned(),
+        encoding: encoding.to_owned(),
         microdvd_fps: fps,
     };
     let format = format.to_subtitle_format();
-    // An ASS/SSA export can change the character encoding. When the source has no BOM,
-    // let the writer add the target BOM for UTF-16/32 so automatic Open can recognize it.
-    // Keep the source BOM preference for UTF-8 and leave other formats unchanged.
-    if matches!(format, SubtitleFormat::Ass | SubtitleFormat::Ssa) && !script.has_bom {
-        write_subtitle_bytes(script, format, &opts)
+    // Export is a new file. Add the target BOM for all wide Unicode formats;
+    // keep the source preference for UTF-8. Save has a separate explicit override.
+    if script.has_bom {
+        write_subtitle_bytes_with_bom(script, format, &opts, true)
     } else {
-        write_subtitle_bytes_with_bom(script, format, &opts, script.has_bom)
+        write_subtitle_bytes(script, format, &opts)
     }
     .map_err(|e| e.to_string())
 }
@@ -1815,6 +1819,12 @@ fn write_exported_bytes_result(
                     &mut msg,
                 ) {
                     msg = format!("Exported {output_events} line(s) to {disp}");
+                }
+                if target.fmt == ExportFormat::WebVtt
+                    && !resolve_export_encoding_label(target.encoding_label)
+                        .eq_ignore_ascii_case("UTF-8")
+                {
+                    msg.push_str(" (WebVTT: UTF-8)");
                 }
                 *status_message = Some(msg);
                 Ok(ExportDialogAction::Exported {
@@ -3561,8 +3571,177 @@ ScriptType: v4.00+
         assert!(!script.has_bom);
     }
 
+    fn encoding_fixture(text: &str, has_bom: bool) -> ScriptFile {
+        let mut script = ScriptFile::new_default();
+        script.has_bom = has_bom;
+        script
+            .ensure_events_section_mut()
+            .push_event(AssEvent::dialogue(
+                AssTime::from_cs(100),
+                AssTime::from_cs(300),
+                text,
+            ));
+        script
+    }
+
     #[test]
-    fn export_bom_change_is_limited_to_wide_unicode_ass_and_ssa() {
+    fn w23_encoding_export_encoding_matrix_reopens_all_picker_formats() {
+        for fmt in ExportFormat::ALL {
+            let binary = fmt == ExportFormat::EbuStl;
+            let cue = if binary { "Cafe" } else { "Caf\u{e9}" };
+            for (label, source_bom, signature) in [
+                ("UTF-8", false, &b""[..]),
+                ("UTF-8", true, &b"\xEF\xBB\xBF"[..]),
+                ("UTF-16LE", false, &b"\xFF\xFE"[..]),
+                ("UTF-16BE", false, &b"\xFE\xFF"[..]),
+                ("UTF-32LE", false, &b"\xFF\xFE\0\0"[..]),
+                ("UTF-32BE", false, &b"\0\0\xFE\xFF"[..]),
+                ("windows-1252", false, &b""[..]),
+            ] {
+                let script = encoding_fixture(cue, source_bom);
+                let bytes = serialize_bytes_in_format(&script, fmt, 25.0, label)
+                    .unwrap_or_else(|e| panic!("{fmt:?}/{label} export: {e}"));
+                let vtt = fmt == ExportFormat::WebVtt;
+                if !binary {
+                    if vtt {
+                        assert!(
+                            std::str::from_utf8(&bytes)
+                                .expect("WebVTT UTF-8")
+                                .contains(cue)
+                        );
+                    } else {
+                        assert!(bytes.starts_with(signature), "{fmt:?}/{label}: missing BOM");
+                    }
+                    let format_utf8_bom = label == "UTF-8"
+                        && matches!(fmt, ExportFormat::Encore | ExportFormat::TranStation);
+                    assert_eq!(
+                        bytes.starts_with(b"\xEF\xBB\xBF"),
+                        source_bom || format_utf8_bom,
+                        "{fmt:?}/{label}"
+                    );
+                }
+                // Encore and TranStation are export-only dialects. Their .txt file is
+                // reopened as text, not as a timed subtitle track.
+                let ext = fmt.to_subtitle_format().extension();
+                let opts = subtitle_formats::OpenOptions {
+                    microdvd_fps: Some(25.0),
+                    ..subtitle_formats::OpenOptions::default()
+                };
+                let opened = subtitle_formats::open_subtitle_bytes(&bytes, ext, &opts)
+                    .unwrap_or_else(|e| panic!("{fmt:?}/{label} open: {e}"));
+                assert!(
+                    opened.script.events().any(|ev| ev.text().contains(cue)),
+                    "{fmt:?}/{label} decoded as {}: {:?}",
+                    opened.detected_encoding,
+                    opened.warnings
+                );
+                if !binary && (vtt || label.starts_with("UTF-")) {
+                    assert_eq!(opened.detected_encoding, if vtt { "UTF-8" } else { label });
+                }
+                assert_eq!(script.has_bom, source_bom);
+            }
+        }
+    }
+
+    #[test]
+    fn w23_encoding_srt_default_utf8_matches_explicit_no_bom_bytes() {
+        let cue = "{\\fnQA Fake Serif\\i1}Ti\u{1ebf}ng Vi\u{1ec7}t \u{1f642}{\\i0}\\NSecond line";
+        let mut script = encoding_fixture(cue, false);
+        let mut style = ass_core::AssStyle::default();
+        style.set_name("QA Caption");
+        style.set_fontname("QA Fake Serif");
+        script.ensure_styles_section_mut().insert_style(1, style);
+        script
+            .events_section_mut()
+            .expect("events")
+            .get_event_mut(0)
+            .expect("cue")
+            .set_style("QA Caption");
+        let opts = WriteOptions::default();
+        let expected = write_subtitle_bytes_with_bom(&script, SubtitleFormat::Srt, &opts, false)
+            .expect("explicit BOMless UTF-8");
+        for label in ["Unicode (UTF-8)", "UTF-8", "utf-8", "utf8"] {
+            let actual = serialize_bytes_in_format(&script, ExportFormat::Srt, 25.0, label)
+                .expect("SRT UTF-8");
+            assert_eq!(actual, expected, "{label}");
+            assert!(!actual.starts_with(b"\xEF\xBB\xBF"), "{label}");
+        }
+        script.has_bom = true;
+        let with_bom =
+            serialize_bytes_in_format(&script, ExportFormat::Srt, 25.0, "Unicode (UTF-8)")
+                .expect("SRT UTF-8 with source BOM");
+        assert_eq!(
+            with_bom.strip_prefix(b"\xEF\xBB\xBF"),
+            Some(expected.as_slice())
+        );
+        script.has_bom = false;
+        let wide =
+            serialize_bytes_in_format(&script, ExportFormat::Srt, 25.0, "Unicode (UTF-16LE)")
+                .expect("SRT UTF-16LE");
+        assert!(wide.starts_with(b"\xFF\xFE"));
+    }
+
+    #[test]
+    fn w23_encoding_export_vtt_is_utf8_and_reports_effective_encoding() {
+        for locale in [Locale::En, Locale::Vi] {
+            let fixture = tempfile::tempdir().expect("tempdir");
+            let path = fixture.path().join("cue.vtt");
+            let mut status = None;
+            let script = encoding_fixture("Vi\u{1ec7}t \u{1f642}", false);
+            let target = ExportWriteTarget {
+                dest: &path,
+                fmt: ExportFormat::WebVtt,
+                fps: 25.0,
+                encoding_label: "Windows-1252",
+            };
+            write_exported_bytes_result(
+                &mut status,
+                &script,
+                1,
+                target,
+                &Catalog::for_locale(locale),
+            )
+            .expect("WebVTT must select UTF-8 instead of losing text");
+            let output = fs::read_to_string(&path).expect("UTF-8 WebVTT");
+            assert!(output.starts_with("WEBVTT") && output.contains("Vi\u{1ec7}t \u{1f642}"));
+            assert!(status.expect("localized success").contains("UTF-8"));
+        }
+    }
+
+    #[test]
+    fn w23_encoding_forced_utf32_preview_and_confirm_decode_the_same_ass() {
+        let script = encoding_fixture("Ti\u{1ebf}ng Vi\u{1ec7}t \u{1f642}", false);
+        let source = ass_core::serialize_ass(&script);
+        for label in ["UTF-32LE", "UTF-32BE"] {
+            for bom in [false, true] {
+                let bytes =
+                    subtitle_formats::encode_text_strict(&source, label, bom).expect("encode ASS");
+                let mut dialog =
+                    crate::ChooseEncodingState::from_bytes("fixture.ass".into(), bytes, "Local");
+                label.clone_into(&mut dialog.selected_encoding);
+                dialog.refresh_preview();
+                assert!(!dialog.preview_had_errors);
+                assert_eq!(dialog.preview_lines[0], "[Script Info]");
+                let (
+                    crate::ChooseEncodingAction::Confirm {
+                        decoded_text,
+                        encoding,
+                        ..
+                    },
+                    false,
+                ) = dialog.confirm_checked()
+                else {
+                    panic!("{label}/{bom}: confirm failed");
+                };
+                assert_eq!(encoding, label);
+                assert_eq!(decoded_text, source);
+                assert_eq!(ass_core::parse_ass(&decoded_text).value.events().count(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn w23_encoding_export_bom_policy_preserves_utf8_and_reopens_wide_unicode_subtitles() {
         let mut script = ScriptFile::new_default();
         script
             .ensure_events_section_mut()
@@ -3597,7 +3776,7 @@ ScriptType: v4.00+
             assert!(legacy.windows(4).any(|w| w == b"Caf\xE9"));
             let srt = serialize_bytes_in_format(&script, ExportFormat::Srt, 24.0, "UTF-16BE")
                 .expect("export UTF-16BE SRT");
-            assert_eq!(srt.starts_with(b"\xFE\xFF"), source_bom);
+            assert!(srt.starts_with(b"\xFE\xFF"));
         }
     }
 
