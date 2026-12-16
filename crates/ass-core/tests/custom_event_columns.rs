@@ -198,6 +198,78 @@ Dialogue: 0,0:00:02.00,0:00:03.00,good, with comma,Sign,keep-B\n";
 }
 
 #[test]
+fn event_format_modes_reset_at_section_boundaries() {
+    use ass_core::model::Section;
+
+    let raw = concat!(
+        "[Script Info]\r\nScriptType: v4.00+\r\n",
+        "[Events]\r\nFormat: Text, Style, Private\r\n",
+        "Dialogue: opaque, with comma,Sign,keep-A\r\n",
+        "[Events]\r\nFormat: Text, tExT, Style\r\n",
+        "Dialogue: duplicate, second,Default\r\n",
+        "[Events]\r\n",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\r\n",
+        "Dialogue: 0,0:00:01.00,0:00:02.00,Default,Speaker,0,0,0,,canonical, with comma\r\n",
+        "Format: Text, tExT, Style\r\n",
+        "Comment: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,same section\r\n",
+        "[Events]\r\nFormat: Text, Style, Private\r\n",
+        "Dialogue: malformed,Default\r\n",
+    );
+    let parsed = parse_ass(raw);
+    let by_section: Vec<_> = parsed
+        .value
+        .sections
+        .iter()
+        .filter_map(|section| {
+            if let Section::Events(events) = section {
+                Some(events)
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(by_section.len(), 4);
+    assert_eq!(by_section[0].event_count(), 1);
+    let custom = by_section[0].get_event(0).expect("custom event");
+    assert_eq!(custom.text(), "opaque, with comma");
+    assert_eq!(custom.style(), "Sign");
+    assert_eq!(by_section[1].event_count(), 0);
+    assert_eq!(by_section[2].event_count(), 2);
+    let canonical = by_section[2].get_event(0).expect("canonical event");
+    assert_eq!(canonical.text(), "canonical, with comma");
+    assert!(!canonical.has_cached_raw_line());
+    assert_eq!(
+        by_section[2]
+            .get_event(1)
+            .expect("second canonical event")
+            .text(),
+        "same section"
+    );
+    assert_eq!(by_section[3].event_count(), 0);
+    assert_eq!(parsed.warnings.len(), 2, "{:?}", parsed.warnings);
+    assert!(parsed.warnings[0].message.contains("Multiple Text"));
+    assert!(parsed.warnings[1].message.contains("preserved verbatim"));
+    assert_eq!(serialize_ass_bytes(&parsed.value), raw.as_bytes());
+}
+
+#[test]
+fn canonical_bench_shape_with_bom_and_crlf_round_trips_exactly() {
+    let raw = concat!(
+        "\u{feff}[Script Info]\r\nTitle: Benchmark-style control\r\n",
+        "ScriptType: v4.00+\r\nPlayResX: 1920\r\nPlayResY: 1080\r\n",
+        "[Events]\r\n",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\r\n",
+        "Dialogue: 0,0:00:01.00,0:00:02.00,Default,Speaker,0,0,0,,Tiếng Việt, nguyên vẹn\r\n",
+        "Comment: 1,0:00:02.00,0:00:03.00,Default,,0,0,0,,original, comma\r\n",
+    );
+    let parsed = parse_ass(raw);
+    assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+    assert_eq!(parsed.value.events().count(), 2);
+    assert!(parsed.value.events().all(|row| !row.has_cached_raw_line()));
+    assert_eq!(serialize_ass_bytes(&parsed.value), raw.as_bytes());
+}
+
+#[test]
 fn duplicate_text_columns_are_warned_and_left_verbatim_instead_of_guessed() {
     let raw =
         "[Events]\r\nFormat: Text, tExT, Style\r\nDialogue: string, with comma,second,Default\r\n";

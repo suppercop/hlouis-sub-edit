@@ -126,7 +126,7 @@ fn parse_ass_inner(input: &str, strip_bom: bool) -> ParseOutcome<ScriptFile> {
     let mut current: Option<Section> = None;
     let mut mixed_endings: Option<Vec<LineEnding>> = None;
     let mut ev_default_fmt = true;
-    let mut ev_cols: Vec<EventCol> = Vec::new();
+    let mut ev_cols = CustomEventColumns::default();
     let mut style_cols: Vec<StyleCol> = Vec::new();
     let mut events_reserve_budget = (body.len() / 100).saturating_add(8);
     let mut id_batch = EventIdBatch::new();
@@ -148,7 +148,7 @@ fn parse_ass_inner(input: &str, strip_bom: bool) -> ParseOutcome<ScriptFile> {
             }
             if matches!(next_sec, Section::Events(_)) {
                 ev_default_fmt = true;
-                ev_cols.clear();
+                ev_cols.reset();
             } else if matches!(next_sec, Section::Styles(_)) {
                 style_cols.clear();
             }
@@ -521,6 +521,27 @@ enum EventCol {
     Unknown(Option<Arc<str>>),
 }
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum CustomEventKind {
+    #[default]
+    Regular,
+    TextWithSuffix,
+    Opaque,
+}
+
+#[derive(Default)]
+struct CustomEventColumns {
+    cols: Vec<EventCol>,
+    kind: CustomEventKind,
+}
+
+impl CustomEventColumns {
+    fn reset(&mut self) {
+        self.cols.clear();
+        self.kind = CustomEventKind::Regular;
+    }
+}
+
 #[inline]
 fn map_event_col(col_name: &str, keep_extras: bool) -> EventCol {
     if col_name.eq_ignore_ascii_case("layer") {
@@ -548,14 +569,14 @@ fn map_event_col(col_name: &str, keep_extras: bool) -> EventCol {
     }
 }
 
-// When a custom schema has one Text column, Text alone may contain commas.
-// An empty mapping with a non-default schema marks a duplicate-Text format.
+// Classify once per accepted Format. When it has one Text column, Text alone
+// may contain commas and the mapped column retains its fixed suffix length.
 fn map_custom_event_columns(
     cols: &[String],
     mapped: &mut Vec<EventCol>,
     line_no: usize,
     warnings: &mut Vec<ParseWarning>,
-) {
+) -> CustomEventKind {
     let mut text_positions = cols
         .iter()
         .enumerate()
@@ -568,16 +589,28 @@ fn map_custom_event_columns(
                 "Multiple Text columns in the event format; event rows were preserved verbatim"
                     .to_owned(),
         });
-        return;
+        return CustomEventKind::Opaque;
     }
-    mapped.extend(cols.iter().enumerate().map(|(index, name)| {
+    let text_with_suffix = text_index.and_then(|index| {
         let trailing = cols.len() - index - 1;
-        if text_index == Some(index) && trailing > 0 {
+        (trailing != 0).then_some((index, trailing))
+    });
+    mapped.extend(cols.iter().enumerate().map(|(index, name)| {
+        if let Some((text, trailing)) = text_with_suffix
+            && index == text
+        {
             EventCol::TextWithSuffix(trailing)
         } else {
             map_event_col(name, text_index.is_some())
         }
     }));
+    if mapped.is_empty() {
+        CustomEventKind::Opaque
+    } else if text_with_suffix.is_some() {
+        CustomEventKind::TextWithSuffix
+    } else {
+        CustomEventKind::Regular
+    }
 }
 
 fn parse_style_line(
@@ -721,7 +754,7 @@ fn parse_event_line(
     line_no: usize,
     warnings: &mut Vec<ParseWarning>,
     default_fmt: &mut bool,
-    ev_cols: &mut Vec<EventCol>,
+    ev_cols: &mut CustomEventColumns,
     events_reserve_budget: &mut usize,
     id_batch: &mut EventIdBatch,
     no_cr_in_file: bool,
@@ -746,9 +779,9 @@ fn parse_event_line(
             sec.move_entries_to_pre_format();
         }
         *default_fmt = is_default_event_format(&cols);
-        ev_cols.clear();
+        ev_cols.reset();
         if !*default_fmt {
-            map_custom_event_columns(&cols, ev_cols, line_no, warnings);
+            ev_cols.kind = map_custom_event_columns(&cols, &mut ev_cols.cols, line_no, warnings);
         }
         sec.format = cols;
         sec.raw_format_line = Some(raw_line.to_owned());
@@ -764,7 +797,7 @@ fn parse_event_line(
 
     if *events_reserve_budget > 0
         && sec.event_count() == 0
-        && (*default_fmt || !ev_cols.is_empty())
+        && ev_cols.kind != CustomEventKind::Opaque
     {
         sec.reserve_entries(*events_reserve_budget);
         *events_reserve_budget = 0;
@@ -795,7 +828,7 @@ fn parse_event_line(
     }
 
     // The canonical fast return above must not inspect the custom schema for each row.
-    if !*default_fmt && ev_cols.is_empty() {
+    if ev_cols.kind == CustomEventKind::Opaque {
         sec.push_entry_parsed(EventEntry::Raw(raw_line.to_owned()));
         return;
     }
@@ -848,7 +881,7 @@ fn parse_event_slow(
     line_no: usize,
     warnings: &mut Vec<ParseWarning>,
     default_fmt: bool,
-    ev_cols: &[EventCol],
+    ev_cols: &CustomEventColumns,
     mut is_canonical: bool,
     id_batch: &mut EventIdBatch,
 ) -> Option<AssEvent> {
@@ -882,7 +915,7 @@ fn parse_event_slow(
         let mut count = 0usize;
         let mut extras = None;
         let mut remaining = Some(payload);
-        for col in ev_cols {
+        for col in &ev_cols.cols {
             let Some((raw_val, rest)) =
                 remaining.and_then(|tail| custom_event_field(tail, col, count + 1 == col_count))
             else {
@@ -915,10 +948,7 @@ fn parse_event_slow(
     };
 
     if parsed_fields < sec.format.len() {
-        if ev_cols
-            .iter()
-            .any(|col| matches!(col, EventCol::TextWithSuffix(_)))
-        {
+        if ev_cols.kind == CustomEventKind::TextWithSuffix {
             warnings.push(ParseWarning {
                 line: line_no,
                 message: format!(
