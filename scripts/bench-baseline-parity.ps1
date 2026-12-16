@@ -95,19 +95,55 @@ function Invoke-FreshBenchBaseline {
     return $measured
 }
 
-function Get-BenchPeIdentity([string]$Path) {
-    try { $bytes = [IO.File]::ReadAllBytes($Path) } catch { return $null }
+function Get-BenchByteRangeDigest([byte[]]$Bytes, [int]$Offset, [int]$Size) {
+    $region = [byte[]]::new($Size)
+    [Buffer]::BlockCopy($Bytes, $Offset, $region, 0, $Size)
+    return Get-BenchSha256 $region
+}
+
+function Get-BenchRegionDigests([byte[]]$Bytes, [int]$Opt, [int]$Table, $Sections) {
+    $digests = [ordered]@{ headers = (Get-BenchByteRangeDigest $Bytes 0 ($Table + 40 * $Sections.Count)) }
+    for ($i = 0; $i -lt $Sections.Count; $i++) {
+        $sec = $Sections[$i]
+        $digests["section/$i/$($sec.name)"] = Get-BenchByteRangeDigest $Bytes $sec.pos $sec.size
+    }
+    # Raw directory spans, not a claim to have parsed the loader's import graph.
+    # Name/thunk bytes outside a directory span are still in normalized section hashes.
+    $dirCount = [BitConverter]::ToUInt32($Bytes, $Opt + 108)
+    foreach ($entry in @(@(1, "import-directory"), @(12, "IAT-directory"), @(13, "delay-import-directory"))) {
+        $index = $entry[0]
+        $name = $entry[1]
+        $offset = $Opt + 112 + 8 * $index
+        if ($dirCount -le $index) { $digests[$name] = "absent"; continue }
+        if ($offset + 8 -gt $Table) { $digests[$name] = "unavailable:optional-header"; continue }
+        $rva = [long][BitConverter]::ToUInt32($Bytes, $offset)
+        $size = [long][BitConverter]::ToUInt32($Bytes, $offset + 4)
+        if ($rva -eq 0 -and $size -eq 0) { $digests[$name] = "absent"; continue }
+        $mapped = @($Sections | Where-Object { $size -gt 0 -and $rva -ge $_.rva -and $rva + $size -le $_.rva + $_.size })
+        if ($mapped.Count -ne 1) { $digests[$name] = "unavailable:section-mapping"; continue }
+        $digests[$name] = Get-BenchByteRangeDigest $Bytes ($mapped[0].pos + $rva - $mapped[0].rva) $size
+    }
+    return $digests
+}
+
+function New-BenchPeUnavailable([string]$Reason) {
+    return [PSCustomObject]@{ reason = $Reason; text = $null; runtime = $null; localDlls = $null; regions = $null }
+}
+
+function Get-BenchPeIdentity([string]$Path, [switch]$Detailed) {
+    try { $bytes = [IO.File]::ReadAllBytes($Path) } catch { return (New-BenchPeUnavailable "image-unreadable") }
+    $stage = "pe-normalization"
     try {
-        if ($bytes.Length -lt 512 -or [BitConverter]::ToUInt16($bytes, 0) -ne 0x5a4d) { return $null }
+        if ($bytes.Length -lt 512 -or [BitConverter]::ToUInt16($bytes, 0) -ne 0x5a4d) { return (New-BenchPeUnavailable "invalid-dos-header") }
         $pe = [BitConverter]::ToInt32($bytes, 0x3c)
         if ($pe -lt 64 -or $pe -gt $bytes.Length - 24 -or [BitConverter]::ToUInt32($bytes, $pe) -ne 0x00004550 -or
-            [BitConverter]::ToUInt16($bytes, $pe + 4) -ne 0x8664) { return $null }
+            [BitConverter]::ToUInt16($bytes, $pe + 4) -ne 0x8664) { return (New-BenchPeUnavailable "unsupported-pe-machine-or-signature") }
         $count = [BitConverter]::ToUInt16($bytes, $pe + 6)
         $opt = $pe + 24
         $optSize = [BitConverter]::ToUInt16($bytes, $pe + 20)
         $table = $opt + $optSize
         if ($optSize -lt 168 -or $count -lt 1 -or $count -gt 96 -or $table + 40 * $count -gt $bytes.Length -or
-            [BitConverter]::ToUInt16($bytes, $opt) -ne 0x20b) { return $null }
+            [BitConverter]::ToUInt16($bytes, $opt) -ne 0x20b) { return (New-BenchPeUnavailable "invalid-pe32plus-section-table") }
         $sections = @()
         $text = $null
         for ($i = 0; $i -lt $count; $i++) {
@@ -117,15 +153,15 @@ function Get-BenchPeIdentity([string]$Path) {
             $size = [long][BitConverter]::ToUInt32($bytes, $at + 16)
             $pos = [long][BitConverter]::ToUInt32($bytes, $at + 20)
             $flags = [BitConverter]::ToUInt32($bytes, $at + 36)
-            if ($pos + $size -gt $bytes.Length -or ($size -gt 0 -and $pos -lt $table + 40 * $count)) { return $null }
+            if ($pos + $size -gt $bytes.Length -or ($size -gt 0 -and $pos -lt $table + 40 * $count)) { return (New-BenchPeUnavailable "invalid-section-range") }
             $info = [PSCustomObject]@{ name = $name; rva = $rva; pos = $pos; size = $size; flags = $flags }
             if ($name -ceq ".text") {
-                if ($null -ne $text -or $size -eq 0 -or ($flags -band 0x20000020) -ne 0x20000020) { return $null }
+                if ($null -ne $text -or $size -eq 0 -or ($flags -band 0x20000020) -ne 0x20000020) { return (New-BenchPeUnavailable "invalid-text-section") }
                 $text = $info
             }
             $sections += $info
         }
-        if ($null -eq $text) { return $null }
+        if ($null -eq $text) { return (New-BenchPeUnavailable "missing-text-section") }
         $textBytes = [byte[]]::new($text.size)
         [Buffer]::BlockCopy($bytes, $text.pos, $textBytes, 0, $text.size)
         $textHash = Get-BenchSha256 $textBytes
@@ -143,10 +179,10 @@ function Get-BenchPeIdentity([string]$Path) {
                     ($_.flags -band [uint32]2147483648) -eq 0 -and
                     $debugRva -ge $_.rva -and $debugRva + $debugSize -le $_.rva + $_.size
                 })
-                if ($rdata.Count -ne 1 -or $debugSize % 28 -ne 0 -or $debugSize -gt 4096) { return $null }
+                if ($rdata.Count -ne 1 -or $debugSize % 28 -ne 0 -or $debugSize -gt 4096) { return (New-BenchPeUnavailable "unsupported-debug-directory") }
                 $data = $rdata[0]
                 # Do not interpret a mapping of executable bytes as mutable debug metadata.
-                if ($data.pos -lt $text.pos + $text.size -and $data.pos + $data.size -gt $text.pos) { return $null }
+                if ($data.pos -lt $text.pos + $text.size -and $data.pos + $data.size -gt $text.pos) { return (New-BenchPeUnavailable "debug-overlaps-text") }
                 $debugPos = [int]($data.pos + $debugRva - $data.rva)
                 $debugEnd = [int]($debugPos + $debugSize)
                 for ($row = $debugPos; $row -lt $debugEnd; $row += 28) {
@@ -159,10 +195,10 @@ function Get-BenchPeIdentity([string]$Path) {
                         if ($size -lt 24 -or $pos -lt $data.pos -or $pos + $size -gt $data.pos + $data.size -or
                             $rva -ne $data.rva + $pos - $data.pos -or
                             ($pos -lt $debugEnd -and $pos + $size -gt $debugPos) -or
-                            [BitConverter]::ToUInt32($bytes, [int]$pos) -ne 0x53445352) { return $null }
+                            [BitConverter]::ToUInt32($bytes, [int]$pos) -ne 0x53445352) { return (New-BenchPeUnavailable "unsupported-codeview-record") }
                         $pdbPathSize = [int]$size - 24
                         $endOfPath = [Array]::IndexOf($bytes, [byte]0, [int]$pos + 24, $pdbPathSize)
-                        if ($pdbPathSize -eq 0 -or $endOfPath -lt 0) { return $null }
+                        if ($pdbPathSize -eq 0 -or $endOfPath -lt 0) { return (New-BenchPeUnavailable "invalid-codeview-path") }
                         # Only the declared RSDS GUID/age and NUL-terminated PDB path.
                         [Array]::Clear($bytes, [int]$pos + 4, 20)
                         [Array]::Clear($bytes, [int]$pos + 24, $endOfPath - ([int]$pos + 24))
@@ -172,28 +208,78 @@ function Get-BenchPeIdentity([string]$Path) {
         }
         # The runner uses the same cwd, system DLLs, PATH and native runtime.
         # The EXE directories can differ, so verify their adjacent DLL sets.
+        $stage = "adjacent-dll-scan"
         $directory = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Path))
         $local = @(Get-ChildItem -LiteralPath $directory -Filter "*.dll" -File -Force | Sort-Object Name | ForEach-Object {
             if ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Unverifiable adjacent runtime DLL." }
             "$($_.Name.ToLowerInvariant()):$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash)"
         })
         $localHash = Get-BenchSha256 ([Text.Encoding]::UTF8.GetBytes(($local -join ";")))
-        return [PSCustomObject]@{ text = $textHash; runtime = (Get-BenchSha256 $bytes); localDlls = $localHash }
-    } catch { return $null }
+        $stage = "runtime-hash"
+        $identity = [PSCustomObject]@{ reason = ""; text = $textHash; runtime = (Get-BenchSha256 $bytes); localDlls = $localHash; regions = $null }
+        if ($Detailed) {
+            # These hashes explain differences only. The gate still depends on
+            # the entire normalized image and DLL set, never on selected regions.
+            try { $identity.regions = Get-BenchRegionDigests $bytes $opt $table $sections }
+            catch { $identity.regions = [ordered]@{ unavailable = "region-diagnostics-failed" } }
+        }
+        return $identity
+    } catch { return (New-BenchPeUnavailable "$stage-unavailable") }
 }
 
-function Test-BenchExecutableIdentity($Current, $Reference, [hashtable]$Fingerprints) {
+function New-BenchEvidence([string]$Verdict, [string]$Reason, $Pr, $Base, [string[]]$Differences = @()) {
+    return [PSCustomObject]@{ verdict = $Verdict; reason = $Reason; pr = $Pr; base = $Base; differences = @($Differences) }
+}
+
+function Get-BenchExecutableComparison($Current, $Reference, [hashtable]$Fingerprints, [switch]$Detailed) {
+    if ($null -eq $Current) { return (New-BenchEvidence "NOT_COMPARABLE" "missing-pr-manifest-entry" $null $null) }
+    if ($null -eq $Reference) { return (New-BenchEvidence "NOT_COMPARABLE" "missing-base-manifest-entry" $null $null) }
     $curCrate = [string](Get-BenchProperty $Current "crate")
     $curTarget = [string](Get-BenchProperty $Current "target")
     if (!$curCrate -or !$curTarget -or $curCrate -cne [string](Get-BenchProperty $Reference "crate") -or
-        $curTarget -cne [string](Get-BenchProperty $Reference "target")) { return $false }
+        $curTarget -cne [string](Get-BenchProperty $Reference "target")) {
+        return (New-BenchEvidence "NOT_COMPARABLE" "manifest-target-mismatch" $null $null)
+    }
     $left = [string](Get-BenchProperty $Current "exe")
     $right = [string](Get-BenchProperty $Reference "exe")
-    if (!$left -or !$right) { return $false }
+    if (!$left -or !$right) { return (New-BenchEvidence "NOT_COMPARABLE" "missing-manifest-executable-path" $null $null) }
+
+    $mode = if ($Detailed) { "detailed|" } else { "norm|" }
     foreach ($p in @($left, $right)) {
-        if (!$Fingerprints.ContainsKey($p)) { $Fingerprints[$p] = Get-BenchPeIdentity $p }
+        $key = "$mode$p"
+        if (!$Fingerprints.ContainsKey($key)) { $Fingerprints[$key] = Get-BenchPeIdentity $p -Detailed:$Detailed }
     }
-    $a = $Fingerprints[$left]
-    $b = $Fingerprints[$right]
-    return ($null -ne $a -and $null -ne $b -and $a.text -ceq $b.text -and $a.runtime -ceq $b.runtime -and $a.localDlls -ceq $b.localDlls)
+    $a = $Fingerprints["$mode$left"]
+    $b = $Fingerprints["$mode$right"]
+    if ($a.reason -or $b.reason) {
+        $reasons = @()
+        if ($a.reason) { $reasons += "pr:$($a.reason)" }
+        if ($b.reason) { $reasons += "base:$($b.reason)" }
+        return (New-BenchEvidence "NOT_COMPARABLE" ($reasons -join ",") $a $b)
+    }
+    if ($a.text -ceq $b.text -and $a.runtime -ceq $b.runtime -and $a.localDlls -ceq $b.localDlls) {
+        return (New-BenchEvidence "IDENTICAL" "" $a $b)
+    }
+
+    $changes = [System.Collections.Generic.HashSet[string]]::new()
+    if ($a.text -cne $b.text) { [void]$changes.Add(".text") }
+    if ($a.localDlls -cne $b.localDlls) { [void]$changes.Add("DLL") }
+    if ($a.runtime -cne $b.runtime) {
+        $regionChanged = $false
+        if ($Detailed -and $null -ne $a.regions -and $null -ne $b.regions) {
+            foreach ($k in @(@($a.regions.Keys) + @($b.regions.Keys) | Sort-Object -Unique)) {
+                if ($a.regions[$k] -cne $b.regions[$k]) {
+                    $label = if ($k -match '\Asection/\d+/(.*)\z') { $Matches[1] } else { $k }
+                    [void]$changes.Add($label)
+                    $regionChanged = $true
+                }
+            }
+        }
+        if (!$regionChanged) { [void]$changes.Add("other-normalized-image") }
+    }
+    return (New-BenchEvidence "DIFFERENT" "runtime-fingerprint-mismatch" $a $b @($changes | Sort-Object))
+}
+
+function Test-BenchExecutableIdentity($Current, $Reference, [hashtable]$Fingerprints) {
+    return (Get-BenchExecutableComparison $Current $Reference $Fingerprints).verdict -eq "IDENTICAL"
 }

@@ -8,16 +8,23 @@ param(
     [double]$MaxRegressionPct = 10.0,
     [string]$OutDir = "dist/bench-results",
     [string]$StageMainCacheDir = "",
+    [switch]$StageRecheckEvidence,
     [int]$RecheckRounds = 5
 )
 
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot "bench-baseline-parity.ps1")
+. (Join-Path $PSScriptRoot "bench-recheck-evidence.ps1")
 
 if ($RecheckRounds -lt 1) { $RecheckRounds = 1 }
 
 $repoRoot = (Get-Location).Path
+$stagePublicEvidence = !$IsMain -and $StageRecheckEvidence -and $env:GITHUB_ACTIONS -eq "true" -and
+    $env:RUNNER_ENVIRONMENT -eq "github-hosted" -and $env:GITHUB_EVENT_NAME -eq "pull_request" -and
+    $env:GITHUB_WORKSPACE -and $repoRoot -eq [IO.Path]::GetFullPath($env:GITHUB_WORKSPACE)
+$measuredPairs = $null
+if ($stagePublicEvidence) { $measuredPairs = [System.Collections.Generic.List[object]]::new() }
 $pkgArgList = @($PkgArgs -split '\s+' | Where-Object { $_ -ne '' })
 if ($pkgArgList.Count -eq 0) {
     throw "No package arguments supplied to run-bench-shard.ps1"
@@ -120,6 +127,26 @@ function Build-BenchManifest {
         [string]$TargetDirOverride = ""
     )
     $prevTarget = $env:CARGO_TARGET_DIR
+    # Shared Cargo CWD/config and effective overrides are diagnostic only.
+    # Do not include the deliberately different target or manifest path.
+    $flags = [ordered]@{}
+    foreach ($flag in @(Get-ChildItem Env: | Where-Object {
+        $_.Name -match '\A(?:RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS|RUSTC|RUSTC_WRAPPER|RUSTC_WORKSPACE_WRAPPER|CARGO_BUILD_TARGET|CARGO_TARGET_.*_(?:RUSTFLAGS|LINKER)|CARGO_PROFILE_.*)\z'
+    } | Sort-Object Name)) { $flags[$flag.Name.ToUpperInvariant()] = $flag.Value }
+    $config = [ordered]@{}
+    foreach ($file in @(".cargo/config", ".cargo/config.toml")) {
+        $path = Join-Path $repoRoot $file
+        if (Test-Path -LiteralPath $path -PathType Leaf) { $config[$file] = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash }
+    }
+    $recipe = [ordered]@{
+        toolchain = $env:RUSTUP_TOOLCHAIN
+        command   = @("bench", "--locked", "--bench", "*", "--no-run", "--message-format=json")
+        packages  = $CargoPkgArgs
+        profile   = Get-BenchProfileHash (Join-Path $WorkDir "Cargo.toml")
+        config    = $config
+        flags     = $flags
+    }
+    $recipeHash = Get-BenchSha256 ([Text.Encoding]::UTF8.GetBytes(($recipe | ConvertTo-Json -Compress -Depth 6)))
     # Cargo loads configuration from CWD. Point it at the exact baseline
     # manifest without taking a sibling worktree's Cargo flags/config.
     Push-Location $repoRoot
@@ -155,6 +182,13 @@ function Build-BenchManifest {
         $crateName = Get-CrateNameFromPackageId -PackageId ([string]$msg.package_id) -ManifestPath ([string]$msg.manifest_path)
         $targetName = [string]$msg.target.name
         $exePath = [string]$msg.executable
+        $build = [PSCustomObject]@{
+            targetCache = if ($TargetDirOverride) { "isolated-base" } else { "runner-workspace" }
+            recipeSha   = $recipeHash
+            cargoFresh  = Get-OptionalProperty $msg "fresh"
+            profile     = Get-OptionalProperty $msg "profile"
+            features    = @(Get-OptionalProperty $msg "features" | Sort-Object)
+        }
         $executables += [PSCustomObject]@{
             crate  = $crateName
             target = $targetName
@@ -171,6 +205,7 @@ function Build-BenchManifest {
                         crate  = $crateName
                         target = $targetName
                         exe    = $exePath
+                        build  = $build
                     }
                 }
             }
@@ -269,7 +304,9 @@ function Invoke-SymmetricRecheck {
         [hashtable]$BaseManifestMap,
         [string]$CriterionHome,
         [int]$Rounds,
-        [switch]$MainOnly
+        [switch]$MainOnly,
+        $CurrentBenchManifest = @{},
+        [System.Collections.Generic.List[object]]$MeasuredPairs
     )
     # Symmetric alternating interleaved median-of-N-pairs re-measurement:
     # Taking min-of-3 independently for base and PR is fooled by a single lucky fast base run
@@ -284,10 +321,13 @@ function Invoke-SymmetricRecheck {
         $benchDir = Get-BenchDir -CriterionHome $CriterionHome -RelName $relName
         $prExe = [string]$fb.exe
         $baseExe = ""
+        $baseEntry = $null
         if (-not $MainOnly -and $BaseManifestMap.ContainsKey($id)) {
-            $baseExe = [string]$BaseManifestMap[$id].exe
+            $baseEntry = $BaseManifestMap[$id]
+            $baseExe = [string]$baseEntry.exe
         } elseif (-not $MainOnly -and $BaseManifestMap.ContainsKey($relName)) {
-            $baseExe = [string]$BaseManifestMap[$relName].exe
+            $baseEntry = $BaseManifestMap[$relName]
+            $baseExe = [string]$baseEntry.exe
         }
         $hasBaseExe = (-not [string]::IsNullOrWhiteSpace($baseExe)) -and (Test-Path $baseExe)
         $hasPrExe = (-not [string]::IsNullOrWhiteSpace($prExe)) -and (Test-Path $prExe)
@@ -395,6 +435,14 @@ function Invoke-SymmetricRecheck {
             Write-Host "Paired median-of-$($pairedRounds.Count) for '$id': selected r$($chosen.round) ($([Math]::Round($chosenPct, 2))%) from [$pairSummary]"
             [void](Copy-BaselineDir -BenchDir $benchDir -FromBaseline $chosen.baseBaseline -ToBaseline "main")
             [void](Copy-BaselineDir -BenchDir $benchDir -FromBaseline $chosen.prBaseline -ToBaseline "pr")
+            if ($null -ne $MeasuredPairs -and $Rounds -ge 2 -and $pairedRounds.Count -eq $Rounds) {
+                $prEntry = $CurrentBenchManifest[$id]
+                if (!$prEntry) { $prEntry = $CurrentBenchManifest[$relName] }
+                # Record the actual launch paths; no hashing/copying during the timing.
+                $MeasuredPairs.Add([PSCustomObject]@{
+                    id = $id; prExe = $prExe; baseExe = $baseExe; prEntry = $prEntry; baseEntry = $baseEntry
+                })
+            }
         } elseif ($prOnlyRounds.Count -gt 0) {
             $sortedPr = @($prOnlyRounds | Sort-Object ns)
             $midIdx = [int][Math]::Floor($sortedPr.Count / 2)
@@ -428,6 +476,7 @@ $curManifest | ConvertTo-Json -Depth 5 | Set-Content -Path $curManifestPath -Enc
 
 $baseManifestMap = @{}
 $baseScratch = $null
+$baseTarget = ""
 
 try {
     $crateTimesSec = @{}
@@ -594,6 +643,7 @@ try {
 
         # Both main and PR ran on THIS runner in Attempt 1. If any bench breaches +10% or a CI ceiling
         # (outside slow-runner), run symmetric alternating interleaved median-of-N-pairs on ONLY breached benches.
+        $recheckedIds = @()
         $baseManifestPath = Join-Path $OutDir "main-manifest.json"
         [PSCustomObject]@{ benchmarks = $baseManifestMap } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $baseManifestPath -Encoding UTF8
         $failedPath = Join-Path $OutDir "failed.json"
@@ -612,6 +662,7 @@ try {
                     ReferenceManifestPath = $baseManifestPath
                     FailedOutPath = $failedPath
                     SuppressIdenticalCodeRegression = ($attempt -eq 2)
+                    RecheckedBenchIds = $recheckedIds
                 }
                 & (Join-Path $repoRoot "scripts/compare-benches.ps1") @comparison
                 break
@@ -621,7 +672,18 @@ try {
                     $failed = if (-not [string]::IsNullOrWhiteSpace($failedRaw)) { @($failedRaw | ConvertFrom-Json) } else { @() }
                     if ($failed.Count -gt 0) {
                         Write-Host "::warning::Shard $ShardId breach on $($failed.Count) bench(es) on same runner; running symmetric interleaved median-of-$RecheckRounds-pairs re-measurement..."
-                        Invoke-SymmetricRecheck -FailedEntries $failed -BaseManifestMap $baseManifestMap -CriterionHome $criterionDir -Rounds $RecheckRounds
+                        $recheck = @{
+                            FailedEntries = $failed
+                            BaseManifestMap = $baseManifestMap
+                            CriterionHome = $criterionDir
+                            Rounds = $RecheckRounds
+                            CurrentBenchManifest = $curManifest.benchmarks
+                            MeasuredPairs = $measuredPairs
+                        }
+                        Invoke-SymmetricRecheck @recheck
+                        $recheckedIds = @($failed | ForEach-Object {
+                            if ($_.relName) { [string]$_.relName } else { [string]$_.id }
+                        })
                         continue
                     }
                 }
@@ -630,6 +692,24 @@ try {
         }
     }
 } finally {
+    if ($stagePublicEvidence -and $measuredPairs.Count -gt 0) {
+        try {
+            # PR source must be inside the checked-out runner target; the base
+            # source must be inside the isolated target built by this shard.
+            $evidence = @{
+                RepoRoot = $repoRoot; ShardId = $ShardId; Pairs = @($measuredPairs.ToArray())
+                PrTarget = Join-Path $repoRoot "target"; BaseTarget = $baseTarget
+                PrCommit = $currentCommit; BaseCommit = $resolvedBase
+                PrLock = $currentLock; BaseLock = $baselineLock; Toolchain = $toolchain
+            }
+            $saved = Save-BenchRecheckEvidence @evidence
+            Write-Host "Public CI evidence staged: $($saved.pairs.Count) verified EXE pair(s)."
+        } catch {
+            # Never replace the original benchmark verdict, or publish a partial
+            # bundle. Do not print filesystem paths from an evidence exception.
+            Write-Host "::warning::Public CI benchmark evidence withheld by validation ($($_.Exception.GetType().Name))."
+        }
+    }
     if ($baseScratch -and (Test-Path -LiteralPath $baseScratch -PathType Container)) {
         $scratch = Get-Item -LiteralPath $baseScratch -Force
         if ($scratch.FullName -ne $baseScratch -or $scratch.Parent.FullName -ne (Split-Path -Parent $repoRoot) -or

@@ -15,6 +15,7 @@ param(
     [string]$ReferenceManifestPath = "",
     # The shard requests this only after the original remeasure opportunity.
     [switch]$SuppressIdenticalCodeRegression,
+    [string[]]$RecheckedBenchIds = @(),
     [string]$FailedOutPath = "",
     [switch]$NoStepSummary
 )
@@ -81,6 +82,24 @@ function Find-BenchmarkInManifest($Map, [string]$FullId, [string]$RelativeName) 
 $manifestMap = Read-BenchmarkManifestMap $ManifestPath
 $referenceMap = Read-BenchmarkManifestMap $ReferenceManifestPath
 $exeFingerprints = @{}
+$pendingDiagnostics = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+foreach ($benchId in $RecheckedBenchIds) {
+    if ($benchId) { [void]$pendingDiagnostics.Add($benchId) }
+}
+
+function Write-BenchRuntimeEvidence([string]$BenchId, $Evidence, $Current, $Reference) {
+    $record = [ordered]@{
+        benchmark   = $BenchId
+        verdict     = $Evidence.verdict
+        reason      = $Evidence.reason
+        pr          = $Evidence.pr
+        base        = $Evidence.base
+        differences = @($Evidence.differences)
+        prBuild     = Get-BenchProperty $Current "build"
+        baseBuild   = Get-BenchProperty $Reference "build"
+    }
+    Write-Host ("BENCH_RUNTIME_EQUIVALENCE " + ($record | ConvertTo-Json -Depth 8 -Compress))
+}
 
 $benchDirs = @(Get-ChildItem -Path $CriterionDir -Recurse -Filter "estimates.json" |
     Where-Object { $_.Directory.Name -eq $CurrentBaseline } |
@@ -124,6 +143,11 @@ foreach ($benchDir in $benchDirs) {
     $deltaPct = $null
     $statuses = @()
     $breached = $false
+    $detailed = $pendingDiagnostics.Remove($relName)
+    if (!$detailed) { $detailed = $pendingDiagnostics.Remove($fullId) }
+    $curExe = $null
+    $refExe = $null
+    $executionEvidence = $null
 
     if ($compareMode -and (Test-Path $refJsonPath)) {
         $refData = Get-Content -Raw $refJsonPath | ConvertFrom-Json
@@ -132,7 +156,8 @@ foreach ($benchDir in $benchDirs) {
             $deltaPct = (($curMedianNs - $baseMedianNs) / $baseMedianNs) * 100.0
             $curExe = Find-BenchmarkInManifest $manifestMap $fullId $relName
             $refExe = Find-BenchmarkInManifest $referenceMap $fullId $relName
-            $identical = Test-BenchExecutableIdentity $curExe $refExe $exeFingerprints
+            $executionEvidence = Get-BenchExecutableComparison $curExe $refExe $exeFingerprints -Detailed:$detailed
+            $identical = $executionEvidence.verdict -eq "IDENTICAL"
             if ($identical) { $statuses += "IDENTICAL_CODE" }
             if ($deltaPct -gt $MaxRegressionPct -and -not ($SuppressIdenticalCodeRegression -and $identical)) {
                 $statuses += "REGRESSION"
@@ -146,6 +171,14 @@ foreach ($benchDir in $benchDirs) {
     }
     elseif ($compareMode) {
         $statuses += "NO_BASELINE"
+    }
+
+    if ($detailed) {
+        if ($null -eq $executionEvidence) {
+            $reason = if ($null -eq $baseMedianNs) { "no-base-estimate" } else { "nonpositive-base-median" }
+            $executionEvidence = New-BenchEvidence "NOT_COMPARABLE" $reason $null $null
+        }
+        Write-BenchRuntimeEvidence $relName $executionEvidence $curExe $refExe
     }
 
     $ciMaxNs = $null
@@ -233,6 +266,10 @@ foreach ($benchDir in $benchDirs) {
         DeltaPct        = $deltaPct
         CiMaxNs         = $ciMaxNs
     }
+}
+
+foreach ($missingId in @($pendingDiagnostics | Sort-Object)) {
+    Write-BenchRuntimeEvidence $missingId (New-BenchEvidence "NOT_COMPARABLE" "current-estimate-missing-after-recheck" $null $null) $null $null
 }
 
 $mdLines = @(

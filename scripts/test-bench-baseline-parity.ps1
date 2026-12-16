@@ -14,6 +14,7 @@ if ([IO.Path]::GetDirectoryName($fixture) -ne $fixtureParent.TrimEnd('\', '/')) 
 $compare = Join-Path $PSScriptRoot "compare-benches.ps1"
 $helpers = Join-Path $PSScriptRoot "bench-baseline-parity.ps1"
 if (Test-Path -LiteralPath $helpers) { . $helpers }
+. (Join-Path $PSScriptRoot "bench-recheck-evidence.ps1")
 $hasReferenceManifest = (Get-Command $compare).Parameters.ContainsKey("ReferenceManifestPath")
 $hasSuppression = (Get-Command $compare).Parameters.ContainsKey("SuppressIdenticalCodeRegression")
 
@@ -54,7 +55,7 @@ function New-PeFixture([string]$Path, [byte]$Code = 0x90, [byte]$Data = 0x55, [b
     Set-U32 $b 0x1c4 0x400
     Set-U32 $b 0x1d4 0x40000040
     $b[0x200] = $Code
-    $b[0x480] = $Data
+    $b[0x500] = $Data
     $b[0x4a0] = $Import
     Set-U32 $b 0x404 $Stamp
     Set-U32 $b 0x40c 2
@@ -86,29 +87,63 @@ Copy-Item -LiteralPath $sameExe -Destination $dllExe
 $unknownExe = Join-Path $fixture "unparseable.exe"
 [IO.File]::WriteAllBytes($unknownExe, [byte[]]@(0x4d, 0x5a))
 
-function Assert-Compare([string]$Name, [string]$PrExe, [switch]$Suppress, [double]$Ceiling = 100.0, [bool]$ShouldFail, [string]$RequiredStatus, [string]$ForbiddenStatus = "", [switch]$NoBaseline) {
+function Assert-Compare([string]$Name, [string]$PrExe, [switch]$Suppress, [double]$Ceiling = 100.0, [bool]$ShouldFail, [string]$RequiredStatus, [string]$ForbiddenStatus = "", [switch]$NoBaseline, [string]$Evidence = "", [switch]$MissingReferenceEntry, [switch]$UnexpectedRecheckId, [switch]$GroupedMetric) {
     $case = Join-Path $fixture $Name
     $criterion = Join-Path $case "criterion"
+    $relName = if ($GroupedMetric) { "media_hot_paths/rgba_upload_prep_1080p" } else { "sample" }
+    $id = if ($GroupedMetric) { "media_hot_paths/rgba upload prep 1080p" } else { "sample" }
     $out = Join-Path $case "out"
     foreach ($side in @(@("main", 10.0), @("pr", 12.0))) {
         if ($NoBaseline -and $side[0] -eq "main") { continue }
-        $d = Join-Path $criterion "sample/$($side[0])"
+        $d = Join-Path $criterion "$relName/$($side[0])"
         New-Item -ItemType Directory -Force -Path $d | Out-Null
         @{median = @{point_estimate = [double]$side[1]}; mean = @{point_estimate = [double]$side[1]}} |
             ConvertTo-Json -Depth 3 | Set-Content -LiteralPath (Join-Path $d "estimates.json")
-        @{full_id = "sample"} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $d "benchmark.json")
+        @{full_id = $id} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $d "benchmark.json")
     }
     $mainManifest = Join-Path $case "main-manifest.json"
     $prManifest = Join-Path $case "pr-manifest.json"
-    @{benchmarks = @{sample = @{crate = "fixture"; target = "fixture"; exe = $mainExe}}} | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $mainManifest
-    @{benchmarks = @{sample = @{crate = "fixture"; target = "fixture"; exe = $PrExe}}} | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $prManifest
+    $buildBase = @{targetCache = "isolated-base"; cargoFresh = $false; recipeSha = 'B' * 64; features = @("fixture")}
+    $buildPr = @{targetCache = "runner-workspace"; cargoFresh = $true; recipeSha = 'B' * 64; features = @("fixture")}
+    $fixturesForMain = if ($MissingReferenceEntry) { @{} } else { @{$id = @{crate = "fixture"; target = "fixture"; exe = $mainExe; build = $buildBase}} }
+    @{benchmarks = $fixturesForMain} | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $mainManifest
+    @{benchmarks = @{$id = @{crate = "fixture"; target = "fixture"; exe = $PrExe; build = $buildPr}}} |
+        ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $prManifest
     $limits = Join-Path $case "ceilings.json"
     @{benchmarks = @{sample = @{ci_max_ns = $Ceiling; ci_median_ns = 10.0}}} | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $limits
     $argsMap = @{CriterionDir = $criterion; OutDir = $out; CeilingsPath = $limits; FailOnCeiling = $true; NoStepSummary = $true; ManifestPath = $prManifest; FailedOutPath = (Join-Path $case "failed.json")}
     if ($hasReferenceManifest) { $argsMap.ReferenceManifestPath = $mainManifest }
     if ($hasSuppression -and $Suppress) { $argsMap.SuppressIdenticalCodeRegression = $true }
     $failure = ""
-    try { & $compare @argsMap } catch { $failure = $_.Exception.Message }
+    if ($Evidence -and (Get-Command $compare).Parameters.ContainsKey("RecheckedBenchIds")) {
+        $argsMap.RecheckedBenchIds = @(if ($UnexpectedRecheckId) { "not-in-second-pass" } else { $relName })
+    }
+    if ($Evidence) {
+        $seen = [System.Collections.Generic.List[string]]::new()
+        try {
+            & $compare @argsMap 6>&1 | ForEach-Object { $seen.Add([string]$_); Write-Host $_ }
+        } catch { $failure = $_.Exception.Message }
+        $evidenceLines = @($seen | Where-Object { $_.StartsWith("BENCH_RUNTIME_EQUIVALENCE ") })
+        if ($evidenceLines.Count -ne 1) { throw "$Name lacks exactly one runtime diagnostic ($($evidenceLines.Count) found)." }
+        $record = $evidenceLines[0].Substring("BENCH_RUNTIME_EQUIVALENCE ".Length) | ConvertFrom-Json
+        if ($GroupedMetric -and ($record.benchmark -cne $relName -or !$record.prBuild.cargoFresh -or $record.baseBuild.cargoFresh -or
+            $record.prBuild.recipeSha -cne $record.baseBuild.recipeSha -or $record.baseBuild.features[0] -cne "fixture")) {
+            throw "$Name did not report the real grouped lookup and both artifact recipes."
+        }
+        if ($Evidence -eq "IDENTICAL") {
+            if ($record.verdict -ne $Evidence -or $record.pr.runtime -notmatch '^[0-9A-F]{64}$' -or
+                $record.pr.runtime -cne $record.base.runtime -or $record.differences.Count) { throw "$Name has incorrect matching fingerprints." }
+        } elseif ($Evidence -in @(".text", ".rdata", "import-directory", "DLL")) {
+            if ($record.verdict -ne "DIFFERENT" -or $record.differences -cnotcontains $Evidence -or
+                $record.pr.runtime -notmatch '^[0-9A-F]{64}$' -or $record.base.runtime -notmatch '^[0-9A-F]{64}$') {
+                throw "$Name does not attribute the runtime difference to $Evidence."
+            }
+        } elseif ($record.verdict -ne "NOT_COMPARABLE" -or $record.reason -cne $Evidence) {
+            throw "$Name has incorrect refusal reason '$($record.reason)'."
+        }
+    } else {
+        try { & $compare @argsMap } catch { $failure = $_.Exception.Message }
+    }
     $row = @(Get-Content -Raw -LiteralPath (Join-Path $out "results.json") | ConvertFrom-Json)[0]
     $statuses = @($row.Status -split '\+')
     if ([bool]$failure -ne $ShouldFail -or $statuses -notcontains $RequiredStatus -or ($ForbiddenStatus -and $statuses -contains $ForbiddenStatus)) {
@@ -141,6 +176,19 @@ Check "different_adjacent_dll_set_still_fails_relative_gate" { Assert-Compare "d
 Check "unparseable_executable_still_fails_relative_gate" { Assert-Compare "unparseable" $unknownExe -Suppress -ShouldFail $true -RequiredStatus REGRESSION -ForbiddenStatus IDENTICAL_CODE }
 Check "missing_baseline_never_gets_identity" { Assert-Compare "new-bench" $sameExe -NoBaseline -Suppress -ShouldFail $false -RequiredStatus NO_BASELINE -ForbiddenStatus IDENTICAL_CODE }
 Check "identical_runtime_still_fails_ceiling" { Assert-Compare "same-ceiling" $sameExe -Suppress -Ceiling 10.0 -ShouldFail $true -RequiredStatus OVER_CEILING -ForbiddenStatus REGRESSION }
+
+Check "recheck_telemetry_logs_normalized_equal_hashes" { Assert-Compare "report-same" $sameExe -Suppress -ShouldFail $false -RequiredStatus IDENTICAL_CODE -Evidence IDENTICAL }
+Check "recheck_telemetry_identifies_text_difference" { Assert-Compare "report-code" $codeExe -Suppress -ShouldFail $true -RequiredStatus REGRESSION -Evidence .text }
+Check "recheck_telemetry_identifies_rdata_difference" { Assert-Compare "report-data" $dataExe -Suppress -ShouldFail $true -RequiredStatus REGRESSION -Evidence .rdata }
+Check "recheck_telemetry_identifies_import_bytes" { Assert-Compare "report-import" $importExe -Suppress -ShouldFail $true -RequiredStatus REGRESSION -Evidence import-directory }
+Check "recheck_telemetry_identifies_adjacent_dll_set" { Assert-Compare "report-dll" $dllExe -Suppress -ShouldFail $true -RequiredStatus REGRESSION -Evidence DLL }
+Check "recheck_telemetry_explains_unsupported_pe" { Assert-Compare "report-invalid" $unknownExe -Suppress -ShouldFail $true -RequiredStatus REGRESSION -Evidence 'pr:invalid-dos-header' }
+Check "recheck_telemetry_explains_missing_manifest" { Assert-Compare "report-manifest" $sameExe -MissingReferenceEntry -Suppress -ShouldFail $true -RequiredStatus REGRESSION -Evidence 'missing-base-manifest-entry' }
+Check "recheck_telemetry_explains_missing_baseline" { Assert-Compare "report-no-baseline" $sameExe -NoBaseline -Suppress -ShouldFail $false -RequiredStatus NO_BASELINE -Evidence 'no-base-estimate' }
+Check "recheck_telemetry_preserves_grouped_id_and_build_provenance" {
+    Assert-Compare "report-grouped" $sameExe -GroupedMetric -Suppress -ShouldFail $false -RequiredStatus IDENTICAL_CODE -Evidence IDENTICAL
+}
+Check "recheck_telemetry_explains_missing_current_row" { Assert-Compare "report-no-current" $sameExe -UnexpectedRecheckId -Suppress -ShouldFail $false -RequiredStatus IDENTICAL_CODE -Evidence 'current-estimate-missing-after-recheck' }
 
 $commit = 'a' * 40
 $lock = 'b' * 40
@@ -230,7 +278,17 @@ function Assert-FreshFixture([bool]$ReturnArchive) {
         if (!$recheck) { throw "real recheck function missing" }
         . ([scriptblock]::Create($recheck.Extent.Text))
         $failure = [PSCustomObject]@{id = "test"; relName = "test"; exe = $sameExe}
-        Invoke-SymmetricRecheck -FailedEntries @($failure) -BaseManifestMap $result -CriterionHome $case -Rounds 5
+        $measured = [System.Collections.Generic.List[object]]::new()
+        $prManifest = @{test = @{exe = $sameExe; crate = "fixture"; target = "fixture"}}
+        $recheckArgs = @{
+            FailedEntries = @($failure); BaseManifestMap = $result; CriterionHome = $case; Rounds = 5
+            CurrentBenchManifest = $prManifest; MeasuredPairs = $measured
+        }
+        Invoke-SymmetricRecheck @recheckArgs
+        if ($measured.Count -ne 1 -or $measured[0].prExe -cne $sameExe -or $measured[0].baseExe -cne $freshExe -or
+            $measured[0].prEntry.exe -cne $sameExe -or $measured[0].baseEntry.exe -cne $freshExe) {
+            throw "The real recheck did not record only the exact matched executable paths."
+        }
         if (($script:fixtureRoundOrder -join " ") -cne "pr2 base2 base3 pr3 pr4 base4 base5 pr5" -or
             $script:fixtureMedians["main"] -ne 100 -or $script:fixtureMedians["pr"] -ne 105) {
             throw "The exact outputs did not reach a full alternating recheck with the expected paired median."
@@ -284,5 +342,92 @@ Check "merge_base_output_fails_closed" {
         if (!$rejected) { throw "accepted $($case.name) Git output" }
     }
 }
+function New-RecheckArtifactFixture([string]$Name) {
+    $case = Join-Path $fixture $Name
+    $prTarget = Join-Path $case "target"
+    $baseTarget = Join-Path $case "base/target"
+    New-Item -ItemType Directory -Force -Path $prTarget,$baseTarget | Out-Null
+    $p = Join-Path $prTarget "ci-pr.exe"
+    $b = Join-Path $baseTarget "ci-base.exe"
+    Copy-Item -LiteralPath $codeExe -Destination $p
+    Copy-Item -LiteralPath $mainExe -Destination $b
+    foreach($decoy in @("ci.pdb", "fixture.ass", "native.dll", "notes.txt")) {
+        Set-Content -LiteralPath (Join-Path $prTarget $decoy) -Value "never-stage-this"
+        Set-Content -LiteralPath (Join-Path $baseTarget $decoy) -Value "never-stage-this"
+    }
+    $prBuild = @{targetCache = "runner-workspace"; cargoFresh = $true; recipeSha = 'D' * 64; profile = @{opt_level = "3"}; features = @("fixture"); privateEnvironment = "never-stage-this"}
+    $baseBuild = @{targetCache = "isolated-base"; cargoFresh = $false; recipeSha = 'D' * 64; profile = @{opt_level = "3"}; features = @()}
+    $current = @{exe = $p; crate = "fixture"; target = "fixture"; build = $prBuild; sourcePath = $case}
+    $reference = @{exe = $b; crate = "fixture"; target = "fixture"; build = $baseBuild; sourcePath = $case}
+    return @{
+        RepoRoot = $case; ShardId = 3; PrTarget = $prTarget; BaseTarget = $baseTarget
+        PrCommit = 'c' * 40; BaseCommit = 'd' * 40; PrLock = 'e' * 40; BaseLock = 'e' * 40; Toolchain = "1.100.1-x86_64-pc-windows-msvc"
+        Pairs = @([PSCustomObject]@{id = "media/one"; prExe = $p; baseExe = $b; prEntry = $current; baseEntry = $reference})
+    }
+}
+
+Check "no_remeasure_has_no_artifact_or_stage_directory" {
+    $a = New-RecheckArtifactFixture "archive-empty"
+    $a.Pairs = @()
+    if ($null -ne (Save-BenchRecheckEvidence @a) -or (Test-Path -LiteralPath (Join-Path $a.RepoRoot "dist"))) {
+        throw "an empty remeasure tried to publish evidence"
+    }
+}
+Check "identical_pairs_dedup_to_only_two_exes_and_filtered_manifest" {
+    $a = New-RecheckArtifactFixture "archive-paired"
+    $one = $a.Pairs[0]
+    $a.Pairs += [PSCustomObject]@{id = "media/two"; prExe = $one.prExe; baseExe = $one.baseExe; prEntry = $one.prEntry; baseEntry = $one.baseEntry}
+    [void](Save-BenchRecheckEvidence @a)
+    $o = Join-Path $a.RepoRoot "dist/bench-recheck/shard-3"
+    $files = @(Get-ChildItem -LiteralPath $o -File -Recurse -Force)
+    if ($files.Count -ne 3 -or @($files | Where-Object Extension -eq ".exe").Count -ne 2) { throw "archive allowlist or dedup failed" }
+    $text = [IO.File]::ReadAllText((Join-Path $o "manifest.json"))
+    if ($text.Contains("never-stage-this") -or $text.Contains("sourcePath") -or $text.Contains("ci-pr.exe") -or
+        $text -match '[A-Za-z]:\\\\|\.pdb|fixture\.ass|native\.dll|notes\.txt') { throw "archive leaked input metadata" }
+    $receipt = $text | ConvertFrom-Json
+    if ($receipt.pairs.Count -ne 1 -or ($receipt.pairs[0].benchmarks -join "&") -cne "media/one&media/two" -or
+        $receipt.pr.commit -cne $a.PrCommit -or $receipt.base.commit -cne $a.BaseCommit -or
+        !$receipt.pairs[0].pr.build.cargoFresh -or $receipt.pairs[0].base.build.cargoFresh) { throw "wrong pair receipt" }
+    foreach($side in @(@($receipt.pairs[0].pr,$one.prExe),@($receipt.pairs[0].base,$one.baseExe))) {
+        if ((Get-FileHash -LiteralPath (Join-Path $o $side[0].file)).Hash -cne $side[0].sha256 -or
+            (Get-FileHash -LiteralPath $side[1]).Hash -cne $side[0].sha256) { throw "staged EXE differs from its measured side" }
+    }
+}
+Check "unmeasured_manifest_path_cannot_enter_public_artifact" {
+    $a = New-RecheckArtifactFixture "archive-path-mismatch"
+    $a.Pairs[0].prExe = $codeExe
+    $rejected = $false
+    try { [void](Save-BenchRecheckEvidence @a) } catch { if($_.Exception.Message -notmatch 'path does not match'){throw}; $rejected=$true }
+    if (!$rejected -or (Test-Path -LiteralPath (Join-Path $a.RepoRoot "dist"))) { throw "unmeasured path reached staging" }
+}
+Check "matching_manifest_but_outside_runner_targets_cannot_enter_archive" {
+    $a = New-RecheckArtifactFixture "archive-outside"
+    $a.Pairs[0].baseExe = $mainExe
+    $a.Pairs[0].baseEntry.exe = $mainExe
+    $rejected = $false
+    try { [void](Save-BenchRecheckEvidence @a) } catch { if($_.Exception.Message -notmatch "not produced in this shard's fresh target"){throw}; $rejected=$true }
+    if (!$rejected -or (Test-Path -LiteralPath (Join-Path $a.RepoRoot "dist"))) { throw "outside target reached staging" }
+}
+Check "failed_artifact_hash_does_not_publish_partial_files" {
+    $a = New-RecheckArtifactFixture "archive-invalid-hash"
+    function Get-FileHash([string]$LiteralPath,[string]$Algorithm) {
+        if ($LiteralPath -match '[/\\]pending-') { return @{Hash = '0' * 64} }
+        return Microsoft.PowerShell.Utility\Get-FileHash -LiteralPath $LiteralPath -Algorithm $Algorithm
+    }
+    $rejected = $false
+    try { [void](Save-BenchRecheckEvidence @a) } catch { if($_.Exception.Message -notmatch 'exact benchmark byte check failed'){throw}; $rejected=$true }
+    if (!$rejected -or (Test-Path -LiteralPath (Join-Path $a.RepoRoot "dist/bench-recheck/shard-3"))) { throw "failed bytes could be uploaded" }
+}
+Check "only_approved_hosted_pr_uploads_allowlist_even_when_bench_is_red" {
+    $workflow = [IO.File]::ReadAllText((Join-Path (Split-Path -Parent $PSScriptRoot) ".github/workflows/ci.yml"))
+    $step = [regex]::Match($workflow, '(?ms)^      - name: Upload public CI recheck EXE pairs .*?(?=^      - name: Upload shard )').Value
+    if ($step -notmatch 'always\(\).*pull_request\.number == 170.*runner\.environment == ''github-hosted''' -or
+        $step -notmatch 'if-no-files-found: ignore' -or $step -notmatch 'retention-days: 7' -or
+        @($step -split '\r?\n' | Where-Object { $_ -match '^\s+dist/' }).Count -ne 2 -or
+        $step -notmatch '/manifest\.json' -or $step -notmatch '/bin/\*\.exe') {
+        throw "missing no-artifact/red-bench behavior, PR scope, or artifact allowlist"
+    }
+}
+
 Write-Host "Synthetic fixtures: $fixture"
 if ($failures.Count) { throw "$($failures.Count) benchmark parity tests failed." }
