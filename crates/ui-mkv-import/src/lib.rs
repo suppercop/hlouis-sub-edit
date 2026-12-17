@@ -2531,4 +2531,82 @@ mod tests {
                 .is_disabled()
         );
     }
+
+    #[test]
+    fn disabled_reason_distinguishes_encrypted_track_from_unsupported_format_en_and_vi() {
+        let tracks = vec![
+            TrackInfo {
+                number: 1,
+                track_type: mkv_subs::TrackType::Subtitle,
+                codec_id: "S_TEXT/ASS".to_owned(),
+                subtitle_codec: SubtitleCodec::Ass,
+                language: Some("eng".to_owned()),
+                language_bcp47: None,
+                name: Some("Encrypted ASS".to_owned()),
+                is_default: true,
+                is_forced: false,
+                codec_private: None,
+                encodings: Vec::new(),
+            },
+            TrackInfo {
+                number: 2,
+                track_type: mkv_subs::TrackType::Subtitle,
+                codec_id: "S_TEXT/UTF8".to_owned(),
+                subtitle_codec: SubtitleCodec::Srt,
+                language: Some("vie".to_owned()),
+                language_bcp47: None,
+                name: Some("Plain SRT".to_owned()),
+                is_default: false,
+                is_forced: false,
+                codec_private: None,
+                encodings: Vec::new(),
+            },
+        ];
+        let mut picker = TrackPickerModel::from_tracks(&tracks);
+        picker.rows_mut()[0].selectable = false;
+        picker.rows_mut()[0].selected = false;
+        picker.rows_mut()[0].unselectable_reason =
+            Some("Encrypted Matroska track cannot be imported".to_owned());
+
+        for (locale, expected, forbidden) in [
+            (
+                Locale::En,
+                "Encrypted Matroska track cannot be imported",
+                "Unsupported subtitle format",
+            ),
+            (
+                Locale::Vi,
+                "Không thể nhập track Matroska đã mã hóa",
+                "Định dạng phụ đề này chưa được hỗ trợ",
+            ),
+        ] {
+            let state = Rc::new(RefCell::new(MkvImportDialogState::from_picker(
+                picker.clone(),
+            )));
+            let ui_state = Rc::clone(&state);
+            let cat = Catalog::for_locale(locale);
+            let fonts = ui_theme::build_font_definitions(&FontConfig::default());
+            let mut fonts_set = false;
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(820.0, 520.0))
+                .with_accessibility_check(false)
+                .build_ui(move |ui| {
+                    if !fonts_set {
+                        ui.ctx().set_fonts(fonts.clone());
+                        fonts_set = true;
+                    }
+                    let mut g = ui_state.borrow_mut();
+                    let _ = show_mkv_import_dialog(ui, &mut g, &cat);
+                });
+            harness.run();
+            assert!(
+                harness.query_by_label_contains(expected).is_some(),
+                "{locale:?}: expected encrypted track reason `{expected}`"
+            );
+            assert!(
+                harness.query_by_label_contains(forbidden).is_none(),
+                "{locale:?}: must not show misleading unsupported-format text `{forbidden}`"
+            );
+        }
+    }
 }

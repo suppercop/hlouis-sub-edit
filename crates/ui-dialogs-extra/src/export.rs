@@ -5601,4 +5601,217 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{\\k50}ha{\\k50}lo{\\k5
             assert_export_overwrite_locale_cycle(locale);
         }
     }
+
+    #[test]
+    fn export_dialog_enter_on_open_does_not_double_activate_checkbox_and_export() {
+        use egui::{Key, Vec2};
+        use egui_kittest::Harness;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let script = ScriptFile::new_default();
+        let cat = Catalog::for_locale(Locale::En);
+        let init_state = ExportDialogState::default();
+        assert!(!init_state.filters[0].enabled);
+
+        let shared = Rc::new(RefCell::new((
+            false,
+            init_state,
+            Vec::<ExportDialogAction>::new(),
+        )));
+        let ui_shared = Rc::clone(&shared);
+        let script_ui = script;
+        let cat_ui = cat;
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+        let mut fonts_set = false;
+        let mut h = Harness::builder()
+            .with_size(Vec2::new(620.0, 440.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !fonts_set {
+                    ui.ctx().set_fonts(fonts.clone());
+                    fonts_set = true;
+                }
+                let (open, st, acts) = &mut *ui_shared.borrow_mut();
+                if !*open {
+                    return;
+                }
+                let act = show_export_dialog_with_runners(
+                    ui,
+                    st,
+                    &script_ui,
+                    None,
+                    &cat_ui,
+                    ExportFilterRunners::default(),
+                );
+                if act != ExportDialogAction::None {
+                    acts.push(act);
+                }
+            });
+        // Advance cumulative_pass_nr > 1 before opening dialog (matches real app host).
+        h.run();
+        shared.borrow_mut().0 = true;
+        h.run();
+
+        // Pressing Enter immediately after opening (when Karaoke template checkbox holds focus)
+        // must NEVER both enable Karaoke template AND trigger export in the same keypress.
+        h.key_press(Key::Enter);
+        h.run();
+        let both_fired = shared.borrow().1.filters[0].enabled
+            && shared
+                .borrow()
+                .2
+                .contains(&ExportDialogAction::RequestSavePath);
+        assert!(
+            !both_fired,
+            "Enter on dialog open double-activated both Karaoke template checkbox and Export: filters={:?}, actions={:?}",
+            shared.borrow().1.filters,
+            shared.borrow().2
+        );
+        assert!(
+            !shared
+                .borrow()
+                .2
+                .contains(&ExportDialogAction::RequestSavePath),
+            "Enter while checkbox has focus must not launch Export simultaneously: {:?}",
+            shared.borrow().2
+        );
+
+        // When no non-text control is focused, pressing Enter submits export cleanly.
+        h.ctx.memory_mut(|m| {
+            if let Some(id) = m.focused() {
+                m.surrender_focus(id);
+            }
+        });
+        shared.borrow_mut().2.clear();
+        shared.borrow_mut().1.filters[0].enabled = false;
+        h.run();
+        h.key_press(Key::Enter);
+        h.run();
+        assert_eq!(
+            shared.borrow().2.last(),
+            Some(&ExportDialogAction::RequestSavePath)
+        );
+        assert!(!shared.borrow().1.filters[0].enabled);
+    }
+
+    fn status_shapes_have_color(
+        shapes: &[egui::epaint::ClippedShape],
+        needle: &str,
+        expected: Color32,
+    ) -> bool {
+        fn visit(shape: &Shape, needle: &str, expected: Color32) -> bool {
+            match shape {
+                Shape::Text(ts) => {
+                    ts.galley.text().contains(needle)
+                        && (ts.override_text_color == Some(expected)
+                            || ts
+                                .galley
+                                .job
+                                .sections
+                                .iter()
+                                .any(|sec| sec.format.color == expected))
+                }
+                Shape::Vec(v) => v.iter().any(|s| visit(s, needle, expected)),
+                _ => false,
+            }
+        }
+        shapes.iter().any(|cs| visit(&cs.shape, needle, expected))
+    }
+
+    #[test]
+    fn export_status_message_renders_errors_in_error_color_and_success_in_non_error_color() {
+        let mut script = ScriptFile::new_default();
+        script
+            .ensure_events_section_mut()
+            .push_event(AssEvent::dialogue(
+                AssTime::ZERO,
+                AssTime::from_cs(150),
+                "Line",
+            ));
+        let cat = Catalog::for_locale(Locale::En);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dest = dir.path().join("status_color.srt");
+
+        let mut err_state = ExportDialogState {
+            headless_no_rfd: true,
+            ..ExportDialogState::default()
+        };
+        err_state.filters[1].enabled = true; // TransformFramerate
+        err_state.options.framerate.enabled = true;
+        err_state.options.framerate.mode = FramerateTransformMode::VfrToCfr; // fails when timecodes = None
+        assert_eq!(
+            complete_export_to_path(
+                &mut err_state,
+                &script,
+                None,
+                &cat,
+                &mut ExportFilterRunners::default(),
+                dest.clone(),
+            ),
+            ExportDialogAction::None
+        );
+        let err_msg = err_state.status_message.clone().expect("error status");
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(
+            &ui_theme::FontConfig::default(),
+        ));
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(640.0, 480.0),
+            )),
+            ..Default::default()
+        };
+        let mut out_err = ctx.run_ui(raw.clone(), |ui| {
+            let _ = show_export_dialog_with_runners(
+                ui,
+                &mut err_state,
+                &script,
+                None,
+                &cat,
+                ExportFilterRunners::default(),
+            );
+        });
+        out_err.textures_delta.clear();
+        let err_fg = ctx.global_style().visuals.error_fg_color;
+        let snippet = err_msg.chars().take(10).collect::<String>();
+        assert!(
+            status_shapes_have_color(&out_err.shapes, &snippet, err_fg),
+            "expected inline export error `{err_msg}` to render in error_fg_color {err_fg:?}"
+        );
+
+        // Successful export status must NOT use error foreground color.
+        let mut ok_state = ExportDialogState {
+            headless_no_rfd: true,
+            ..ExportDialogState::default()
+        };
+        assert!(matches!(
+            complete_export_to_path(
+                &mut ok_state,
+                &script,
+                None,
+                &cat,
+                &mut ExportFilterRunners::default(),
+                dest,
+            ),
+            ExportDialogAction::Exported { lines: 1, .. }
+        ));
+        let mut out_ok = ctx.run_ui(raw, |ui| {
+            let _ = show_export_dialog_with_runners(
+                ui,
+                &mut ok_state,
+                &script,
+                None,
+                &cat,
+                ExportFilterRunners::default(),
+            );
+        });
+        out_ok.textures_delta.clear();
+        assert!(
+            !status_shapes_have_color(&out_ok.shapes, "Exported 1", err_fg),
+            "success export status must not use error_fg_color"
+        );
+    }
 }

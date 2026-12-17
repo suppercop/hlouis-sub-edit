@@ -1768,4 +1768,74 @@ mod tests {
             shared.borrow().0.log_lines
         );
     }
+
+    #[test]
+    fn fonts_check_log_well_reserves_bottom_padding_past_last_line() {
+        let script = ScriptFile::new_default();
+        let cat = Catalog::for_locale(Locale::En);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(
+            &ui_theme::FontConfig::default(),
+        ));
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(640.0, 560.0),
+            )),
+            ..Default::default()
+        };
+
+        // 7 log lines exceed 135 px height while staying in the <= 8 non-scrolling well branch.
+        let mut state = FontsCheckState {
+            log_lines: (0..7)
+                .map(|i| FontsLogLine {
+                    text: format!("Missing font: SampleFont{i} (Regular)"),
+                    is_error: true,
+                })
+                .collect(),
+            ..FontsCheckState::default()
+        };
+        state.bump_generation();
+
+        let mut well_rect = None;
+        let mut last_shapes = Vec::new();
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(raw.clone(), |ui| {
+                let _ = show_fonts_check(ui, &mut state, &script, None, &cat);
+            });
+            last_shapes = out.shapes.clone();
+            out.textures_delta.clear();
+        }
+        let well_fill = ctx.global_style().visuals.extreme_bg_color;
+        let mut max_text_bottom = f32::NEG_INFINITY;
+        for cs in &last_shapes {
+            if let Shape::Rect(r) = &cs.shape
+                && r.fill == well_fill
+                && r.rect.height() >= 130.0
+            {
+                well_rect = Some(r.rect);
+            }
+        }
+        let well = well_rect.expect("fonts collector log well rect");
+        for cs in &last_shapes {
+            if let Shape::Text(ts) = &cs.shape
+                && well.x_range().contains(ts.pos.x)
+                && well.y_range().contains(ts.pos.y)
+            {
+                let bottom = ts.pos.y + ts.galley.rect.max.y;
+                if bottom > max_text_bottom {
+                    max_text_bottom = bottom;
+                }
+            }
+        }
+        assert!(max_text_bottom.is_finite(), "expected painted log text");
+        let gap = well.max.y - max_text_bottom;
+        assert!(
+            gap >= 6.0,
+            "expected >= 6 px bottom padding below last log line (well bottom {}, text bottom {}, gap {})",
+            well.max.y,
+            max_text_bottom,
+            gap
+        );
+    }
 }

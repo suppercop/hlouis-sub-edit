@@ -224,3 +224,66 @@ fn zero_alloc_steady_frame_attachments() {
     );
     out_dpi.textures_delta.clear();
 }
+
+#[test]
+fn zero_alloc_steady_frame_fonts_check_populated_report() {
+    let mut script = ScriptFile::new_default();
+    let ev = script.ensure_events_section_mut();
+    for idx in 0..8_u32 {
+        ev.insert_event(
+            idx as usize,
+            AssEvent::dialogue(
+                AssTime::from_cs(idx * 100),
+                AssTime::from_cs((idx + 1) * 100),
+                format!(r"{{\fnMissingPerfFont{idx}}}Line {idx}"),
+            ),
+        );
+    }
+    let cat = Catalog::for_locale(Locale::En);
+    let mut state = FontsCheckState::default();
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(&FontConfig::default()));
+
+    let mut baseline_galleys = Vec::new();
+    for _ in 0..4 {
+        let mut out = ctx.run_ui(raw_input(), |ui| {
+            let _ = show_fonts_check(ui, &mut state, &script, Some(&StubProvider), &cat);
+        });
+        collect_galley_ptrs(&out.shapes, &mut baseline_galleys);
+        out.textures_delta.clear();
+    }
+    assert!(
+        state
+            .report
+            .as_ref()
+            .is_some_and(|r| r.missing_fonts.len() == 8),
+        "expected populated 8-font report"
+    );
+
+    let mut frame_galleys = Vec::new();
+    let mut total_dialog_allocs = 0usize;
+    let frames = 50usize;
+    for _ in 0..frames {
+        let mut out = ctx.run_ui(raw_input(), |ui| {
+            let before = allocs();
+            let _ = std::hint::black_box(show_fonts_check(
+                ui,
+                &mut state,
+                &script,
+                Some(&StubProvider),
+                &cat,
+            ));
+            let after = allocs();
+            total_dialog_allocs += after - before;
+        });
+        collect_galley_ptrs(&out.shapes, &mut frame_galleys);
+        assert_eq!(frame_galleys, baseline_galleys);
+        out.textures_delta.clear();
+    }
+
+    let per_frame = total_dialog_allocs / frames;
+    assert!(
+        per_frame <= 12,
+        "show_fonts_check with populated report allocated {per_frame}/frame ({total_dialog_allocs} over {frames} frames); expected <= 12"
+    );
+}
