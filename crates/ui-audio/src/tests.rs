@@ -7114,3 +7114,189 @@ fn w19_a05_oversize_gpu_view_activates_background_spectrum() {
         "the rightmost column must show the tone, not silence"
     );
 }
+
+fn w23_color32_to_rgba8(c: Color32) -> Rgba8 {
+    let [r, g, b, _] = c.to_srgba_unmultiplied();
+    Rgba8::rgb(r, g, b)
+}
+
+fn w23_render_snap_shapes(
+    ctx: &egui::Context,
+    pal: &theme::Palette,
+    cat: &Catalog,
+    markers: &TimelineMarkerIndex,
+    hint: SnapHint,
+) -> Vec<egui::epaint::Shape> {
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 220.0));
+    let mut state = AudioPanelState::new(30_000);
+    state.spectrum_mode = false;
+    state.viewport.ms_per_px = 10.0;
+    state.active_selection = TimeRangeMs {
+        start_ms: 500,
+        end_ms: 2_500,
+    };
+    state.dragging = Some(DragTarget::End);
+    state.active_snap_hint = Some(hint);
+    let mut out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ui| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
+                    let _ = show_audio_panel_with_snap(
+                        ui,
+                        &mut state,
+                        &SineProvider,
+                        markers,
+                        None,
+                        None,
+                        None,
+                        pal,
+                        1,
+                        cat,
+                    );
+                });
+        },
+    );
+    out.textures_delta.clear();
+    let mut shapes = Vec::new();
+    for cs in &out.shapes {
+        flatten(&cs.shape, &mut shapes);
+    }
+    shapes
+}
+
+#[test]
+fn w23_ui04_second_sub_markers_meet_contrast_all_themes() {
+    let mut all_specs = vec![ThemeSpec::Light, ThemeSpec::Dark, ThemeSpec::AquaSplash];
+    for base in [
+        theme::BaseTheme::Light,
+        theme::BaseTheme::Dark,
+        theme::BaseTheme::AquaSplash,
+    ] {
+        for strength in 0u8..=100 {
+            all_specs.push(ThemeSpec::EyeComfort { base, strength });
+        }
+    }
+    for spec in all_specs {
+        let pal = theme::palette(spec);
+        let sel_fill = role_color(ColorRole::SelectionFill, &pal);
+        let [sr, sg, sb, sa] = sel_fill.to_srgba_unmultiplied();
+        let blended_sel = blend_color(
+            rgba(pal.audio_bg),
+            Color32::from_rgb(sr, sg, sb),
+            f32::from(sa) / 255.0,
+        );
+        let sel_bg = w23_color32_to_rgba8(blended_sel);
+        for role in [ColorRole::SecondSubMarker, ColorRole::SecondSubHandle] {
+            let fg = w23_color32_to_rgba8(role_color(role, &pal));
+            let c_canvas = theme::contrast(pal.audio_bg, fg);
+            let c_sel = theme::contrast(sel_bg, fg);
+            assert!(
+                c_canvas >= 3.0,
+                "{role:?} contrast vs audio_bg < 3.0 on {spec:?}: {c_canvas:.2}"
+            );
+            assert!(
+                c_sel >= 3.0,
+                "{role:?} contrast vs SelectionFill < 3.0 on {spec:?}: {c_sel:.2}"
+            );
+        }
+    }
+}
+
+#[test]
+fn w23_ui04_kf_ln_snap_badge_meets_contrast_across_themes() {
+    let cat = Catalog::for_locale(Locale::En);
+    let markers = TimelineMarkerIndex::new(vec![1_000], vec![1_200]);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let render_specs = [
+        ThemeSpec::Light,
+        ThemeSpec::Dark,
+        ThemeSpec::AquaSplash,
+        ThemeSpec::EyeComfort {
+            base: theme::BaseTheme::Light,
+            strength: 0,
+        },
+        ThemeSpec::EyeComfort {
+            base: theme::BaseTheme::Light,
+            strength: 60,
+        },
+        ThemeSpec::EyeComfort {
+            base: theme::BaseTheme::Light,
+            strength: 98,
+        },
+        ThemeSpec::EyeComfort {
+            base: theme::BaseTheme::Dark,
+            strength: 60,
+        },
+        ThemeSpec::EyeComfort {
+            base: theme::BaseTheme::AquaSplash,
+            strength: 80,
+        },
+    ];
+
+    for spec in render_specs {
+        let pal = theme::palette(spec);
+        for (time_ms, is_keyframe, label) in [(1_000, true, "KF #0"), (1_200, false, "LN")] {
+            let shapes = w23_render_snap_shapes(
+                &ctx,
+                &pal,
+                &cat,
+                &markers,
+                SnapHint {
+                    time_ms,
+                    is_keyframe,
+                },
+            );
+            let (text_center, text_col) = shapes
+                .iter()
+                .find_map(|s| match s {
+                    egui::epaint::Shape::Text(t) if t.galley.text() == label => {
+                        let col = t
+                            .galley
+                            .job
+                            .sections
+                            .first()
+                            .map_or(t.fallback_color, |sec| sec.format.color);
+                        let center = Rect::from_min_size(t.pos, t.galley.size()).center();
+                        Some((center, col))
+                    }
+                    _ => None,
+                })
+                .expect("snap badge text shape");
+            let pill_fill = shapes
+                .iter()
+                .rev()
+                .find_map(|s| match s {
+                    egui::epaint::Shape::Rect(r)
+                        if r.fill != Color32::TRANSPARENT
+                            && r.fill.a() == 255
+                            && r.rect.contains(text_center) =>
+                    {
+                        Some(r.fill)
+                    }
+                    _ => None,
+                })
+                .expect("snap pill background rect");
+            let text_contrast = theme::contrast(
+                w23_color32_to_rgba8(pill_fill),
+                w23_color32_to_rgba8(text_col),
+            );
+            assert!(
+                text_contrast >= 4.5,
+                "{label} badge text contrast < 4.5 on {spec:?}: {text_contrast:.2}"
+            );
+            let line_contrast = theme::contrast(pal.audio_bg, w23_color32_to_rgba8(pill_fill));
+            assert!(
+                line_contrast >= 3.0,
+                "{label} snap line contrast vs audio_bg < 3.0 on {spec:?}: {line_contrast:.2}"
+            );
+        }
+    }
+}

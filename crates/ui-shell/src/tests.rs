@@ -8588,3 +8588,314 @@ fn w23_core01_toolbar_save_matches_file_menu_when_clean_and_dirty() {
             .any(|id| id == "subtitle/save")
     );
 }
+
+type RecentDirFilePair<'a> = (
+    &'a str,
+    Vec<file_menu_state::RecentMenuEntry>,
+    &'a std::path::PathBuf,
+    &'a std::path::PathBuf,
+);
+
+fn w23_assert_all_recent_lists_flag_dir_unavailable(pairs: &[RecentDirFilePair<'_>]) {
+    for (kind, entries, dir_path, file_path) in pairs {
+        let dir_entry = entries
+            .iter()
+            .find(|e| e.path == **dir_path)
+            .expect("directory entry present");
+        let file_entry = entries
+            .iter()
+            .find(|e| e.path == **file_path)
+            .expect("regular file entry present");
+        assert!(
+            !dir_entry.exists,
+            "{kind} directory entry must be marked unavailable (exists = false)"
+        );
+        assert!(
+            file_entry.exists,
+            "{kind} regular file entry must remain available (exists = true)"
+        );
+    }
+}
+
+#[test]
+fn w23_ui13_recent_directory_marked_unavailable_across_all_lists() {
+    let (mut shell, dir) = build_w8_w9_menu_test_shell();
+    let base = dir.path();
+    let sub_file = base.join("real_sub.ass");
+    let sub_dir = base.join("folder_sub.ass");
+    let vid_file = base.join("real_vid.mkv");
+    let vid_dir = base.join("folder_vid.mkv");
+    let tc_file = base.join("real_tc.txt");
+    let tc_dir = base.join("folder_tc.txt");
+    let kf_file = base.join("real_kf.txt");
+    let kf_dir = base.join("folder_kf.txt");
+    let aud_file = base.join("real_aud.wav");
+    let aud_dir = base.join("folder_aud.wav");
+
+    for f in [&sub_file, &vid_file, &tc_file, &kf_file, &aud_file] {
+        std::fs::write(f, b"fixture").expect("write fixture file");
+    }
+    for d in [&sub_dir, &vid_dir, &tc_dir, &kf_dir, &aud_dir] {
+        std::fs::create_dir_all(d).expect("create fixture directory");
+    }
+
+    shell.record_recent_file(sub_file.clone());
+    shell.record_recent_file(sub_dir.clone());
+    shell.record_recent_video(vid_file.clone());
+    shell.record_recent_video(vid_dir.clone());
+    shell.record_recent_timecodes(tc_file.clone());
+    shell.record_recent_timecodes(tc_dir.clone());
+    shell.record_recent_keyframes(kf_file.clone());
+    shell.record_recent_keyframes(kf_dir.clone());
+    shell.record_recent_audio(aud_file.clone());
+    shell.record_recent_audio(aud_dir.clone());
+
+    let pairs = [
+        (
+            "subtitle",
+            shell.file_menu.build_recent_entries(),
+            &sub_dir,
+            &sub_file,
+        ),
+        (
+            "video",
+            shell.file_menu.build_recent_video_entries(),
+            &vid_dir,
+            &vid_file,
+        ),
+        (
+            "timecodes",
+            shell.file_menu.build_recent_timecodes_entries(),
+            &tc_dir,
+            &tc_file,
+        ),
+        (
+            "keyframes",
+            shell.file_menu.build_recent_keyframes_entries(),
+            &kf_dir,
+            &kf_file,
+        ),
+        (
+            "audio",
+            shell.file_menu.build_recent_audio_entries(),
+            &aud_dir,
+            &aud_file,
+        ),
+    ];
+    w23_assert_all_recent_lists_flag_dir_unavailable(&pairs);
+    w23_assert_file_recent_dir_disabled_in_ui(shell);
+}
+
+fn w23_assert_file_recent_dir_disabled_in_ui(shell: AppShell) {
+    let commit = shell.doc.commit_id();
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .with_accessibility_check(false)
+        .build_ui_state(
+            |ui, shell: &mut AppShell| {
+                ui.ctx()
+                    .global_style_mut(|style| style.interaction.tooltip_delay = 0.0);
+                shell.show(ui, None, None, &ZeroClock);
+            },
+            shell,
+        );
+    h.run();
+    h.get_by_label("File").click();
+    h.run();
+    h.get_by_label("Recent").hover();
+    h.run();
+
+    let dir_row = "1. folder_sub.ass";
+    let hint = "Not available at the saved path. Use Open to choose the new location.";
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    let mut saw_hint = false;
+    loop {
+        h.get_by_role_and_label(egui::accesskit::Role::Button, dir_row)
+            .hover();
+        h.run_steps(6);
+        let galleys = ui_theme::galley_check::text_galleys(&h.output().shapes);
+        if galleys.iter().any(|g| g.job.text == hint) {
+            saw_hint = true;
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    assert!(
+        saw_hint,
+        "File -> Recent must disable directory entries and show the unavailable hint"
+    );
+
+    h.get_by_role_and_label(egui::accesskit::Role::Button, dir_row)
+        .click();
+    h.run();
+    let shell = h.state();
+    assert_eq!(shell.pending_commands, [] as [String; 0]);
+    assert_eq!(shell.doc.commit_id(), commit);
+}
+
+#[test]
+fn w23_ui03_shell_caches_invalidate_across_doc_replacement() {
+    let mut script_a = ScriptFile::new_default();
+    let sec_a = script_a.ensure_events_section_mut();
+    sec_a.push_event(AssEvent::dialogue(
+        AssTime::ZERO,
+        AssTime::from_cs(200),
+        "Wait..",
+    ));
+    let mut tpl = AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(100), r#"!retime("syl")!"#);
+    tpl.set_kind(ass_core::EventKind::Comment);
+    tpl.set_effect("template line");
+    sec_a.push_event(tpl);
+
+    let mut sec_script = ScriptFile::new_default();
+    sec_script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(200),
+            "Second Match Line",
+        ));
+    let sec_ctrl = second_sub::SecondSubController::from_script(
+        sec_script,
+        None,
+        second_sub::SecondSubFormat::Ass,
+    );
+
+    let mut shell = AppShell::new(script_a);
+    assert!(shell.has_karaoke_templates());
+    shell.doc.set_selection(Some(0), &[0]);
+    shell.execute_command("hlouis/clean_whitespace");
+
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .with_accessibility_check(false)
+        .build_ui_state(
+            |ui, state: &mut (AppShell, second_sub::SecondSubController)| {
+                state.0.show_with_providers_and_second_sub(
+                    ui,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(&mut state.1),
+                    &ZeroClock,
+                );
+            },
+            (shell, sec_ctrl),
+        );
+    h.run();
+    assert_eq!(
+        h.state()
+            .0
+            .dialogs
+            .hlouis_clean_preview
+            .as_ref()
+            .map(|p| p.changed_count),
+        Some(1)
+    );
+    assert!(h.state().0.second_sub_ui.panel_state.has_match());
+
+    let mut script_b = ScriptFile::new_default();
+    script_b
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::from_cs(1000),
+            AssTime::from_cs(1200),
+            "Clean line",
+        ));
+    let doc_b = document::DocumentController::new(script_b);
+    assert_eq!(doc_b.revision(), 0);
+    assert_eq!(doc_b.non_text_revision(), 0);
+
+    {
+        let s = &mut h.state_mut().0;
+        s.install_doc(doc_b);
+        assert!(
+            !s.has_karaoke_templates(),
+            "kara_tpl_cache must invalidate on doc replacement"
+        );
+        s.execute_command("hlouis/clean_whitespace");
+    }
+    h.run();
+
+    assert_eq!(
+        h.state()
+            .0
+            .dialogs
+            .hlouis_clean_preview
+            .as_ref()
+            .map(|p| p.changed_count),
+        Some(0),
+        "hlouis_clean_preview_key must invalidate across install_doc"
+    );
+    assert!(
+        !h.state().0.second_sub_ui.panel_state.has_match(),
+        "second_sub_ui.panel_state must clear across install_doc"
+    );
+}
+
+#[test]
+fn w23_ui03_karaoke_sync_cache_invalidates_across_doc_replacement() {
+    let mut s1 = ScriptFile::new_default();
+    s1.ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(100),
+            r"{\k50}Alpha{\k50}Beta",
+        ));
+    let mut shell = AppShell::new(s1);
+    shell.attach_audio(10_000, TimelineMarkerIndex::default());
+    shell.audio.karaoke_mode = true;
+    let audio = DummyAudio(10_000);
+    let ctx = egui::Context::default();
+    shell.theme.install_fonts(&ctx);
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+
+    let mut out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ui| {
+            shell.show_with_providers(ui, None, Some(&audio), None, None, &ZeroClock);
+        },
+    );
+    out.textures_delta.clear();
+    let kara = shell.karaoke.as_mut().expect("karaoke initialized");
+    kara.split_at(0, 1).expect("split syllable marks dirty");
+    assert!(
+        shell
+            .karaoke
+            .as_ref()
+            .is_some_and(ui_audio::KaraokeTimingController::is_dirty)
+    );
+
+    let mut s2 = ScriptFile::new_default();
+    s2.ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(100),
+            r"{\k50}Alpha{\k50}Beta",
+        ));
+    shell.install_doc(document::DocumentController::new(s2));
+    let mut out2 = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ui| {
+            shell.show_with_providers(ui, None, Some(&audio), None, None, &ZeroClock);
+        },
+    );
+    out2.textures_delta.clear();
+    assert!(
+        !shell
+            .karaoke
+            .as_ref()
+            .is_some_and(ui_audio::KaraokeTimingController::is_dirty),
+        "dirty karaoke state must not survive replacing the document with an identical line"
+    );
+}
