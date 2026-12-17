@@ -1235,6 +1235,13 @@ impl GridModel {
         })
     }
 
+    /// Returns `true` when `row` is the header of or inside an existing fold.
+    #[inline]
+    #[must_use]
+    pub fn has_fold_at(&self, row: usize) -> bool {
+        self.fold_target_at(row).is_some()
+    }
+
     /// Returns `Some((start, end))` for the outermost collapsed fold starting at `row`.
     /// Since `self.folds` is sorted by `(start, Reverse(end))`, the first collapsed match is
     /// guaranteed to enclose any nested collapsed sub-folds (`Opus #33`).
@@ -1381,28 +1388,59 @@ impl GridModel {
         Some(order)
     }
 
-    /// Creates a new collapsed fold spanning the selected rows (`min..=max`).
-    pub fn create_fold_from_selection(&mut self) -> bool {
-        let sel = self.selected_indices();
-        if sel.len() < 2 {
-            return false;
+    fn fold_span_from_selection(&self) -> Option<(usize, usize)> {
+        if self.selected_count < 2 {
+            return None;
         }
-        let start = sel[0];
-        let end = sel[sel.len() - 1];
+        let start = self.first_selected()?;
+        let end = self.last_selected()?;
         if start >= end || end >= self.row_count() {
-            return false;
+            return None;
         }
         for f in &self.folds {
             if f.start == start && f.end == end {
-                return false;
+                return None;
             }
             let disjoint = end < f.start || start > f.end;
             let inside = start >= f.start && end <= f.end;
             let contains = start <= f.start && end >= f.end;
             if !(disjoint || inside || contains) {
-                return false;
+                return None;
             }
         }
+        // Audit #12: refuse to span rows hidden by an active quick or line-class filter so
+        // hidden rows are never silently swallowed into a collapsed `[+N]` fold.
+        if let Some(mask) = &self.filter_mask
+            && mask.get(start..=end).is_none_or(|span| span.contains(&0))
+        {
+            return None;
+        }
+        if self.line_filter != LineFilter::All && self.line_class.len() == self.row_count() {
+            let classes = self.line_class.classes();
+            let lf = self.line_filter;
+            if classes[start..=end]
+                .iter()
+                .any(|cls| !cls.matches_filter(lf))
+            {
+                return None;
+            }
+        }
+        Some((start, end))
+    }
+
+    /// Returns `true` when the current selection can legally create a fold (at least 2 rows,
+    /// compatible with existing fold nesting, and no intermediate rows hidden by active filters).
+    #[inline]
+    #[must_use]
+    pub fn can_create_fold_from_selection(&self) -> bool {
+        self.fold_span_from_selection().is_some()
+    }
+
+    /// Creates a new collapsed fold spanning the selected rows (`min..=max`).
+    pub fn create_fold_from_selection(&mut self) -> bool {
+        let Some((start, end)) = self.fold_span_from_selection() else {
+            return false;
+        };
         let next_id = self
             .folds
             .iter()
@@ -2309,6 +2347,26 @@ impl GridModel {
         }
         None
     }
+
+    fn last_selected(&self) -> Option<usize> {
+        let n = self.row_count();
+        for (wi, &word_raw) in self.selected_bits.iter().enumerate().rev() {
+            let base = wi * 64;
+            if base >= n {
+                continue;
+            }
+            let rem = n - base;
+            let word = if rem < 64 {
+                word_raw & ((1u64 << rem) - 1)
+            } else {
+                word_raw
+            };
+            if word != 0 {
+                return Some(base + (63 - word.leading_zeros() as usize));
+            }
+        }
+        None
+    }
 }
 
 #[cfg(test)]
@@ -2980,5 +3038,46 @@ mod tests {
             ass_core::extradata::remapped_folds_preserving_order(&folds, &filtered_down);
         assert_eq!(filtered_remapped[0].start, 3);
         assert_eq!(filtered_remapped[0].end, 6);
+    }
+
+    #[test]
+    fn w24_12_create_fold_from_selection_refuses_line_filter_hidden_rows() {
+        let mut script = ScriptFile::new_default();
+        let sec = script.ensure_events_section_mut();
+        for i in 0..5u32 {
+            let mut ev = AssEvent::dialogue(
+                ass_core::AssTime::from_cs(i * 100),
+                ass_core::AssTime::from_cs(i * 100 + 80),
+                if i == 2 {
+                    r"{\k30}Ka{\kf40}ra".to_owned()
+                } else {
+                    format!(r"{{\fad(0,200)}}Dial {i}")
+                },
+            );
+            if i == 2 {
+                ev.set_style("OP-Romaji".to_owned());
+            }
+            sec.push_event(ev);
+        }
+
+        let mut model = GridModel::new();
+        model.load_script(&script);
+        model.set_line_filter(LineFilter::Dialogue);
+        model.click(1);
+        model.shift_click(3);
+        assert_eq!(model.selected_indices(), vec![1, 3]);
+
+        assert!(
+            !model.create_fold_from_selection(),
+            "must refuse folding across row 2 hidden by LineFilter::Dialogue"
+        );
+        assert_eq!(model.folds(), []);
+
+        // Clear line filter: now 1..=3 is contiguous and folds cleanly.
+        model.set_line_filter(LineFilter::All);
+        model.click(1);
+        model.shift_click(3);
+        assert!(model.create_fold_from_selection());
+        assert_eq!(model.folds().len(), 1);
     }
 }

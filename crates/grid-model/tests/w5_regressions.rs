@@ -204,3 +204,49 @@ fn equivalence_single_selected_click_fast_path_all_transitions() {
     assert_eq!(m.selected_indices(), vec![42]);
     assert_eq!(m.selected_count(), 1);
 }
+
+#[test]
+fn w24_12_create_fold_from_selection_refuses_hidden_filtered_rows() {
+    let rows: Vec<RowTiming> = (0..6u32)
+        .map(|i| RowTiming {
+            start_cs: i * 100,
+            end_cs: i * 100 + 80,
+            is_comment: false,
+        })
+        .collect();
+    let mut m = GridModel::new();
+    m.load_rows(&rows);
+    // Quick filter hides row 2 (between selected visible rows 1 and 4).
+    m.set_filter_mask(Some(vec![1, 1, 0, 1, 1, 1]));
+    m.click(1);
+    m.shift_click(4);
+    assert_eq!(m.selected_indices(), vec![1, 3, 4]);
+
+    // Must refuse to create a fold across hidden row 2 (Audit #12).
+    assert!(
+        !m.create_fold_from_selection(),
+        "must not fold over row 2 hidden by quick filter"
+    );
+    assert_eq!(
+        m.folds(),
+        [],
+        "no fold should be created when intermediate rows are filtered out"
+    );
+
+    // Selecting only contiguous visible rows (3..=4) IS allowed under filter.
+    m.click(3);
+    m.shift_click(4);
+    assert!(
+        m.create_fold_from_selection(),
+        "contiguous visible selection 3..=4 must still fold cleanly"
+    );
+    assert_eq!(
+        m.folds(),
+        &[FoldRange {
+            id: 0,
+            start: 3,
+            end: 4,
+            collapsed: true,
+        }]
+    );
+}

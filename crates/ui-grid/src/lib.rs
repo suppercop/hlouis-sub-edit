@@ -562,6 +562,42 @@ struct CachedFoldTriMesh {
     mesh: Arc<egui::Mesh>,
 }
 
+/// Host-extensible shortcut labels displayed in the subtitle grid right-click context menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GridContextShortcuts {
+    /// Shortcut hint for `Duplicate Lines` (default `"Ctrl+D"`).
+    pub duplicate: String,
+    /// Shortcut hint for `Split lines before current frame` (default `""` to avoid `Ctrl+D` collision).
+    pub split_before: String,
+    /// Shortcut hint for `Split lines after current frame` (default `""`).
+    pub split_after: String,
+    /// Shortcut hint for `Cut Lines` (default `"Ctrl+X"`).
+    pub cut: String,
+    /// Shortcut hint for `Copy Lines` (default `"Ctrl+C"`).
+    pub copy: String,
+    /// Shortcut hint for `Paste Lines` (default `"Ctrl+V"`).
+    pub paste: String,
+    /// Shortcut hint for `Paste Lines Over...` (default `"Ctrl+Shift+V"`).
+    pub paste_over: String,
+    /// Shortcut hint for `Delete Lines` (default `"Ctrl+Delete"`).
+    pub delete: String,
+}
+
+impl Default for GridContextShortcuts {
+    fn default() -> Self {
+        Self {
+            duplicate: "Ctrl+D".to_owned(),
+            split_before: String::new(),
+            split_after: String::new(),
+            cut: "Ctrl+X".to_owned(),
+            copy: "Ctrl+C".to_owned(),
+            paste: "Ctrl+V".to_owned(),
+            paste_over: "Ctrl+Shift+V".to_owned(),
+            delete: "Ctrl+Delete".to_owned(),
+        }
+    }
+}
+
 /// Persistent UI state + reusable scratch buffers for the virtualised subtitle grid.
 #[derive(Debug, Clone)]
 #[allow(clippy::struct_excessive_bools)]
@@ -615,6 +651,12 @@ pub struct SubtitleGridState {
     pub has_audio: bool,
     /// Whether the grid is targeting `SecondSub` (gates main-only context commands).
     pub is_second_sub: bool,
+    /// Optional host-supplied clipboard availability (`None` defaults to enabled for standalone callers).
+    pub has_clipboard: Option<bool>,
+    /// Shortcut labels rendered on right-click context menu rows (host-customizable).
+    pub ctx_shortcuts: GridContextShortcuts,
+    /// Synchronized horizontal scroll offset (logical px) shared between header and body rows.
+    pub scroll_x: f32,
     /// Spell-check underlines (byte ranges relative to each row's display text).
     pub spell: GridSpell,
     pub filter: GridFilter,
@@ -750,6 +792,9 @@ impl Default for SubtitleGridState {
             has_video: false,
             has_audio: false,
             is_second_sub: false,
+            has_clipboard: None,
+            ctx_shortcuts: GridContextShortcuts::default(),
+            scroll_x: 0.0,
             filter: GridFilter::default(),
             spell: GridSpell {
                 enabled: true,
