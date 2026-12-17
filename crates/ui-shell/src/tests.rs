@@ -2076,66 +2076,14 @@ fn w9_p3_audio_view_help_menus_and_vi_parity() {
     assert!(harness.query_by_label("Tác vụ phụ đề thứ hai").is_some());
 }
 
-#[test]
-fn p0_regressions_split_video_open_video_and_modals() {
-    // 1. P0-4: edit/line/split/video splits at video frame in standalone & forwards when hosted.
-    let mut script = ScriptFile::new_default();
-    script
-        .ensure_events_section_mut()
-        .push_event(AssEvent::dialogue(
-            AssTime::from_cs(0),
-            AssTime::from_cs(400),
-            "Split me smoothly".to_owned(),
-        ));
-    let mut shell = AppShell::new(script);
-    let tc = keyframes::Timecodes::from_cfr(25, 1).expect("cfr25");
-    shell.attach_video(tc, 250, vec![0, 50], 640, 360);
-    if let Some(ref mut pb) = shell.playback {
-        pb.seek_frame(50); // frame 50 @ 25fps => start midpoint 1.98s
-    }
-    shell.execute_command("edit/line/split/video");
-    let evs: Vec<_> = shell.doc.script().events().collect();
-    assert_eq!(evs.len(), 2);
-    assert_eq!(evs[0].start().as_cs(), 0);
-    assert_eq!(evs[0].end().as_cs(), 198);
-    assert_eq!(evs[1].start().as_cs(), 198);
-    assert_eq!(evs[1].end().as_cs(), 400);
-
-    shell.hosted_by_app_core = true;
-    shell.pending_commands.clear();
-    shell.execute_command("edit/line/split/video");
-    assert!(
-        shell
-            .pending_commands
-            .contains(&"edit/line/split/video".to_owned())
-    );
-
-    // The hosted File Video command scans first; only a known replacement can prompt.
-    shell.pending_commands.clear();
-    while shell.doc.can_undo() {
-        let _ = shell.doc.undo();
-    }
-    assert!(!shell.doc.is_dirty());
-    shell.execute_command("subtitle/open/video");
-    assert_eq!(
-        shell.pending_commands,
-        vec!["subtitle/open/video".to_owned()]
-    );
-    assert_eq!(shell.dialogs.open, None);
-
-    shell.pending_commands.clear();
-    shell.file_menu.second_sub_dirty = true;
-    shell.execute_command("subtitle/open/video");
-    assert_eq!(shell.pending_commands, vec!["subtitle/open/video".to_owned()]);
-    assert_eq!(shell.dialogs.open, None);
-    shell.pending_commands.clear();
-
+fn assert_esc_cancels_prompt_and_preferences(shell: &mut AppShell) {
     // 3. P0-6: Esc on UnsavedChangesPrompt clears pending_unsaved_action; Esc on Preferences rolls back.
-    shell.file_menu.pending_unsaved_action =
-        Some(crate::file_menu_state::UnsavedPendingAction::ApplyMkvReplacement {
+    shell.file_menu.pending_unsaved_action = Some(
+        crate::file_menu_state::UnsavedPendingAction::ApplyMkvReplacement {
             main: false,
             second: true,
-        });
+        },
+    );
     shell.dialogs.open = Some(ui_dialogs::ActiveDialog::UnsavedChangesPrompt);
     let ctx = egui::Context::default();
     ctx.set_fonts(ui_theme::build_font_definitions(
@@ -2188,6 +2136,66 @@ fn p0_regressions_split_video_open_video_and_modals() {
     out.textures_delta.clear();
     assert_eq!(shell.dialogs.open, None);
     assert_eq!(shell.settings.general.undo_levels, base_undo);
+}
+
+#[test]
+fn p0_regressions_split_video_open_video_and_modals() {
+    // 1. P0-4: edit/line/split/video splits at video frame in standalone & forwards when hosted.
+    let mut script = ScriptFile::new_default();
+    script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::from_cs(0),
+            AssTime::from_cs(400),
+            "Split me smoothly".to_owned(),
+        ));
+    let mut shell = AppShell::new(script);
+    let tc = keyframes::Timecodes::from_cfr(25, 1).expect("cfr25");
+    shell.attach_video(tc, 250, vec![0, 50], 640, 360);
+    if let Some(ref mut pb) = shell.playback {
+        pb.seek_frame(50); // frame 50 @ 25fps => start midpoint 1.98s
+    }
+    shell.execute_command("edit/line/split/video");
+    let evs: Vec<_> = shell.doc.script().events().collect();
+    assert_eq!(evs.len(), 2);
+    assert_eq!(evs[0].start().as_cs(), 0);
+    assert_eq!(evs[0].end().as_cs(), 198);
+    assert_eq!(evs[1].start().as_cs(), 198);
+    assert_eq!(evs[1].end().as_cs(), 400);
+
+    shell.hosted_by_app_core = true;
+    shell.pending_commands.clear();
+    shell.execute_command("edit/line/split/video");
+    assert!(
+        shell
+            .pending_commands
+            .contains(&"edit/line/split/video".to_owned())
+    );
+
+    // The hosted File Video command scans first; only a known replacement can prompt.
+    shell.pending_commands.clear();
+    while shell.doc.can_undo() {
+        let _ = shell.doc.undo();
+    }
+    assert!(!shell.doc.is_dirty());
+    shell.execute_command("subtitle/open/video");
+    assert_eq!(
+        shell.pending_commands,
+        vec!["subtitle/open/video".to_owned()]
+    );
+    assert_eq!(shell.dialogs.open, None);
+
+    shell.pending_commands.clear();
+    shell.file_menu.second_sub_dirty = true;
+    shell.execute_command("subtitle/open/video");
+    assert_eq!(
+        shell.pending_commands,
+        vec!["subtitle/open/video".to_owned()]
+    );
+    assert_eq!(shell.dialogs.open, None);
+    shell.pending_commands.clear();
+
+    assert_esc_cancels_prompt_and_preferences(&mut shell);
 }
 
 #[test]

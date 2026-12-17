@@ -777,10 +777,12 @@ fn install_mkv_primary(
             app.on_main_mkv_history_side_changed();
             app.shell.grid.filter.clear();
             app.shell.grid.model.clear_filter();
-            app.shell.install_doc(DocumentController::new(primary_script));
+            app.shell
+                .install_doc(DocumentController::new(primary_script));
         } else {
             app.clear_second_subtitle_state();
-            app.shell.install_doc(DocumentController::new(primary_script));
+            app.shell
+                .install_doc(DocumentController::new(primary_script));
             app.on_new_subtitle_doc_loaded();
         }
         app.transport.invalidate();
@@ -1000,6 +1002,52 @@ fn poll_preview_job(app: &mut EditorApp) {
     }
 }
 
+fn notify_mkv_import_cancelled(app: &mut EditorApp) {
+    let msg = app
+        .shell
+        .catalog
+        .get("status-mkv-import-cancelled")
+        .unwrap_or("MKV import cancelled")
+        .to_owned();
+    app.notify_status(msg);
+}
+
+fn handle_mkv_import_result(
+    app: &mut EditorApp,
+    path: PathBuf,
+    record_recent: bool,
+    merge_is_edit: bool,
+    from_video: bool,
+    res: Result<(ImportOutput, Vec<String>), ImportError>,
+) {
+    match res {
+        Ok((out, warnings)) => {
+            let result = if from_video {
+                apply_file_video_output(app, path, out, warnings, merge_is_edit)
+            } else {
+                apply_mkv_selection_output(app, &path, out, &warnings, record_recent, merge_is_edit)
+                    .map(|_| ())
+            };
+            if let Err(err) = result {
+                app.notify_error(format!("mkv/import: {err}"));
+            }
+            app.transport.invalidate();
+        }
+        Err(ref err) if is_import_cancelled(err) => notify_mkv_import_cancelled(app),
+        Err(err) => {
+            app.shell.mkv_dialog.record_import_result_with_warnings(
+                Err(&err),
+                &[],
+                &app.shell.catalog,
+            );
+            app.shell.dialogs.open = Some(ActiveDialog::MkvImport);
+            app.last_open_dialog = app.shell.dialogs.open;
+            let message = ui_mkv_import::import_error_message(&err, &app.shell.catalog);
+            app.notify_error(format!("mkv/import: {message}"));
+        }
+    }
+}
+
 fn poll_import_job(app: &mut EditorApp) {
     let Some(ref job) = app.transport.mkv_import_job else {
         return;
@@ -1021,13 +1069,7 @@ fn poll_import_job(app: &mut EditorApp) {
             retire_handle(app, cancelled_job.handle.take());
         }
         app.shell.mkv_dialog.in_progress = false;
-        let msg = app
-            .shell
-            .catalog
-            .get("status-mkv-import-cancelled")
-            .unwrap_or("MKV import cancelled")
-            .to_owned();
-        app.notify_status(msg);
+        notify_mkv_import_cancelled(app);
         return;
     }
     app.shell.mkv_dialog.progress =
@@ -1047,56 +1089,10 @@ fn poll_import_job(app: &mut EditorApp) {
             if app.shell.mkv_dialog.cancel_flag.load(Ordering::Relaxed)
                 || app.shell.dialogs.open != Some(ActiveDialog::MkvImport)
             {
-                let msg = app
-                    .shell
-                    .catalog
-                    .get("status-mkv-import-cancelled")
-                    .unwrap_or("MKV import cancelled")
-                    .to_owned();
-                app.notify_status(msg);
+                notify_mkv_import_cancelled(app);
                 return;
             }
-            match res {
-                Ok((out, warnings)) => {
-                    let result = if from_video {
-                        apply_file_video_output(app, path, out, warnings, merge_is_edit)
-                    } else {
-                        apply_mkv_selection_output(
-                            app,
-                            &path,
-                            out,
-                            &warnings,
-                            record_recent,
-                            merge_is_edit,
-                        )
-                        .map(|_| ())
-                    };
-                    if let Err(err) = result {
-                        app.notify_error(format!("mkv/import: {err}"));
-                    }
-                    app.transport.invalidate();
-                }
-                Err(ref err) if is_import_cancelled(err) => {
-                    let msg = app
-                        .shell
-                        .catalog
-                        .get("status-mkv-import-cancelled")
-                        .unwrap_or("MKV import cancelled")
-                        .to_owned();
-                    app.notify_status(msg);
-                }
-                Err(err) => {
-                    app.shell.mkv_dialog.record_import_result_with_warnings(
-                        Err(&err),
-                        &[],
-                        &app.shell.catalog,
-                    );
-                    app.shell.dialogs.open = Some(ActiveDialog::MkvImport);
-                    app.last_open_dialog = app.shell.dialogs.open;
-                    let message = ui_mkv_import::import_error_message(&err, &app.shell.catalog);
-                    app.notify_error(format!("mkv/import: {message}"));
-                }
-            }
+            handle_mkv_import_result(app, path, record_recent, merge_is_edit, from_video, res);
         }
         Err(TryRecvError::Empty) => {}
         Err(TryRecvError::Disconnected) => {
