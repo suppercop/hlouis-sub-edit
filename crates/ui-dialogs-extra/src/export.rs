@@ -3672,6 +3672,7 @@ pub fn show_export_dialog_with_runners(
 mod tests {
     use super::*;
     use ass_core::{AssEvent, AssTime};
+    use egui_kittest::kittest::NodeT as _;
     use std::fs;
 
     #[test]
@@ -5377,5 +5378,217 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{\\k50}ha{\\k50}lo{\\k5
         assert_eq!(labels[0], "Tất cả định dạng được hỗ trợ");
         assert!(labels.iter().any(|l| l.contains("Văn bản thuần (*.txt)")));
         assert!(labels.iter().any(|l| l.contains("SubRip (*.srt)")));
+    }
+
+    #[cfg(windows)]
+    fn reseed_overwrite_prompt(
+        picker: &PathOnlyPicker,
+        state: &mut ExportDialogState,
+        script: &ScriptFile,
+        cat: &Catalog,
+        runners: &mut ExportFilterRunners<'_>,
+    ) {
+        assert_eq!(
+            pick_export_path(picker, state, script, None, cat, runners, &[]),
+            ExportDialogAction::None
+        );
+        assert!(state.pending_overwrite.is_some());
+    }
+
+    #[cfg(windows)]
+    struct OverwriteCase<'a> {
+        picker: &'a PathOnlyPicker,
+        script: &'a ScriptFile,
+        cat: &'a Catalog,
+        path: &'a Path,
+        close_lbl: &'a str,
+        cancel_lbl: &'a str,
+    }
+
+    #[cfg(windows)]
+    fn assert_overwrite_cancel_paths(
+        case: &OverwriteCase<'_>,
+        shared: &std::rc::Rc<std::cell::RefCell<(ExportDialogState, Vec<ExportDialogAction>)>>,
+        h: &mut egui_kittest::Harness<'_>,
+        runners: &mut ExportFilterRunners<'_>,
+    ) {
+        use egui::Key;
+        use egui_kittest::kittest::Queryable as _;
+
+        // Stray Enter must NOT accidentally confirm destructive overwrite.
+        h.key_press(Key::Enter);
+        h.run();
+        assert!(shared.borrow().0.pending_overwrite.is_some());
+        assert_eq!(
+            fs::read(case.path).expect("read after Enter"),
+            b"keep original"
+        );
+
+        // Escape cancels overwrite cleanly.
+        h.key_press(Key::Escape);
+        h.run();
+        assert!(shared.borrow().0.pending_overwrite.is_none());
+        assert_eq!(
+            fs::read(case.path).expect("read after Escape"),
+            b"keep original"
+        );
+
+        // Re-seed overwrite prompt and test title-bar Close (`X`).
+        reseed_overwrite_prompt(
+            case.picker,
+            &mut shared.borrow_mut().0,
+            case.script,
+            case.cat,
+            runners,
+        );
+        h.run();
+        h.get_by_label(case.close_lbl).click();
+        h.run();
+        assert!(shared.borrow().0.pending_overwrite.is_none());
+        assert_eq!(
+            fs::read(case.path).expect("read after Close X"),
+            b"keep original"
+        );
+
+        // Re-seed and test footer Cancel button.
+        reseed_overwrite_prompt(
+            case.picker,
+            &mut shared.borrow_mut().0,
+            case.script,
+            case.cat,
+            runners,
+        );
+        h.run();
+        let cancel_btn = h
+            .query_all_by_label(case.cancel_lbl)
+            .find(|node| !node.accesskit_node().is_disabled())
+            .expect("enabled overwrite Cancel button");
+        cancel_btn.click();
+        h.run();
+        assert!(shared.borrow().0.pending_overwrite.is_none());
+        assert_eq!(
+            fs::read(case.path).expect("read after Cancel"),
+            b"keep original"
+        );
+    }
+
+    #[cfg(windows)]
+    fn assert_export_overwrite_locale_cycle(locale: Locale) {
+        use egui::Vec2;
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable as _;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let dir = tempfile::tempdir().expect("overwrite modal fixture");
+        let path = dir.path().join("existing.ass");
+        fs::write(&path, b"keep original").expect("seed existing file");
+
+        let picker = PathOnlyPicker(path.clone());
+        let cat = Catalog::for_locale(locale);
+        let mut script = ScriptFile::new_default();
+        script
+            .ensure_events_section_mut()
+            .push_event(AssEvent::dialogue(
+                AssTime::ZERO,
+                AssTime::from_cs(150),
+                "overwrite test",
+            ));
+
+        let mut init_state = ExportDialogState {
+            headless_no_rfd: true,
+            ..ExportDialogState::default()
+        };
+        let mut runners = ExportFilterRunners::default();
+        reseed_overwrite_prompt(&picker, &mut init_state, &script, &cat, &mut runners);
+
+        let close_lbl = cat.get("btn-close").unwrap_or("Close").to_owned();
+        let cancel_lbl = cat.get("btn-cancel").unwrap_or("Cancel").to_owned();
+        let replace_lbl = cat
+            .get("dlg-export-overwrite-replace")
+            .unwrap_or("Replace")
+            .to_owned();
+
+        let shared = Rc::new(RefCell::new((init_state, Vec::<ExportDialogAction>::new())));
+        let ui_shared = Rc::clone(&shared);
+        let script_ui = script.clone();
+        let cat_ui = cat.clone();
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+        let mut fonts_set = false;
+        let mut h = Harness::builder()
+            .with_size(Vec2::new(620.0, 440.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !fonts_set {
+                    ui.ctx().set_fonts(fonts.clone());
+                    fonts_set = true;
+                }
+                let (st, acts) = &mut *ui_shared.borrow_mut();
+                let act = show_export_dialog_with_runners(
+                    ui,
+                    st,
+                    &script_ui,
+                    None,
+                    &cat_ui,
+                    ExportFilterRunners::default(),
+                );
+                if act != ExportDialogAction::None {
+                    acts.push(act);
+                }
+            });
+        h.run();
+
+        assert!(
+            h.query_by_label_contains("existing.ass").is_some(),
+            "{locale:?}: expected target path in prompt body"
+        );
+        assert!(
+            h.query_by_label(&replace_lbl).is_some(),
+            "{locale:?}: expected Replace footer button `{replace_lbl}`"
+        );
+        assert!(
+            h.query_by_label(&close_lbl).is_some(),
+            "{locale:?}: Obsidian submodal header close button `{close_lbl}` must be present"
+        );
+
+        let case = OverwriteCase {
+            picker: &picker,
+            script: &script,
+            cat: &cat,
+            path: &path,
+            close_lbl: &close_lbl,
+            cancel_lbl: &cancel_lbl,
+        };
+        assert_overwrite_cancel_paths(&case, &shared, &mut h, &mut runners);
+
+        // Re-seed and test footer Replace button commits overwrite.
+        reseed_overwrite_prompt(
+            &picker,
+            &mut shared.borrow_mut().0,
+            &script,
+            &cat,
+            &mut runners,
+        );
+        h.run();
+        h.get_by_label(&replace_lbl).click();
+        h.run();
+        assert!(shared.borrow().0.pending_overwrite.is_none());
+        assert!(matches!(
+            shared.borrow().1.last(),
+            Some(ExportDialogAction::Exported { lines: 1, .. })
+        ));
+        assert!(
+            fs::read_to_string(&path)
+                .expect("read replaced file")
+                .contains("overwrite test")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn export_overwrite_modal_uses_obsidian_submodal_and_blocks_stray_enter() {
+        for locale in [Locale::En, Locale::Vi] {
+            assert_export_overwrite_locale_cycle(locale);
+        }
     }
 }
