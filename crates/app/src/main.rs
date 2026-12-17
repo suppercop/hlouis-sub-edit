@@ -1143,19 +1143,11 @@ impl EditorShell {
             }
             Ok(None) => {}
             Err(e) => {
-                let err_s = e.to_string();
-                let mut msg = String::new();
-                if !self.app.shell.catalog.format_into(
-                    "err-autosave-failed",
-                    &[("error", err_s.as_str())],
-                    &mut msg,
-                ) {
-                    msg = format!("Autosave failed: {err_s}");
-                }
-                if self.last_autosave_err.as_deref() == Some(err_s.as_str()) {
+                let msg = e.user_message();
+                if self.last_autosave_err.as_deref() == Some(msg.as_str()) {
                     self.app.notify_log_only(msg);
                 } else {
-                    self.last_autosave_err = Some(err_s);
+                    self.last_autosave_err = Some(msg.clone());
                     self.app.notify_error(msg);
                 }
             }
@@ -3352,7 +3344,10 @@ mod tests {
         let prev = app_native::NativeFileDialogs::is_locale_vi();
         let (mut shell, _) = make_test_shell(Vec::new());
         let expected_initial = app_core::dialogs_extra_bridge::is_shell_locale_vi(&shell.app);
-        assert_eq!(app_native::NativeFileDialogs::is_locale_vi(), expected_initial);
+        assert_eq!(
+            app_native::NativeFileDialogs::is_locale_vi(),
+            expected_initial
+        );
 
         shell
             .app

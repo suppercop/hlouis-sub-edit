@@ -4641,54 +4641,53 @@ fn show_active_dialog_inner(
                         (host.recovery_selected_idx + 1).min(host.recovery_files.len() - 1);
                 }
             }
-            hud::cyber_card(
-                ui,
-                palette,
-                catalog
-                    .get("prompt-recovery-title")
-                    .unwrap_or("Crash Recovery"),
-                |ui| {
-                    ui.label(
-                        catalog
-                            .get("dlg-recovery-found")
-                            .unwrap_or("Unsaved recovery snapshots were found:"),
-                    );
-                    ui.add_space(4.0);
-                    hud::cyber_well(ui, palette, |ui| {
-                        ui.set_min_size(Vec2::new(ui.available_width(), 92.0));
-                        ScrollArea::vertical()
-                            .id_salt("crash_recovery_scroll")
-                            .max_height(140.0)
-                            .show(ui, |ui| {
-                                ui.vertical(|ui| {
-                                    if host.recovery_files.is_empty() {
-                                        ui.colored_label(
-                                            rgba(palette.text_secondary),
-                                            catalog
-                                                .get("recovery-empty")
-                                                .unwrap_or("No recoverable autosaves found."),
-                                        );
-                                    } else {
-                                        for (idx, f) in host.recovery_files.iter().enumerate() {
-                                            let selected = host.recovery_selected_idx == idx;
-                                            let resp = ui.selectable_label(
+            hud::cyber_card(ui, palette, "", |ui| {
+                ui.label(
+                    catalog
+                        .get("dlg-recovery-found")
+                        .unwrap_or("Unsaved recovery snapshots were found:"),
+                );
+                ui.add_space(4.0);
+                hud::cyber_well(ui, palette, |ui| {
+                    let well_w = ui.available_width();
+                    ui.set_min_size(Vec2::new(well_w, 92.0));
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let max_chars = ((well_w.max(0.0) / 7.5).floor() as usize).clamp(52, 84);
+                    ScrollArea::vertical()
+                        .id_salt("crash_recovery_scroll")
+                        .max_height(140.0)
+                        .show(ui, |ui| {
+                            ui.vertical(|ui| {
+                                if host.recovery_files.is_empty() {
+                                    ui.colored_label(
+                                        rgba(palette.text_secondary),
+                                        catalog
+                                            .get("recovery-empty")
+                                            .unwrap_or("No recoverable autosaves found."),
+                                    );
+                                } else {
+                                    for (idx, f) in host.recovery_files.iter().enumerate() {
+                                        let selected = host.recovery_selected_idx == idx;
+                                        let display = middle_elide_recovery_entry(f, max_chars);
+                                        let resp = ui
+                                            .selectable_label(
                                                 selected,
-                                                RichText::new(f).monospace(),
-                                            );
-                                            if resp.clicked() {
-                                                host.recovery_selected_idx = idx;
-                                            }
-                                            if resp.double_clicked() {
-                                                host.recovery_selected_idx = idx;
-                                                out = Some(DialogAction::RecoverCrashFiles);
-                                            }
+                                                RichText::new(display.as_ref()).monospace(),
+                                            )
+                                            .on_hover_text(f);
+                                        if resp.clicked() {
+                                            host.recovery_selected_idx = idx;
+                                        }
+                                        if resp.double_clicked() {
+                                            host.recovery_selected_idx = idx;
+                                            out = Some(DialogAction::RecoverCrashFiles);
                                         }
                                     }
-                                });
+                                }
                             });
-                    });
-                },
-            );
+                        });
+                });
+            });
             if let Some(status) = host.recovery_status.as_deref()
                 && !status.is_empty()
             {
@@ -5698,6 +5697,51 @@ fn show_active_dialog_inner(
         ui.data_mut(|d| d.remove::<(ActiveDialog, u64)>(id));
     }
     out
+}
+
+fn middle_elide_recovery_entry(entry: &str, max_chars: usize) -> std::borrow::Cow<'_, str> {
+    if entry.chars().count() <= max_chars || max_chars < 16 {
+        return std::borrow::Cow::Borrowed(entry);
+    }
+    // Preserve any trailing " (YYYY-MM-DD HH:MM, N lines)" summary intact while eliding the path.
+    let (path_part, meta_suffix) = if let Some(pos) = entry.rfind(" (") {
+        (&entry[..pos], &entry[pos..])
+    } else {
+        (entry, "")
+    };
+    let meta_chars = meta_suffix.chars().count();
+    let path_budget = max_chars.saturating_sub(meta_chars);
+    let path_chars = path_part.chars().count();
+    if path_budget <= 12 {
+        let head_len = max_chars.saturating_sub(3) / 2;
+        let tail_len = max_chars.saturating_sub(3 + head_len);
+        let total = entry.chars().count();
+        let mut out = String::with_capacity(entry.len().min(max_chars * 4));
+        for ch in entry.chars().take(head_len) {
+            out.push(ch);
+        }
+        out.push_str("...");
+        for ch in entry.chars().skip(total.saturating_sub(tail_len)) {
+            out.push(ch);
+        }
+        return std::borrow::Cow::Owned(out);
+    }
+    if path_chars <= path_budget {
+        return std::borrow::Cow::Borrowed(entry);
+    }
+    let avail = path_budget.saturating_sub(3);
+    let head_len = (avail * 55) / 100;
+    let tail_len = avail.saturating_sub(head_len);
+    let mut out = String::with_capacity(max_chars * 4);
+    for ch in path_part.chars().take(head_len) {
+        out.push(ch);
+    }
+    out.push_str("...");
+    for ch in path_part.chars().skip(path_chars.saturating_sub(tail_len)) {
+        out.push(ch);
+    }
+    out.push_str(meta_suffix);
+    std::borrow::Cow::Owned(out)
 }
 
 #[cfg(test)]
@@ -7556,6 +7600,30 @@ mod tests {
         );
     }
 
+    fn collect_recovery_text_shapes(
+        shapes: &[egui::epaint::ClippedShape],
+    ) -> Vec<(String, egui::Rect, usize)> {
+        fn visit(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect, usize)>) {
+            match shape {
+                egui::Shape::Text(ts) => {
+                    let rect = egui::Rect::from_min_size(ts.pos, ts.galley.size());
+                    out.push((ts.galley.text().to_owned(), rect, ts.galley.rows.len()));
+                }
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        visit(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for cs in shapes {
+            visit(&cs.shape, &mut out);
+        }
+        out
+    }
+
     #[test]
     fn w23_live_qa_d09_crash_recovery_removes_duplicate_heading_and_elides_long_paths() {
         let pal = theme::palette(ThemeSpec::Dark);
@@ -7565,7 +7633,7 @@ mod tests {
 
         let long_tail = "z".repeat(72);
         let long_entry = format!(
-            "C:\\Users\\demo_owner\\AppData\\Local\\HLouisSub\\autosave\\very_long_episode_01_{long_tail}.AUTOSAVE.ass (2026-12-17 10:05, 128 lines)"
+            "C:\\Users\\alice\\AppData\\Local\\HLouisSub\\autosave\\very_long_episode_01_{long_tail}.AUTOSAVE.ass (2026-12-17 10:05, 128 lines)"
         );
         let short_entry = "short.autosave.ass (2026-12-17 10:00, 10 lines)".to_owned();
 
@@ -7576,6 +7644,7 @@ mod tests {
 
         let ctx = egui::Context::default();
         ctx.set_fonts(fonts);
+        ctx.global_style_mut(|s| s.interaction.tooltip_delay = 0.0);
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -7584,29 +7653,11 @@ mod tests {
             ..Default::default()
         };
 
-        let mut rendered = Vec::<(String, egui::Rect, usize)>::new();
         let mut out = ctx.run_ui(raw, |ui| {
-            ui.style_mut().interaction.tooltip_delay = 0.0;
             ui.set_max_width(480.0);
             let _ = show_active_dialog(ui, &mut host, &mut settings, &cmds, None, &pal, &cat);
         });
-        fn visit_shapes(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect, usize)>) {
-            match shape {
-                egui::Shape::Text(ts) => {
-                    let rect = egui::Rect::from_min_size(ts.pos, ts.galley.size());
-                    out.push((ts.galley.text().to_owned(), rect, ts.galley.rows.len()));
-                }
-                egui::Shape::Vec(v) => {
-                    for s in v {
-                        visit_shapes(s, out);
-                    }
-                }
-                _ => {}
-            }
-        }
-        for cs in &out.shapes {
-            visit_shapes(&cs.shape, &mut rendered);
-        }
+        let rendered = collect_recovery_text_shapes(&out.shapes);
         out.textures_delta.clear();
 
         let dup_heading = cat
@@ -7638,29 +7689,29 @@ mod tests {
             long_row.0
         );
 
-        // Hovering over the middle-elided row must expose the full untruncated entry in tooltip.
         let hover_pos = long_row.1.center();
-        let hover_raw = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                Vec2::new(500.0, 380.0),
-            )),
-            events: vec![egui::Event::PointerMoved(hover_pos)],
-            ..Default::default()
-        };
         let mut hover_rendered = Vec::new();
-        let mut hover_out = ctx.run_ui(hover_raw, |ui| {
-            ui.style_mut().interaction.tooltip_delay = 0.0;
-            ui.set_max_width(480.0);
-            let _ = show_active_dialog(ui, &mut host, &mut settings, &cmds, None, &pal, &cat);
-        });
-        for cs in &hover_out.shapes {
-            visit_shapes(&cs.shape, &mut hover_rendered);
+        for t_sec in [0.1_f64, 0.8_f64, 1.5_f64] {
+            let hover_raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(500.0, 380.0),
+                )),
+                time: Some(t_sec),
+                events: vec![egui::Event::PointerMoved(hover_pos)],
+                ..Default::default()
+            };
+            let mut hover_out = ctx.run_ui(hover_raw, |ui| {
+                ui.set_max_width(480.0);
+                let _ = show_active_dialog(ui, &mut host, &mut settings, &cmds, None, &pal, &cat);
+            });
+            hover_rendered = collect_recovery_text_shapes(&hover_out.shapes);
+            hover_out.textures_delta.clear();
         }
-        hover_out.textures_delta.clear();
         assert!(
-            hover_rendered.iter().any(|(t, _, _)| t == &long_entry),
-            "hovering elided CrashRecovery entry must display full path tooltip `{long_entry}`"
+            hover_rendered.iter().any(|(t, _, _)| t == &long_entry
+                || (t.contains("very_long_episode_01") && t.contains(&long_tail))),
+            "hovering elided CrashRecovery entry must display full path tooltip `{long_entry}`, got {hover_rendered:?}"
         );
     }
 

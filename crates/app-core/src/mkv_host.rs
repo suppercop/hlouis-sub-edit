@@ -181,7 +181,7 @@ fn format_mkv_scan_failed(app: &EditorApp, err: &str) -> String {
     )
 }
 
-fn format_mkv_import_failed(app: &EditorApp, err: &str) -> String {
+pub(crate) fn format_mkv_import_failed(app: &EditorApp, err: &str) -> String {
     app.fmt_msg(
         "err-mkv-import-failed",
         &[("error", err)],
@@ -356,6 +356,15 @@ pub(crate) fn merge_selection_is_edit(selected: &[u64], mode: MultiTrackMode) ->
         && selected
             .first()
             .is_some_and(|first| selected[1..].iter().any(|n| n != first))
+}
+
+/// Dispatches `mkv/import` to either the Second Subtitle MKV picker target or the Main import job.
+pub(crate) fn run_mkv_import_command(app: &mut EditorApp) -> Result<(), AppError> {
+    if app.transport.mkv_picker_for_second_sub.is_some() {
+        crate::second_sub_bridge::import_selected_second_sub_mkv_track(app)
+    } else {
+        start_mkv_import_job(app)
+    }
 }
 
 /// Starts a non-blocking cancellable MKV track import worker for `mkv/import` (`#50` & `#53`).

@@ -280,77 +280,6 @@ impl fonts::FontFileProvider for FontFileProviderBridge<'_> {
     }
 }
 
-pub(crate) fn decode_with_encoding_fallback(bytes: &[u8], enc: &str) -> String {
-    decode_with_encoding(bytes, enc).0
-}
-
-/// Detects BOM-less UTF-16 LE/BE payloads (`D-12`) so ASCII-range UTF-16 `.ass` files never
-/// bypass UTF-16 transcoding through `String::from_utf8`.
-pub(crate) fn detect_bomless_utf16(bytes: &[u8]) -> Option<(&'static str, String)> {
-    if bytes.len() < 4
-        || !bytes.len().is_multiple_of(2)
-        || bytes.starts_with(&[0xFF, 0xFE])
-        || bytes.starts_with(&[0xFE, 0xFF])
-        || bytes.starts_with(&[0xEF, 0xBB, 0xBF])
-        || bytes.starts_with(&[0x00, 0x00, 0xFE, 0xFF])
-    {
-        return None;
-    }
-    let is_ascii_text = |b: u8| matches!(b, b'\t' | b'\n' | b'\r' | 0x20..=0x7E);
-    let sample = &bytes[..bytes.len().min(2048)];
-    let mut even_zero = 0usize;
-    let mut odd_zero = 0usize;
-    let mut even_bad_zero = false;
-    let mut odd_bad_zero = false;
-    let mut pairs = 0usize;
-    for &pair in sample.as_chunks::<2>().0 {
-        pairs += 1;
-        if pair[0] == 0 {
-            if is_ascii_text(pair[1]) {
-                even_zero += 1;
-            } else {
-                even_bad_zero = true;
-            }
-        }
-        if pair[1] == 0 {
-            if is_ascii_text(pair[0]) {
-                odd_zero += 1;
-            } else {
-                odd_bad_zero = true;
-            }
-        }
-    }
-    if pairs < 2 {
-        return None;
-    }
-    let enc = if !odd_bad_zero
-        && odd_zero >= 2
-        && even_zero == 0
-        && !even_bad_zero
-        && odd_zero.saturating_mul(4) >= pairs
-    {
-        "UTF-16LE"
-    } else if !even_bad_zero
-        && even_zero >= 2
-        && odd_zero == 0
-        && !odd_bad_zero
-        && even_zero.saturating_mul(4) >= pairs
-    {
-        "UTF-16BE"
-    } else {
-        return None;
-    };
-    let (decoded, had_errors) = decode_with_encoding(bytes, enc);
-    if had_errors
-        || decoded
-            .chars()
-            .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
-    {
-        return None;
-    }
-    Some((enc, decoded))
-}
-
 fn directory_as_subtitle_error(app: &EditorApp) -> String {
     app.shell
         .catalog
@@ -877,6 +806,22 @@ fn load_with_stamp_meta(
 
     let parsed = parse_ass(decoded_text);
     let warn_count = parsed.warnings.len();
+    let warn_details: Vec<String> = parsed
+        .warnings
+        .iter()
+        .map(|w| {
+            if w.line > 0 {
+                let line_s = w.line.to_string();
+                app.fmt_msg(
+                    "warn-sub-line-detail",
+                    &[("line", &line_s), ("detail", &w.message)],
+                    &format!("line {line_s}: {}", w.message),
+                )
+            } else {
+                w.message.clone()
+            }
+        })
+        .collect();
     let script = parsed.value;
     let event_count = script
         .events_section()
@@ -907,6 +852,9 @@ fn load_with_stamp_meta(
             &format!("ASS parse warnings ({count_s}) loading {path_s}"),
         );
         app.push_log_line(format!("WARN  {warn_msg}"));
+        for detail in warn_details {
+            app.push_log_line(format!("WARN  {detail}"));
+        }
     }
     app.on_new_subtitle_doc_loaded();
     app.transport.invalidate();
@@ -1077,7 +1025,7 @@ pub fn apply_paste_over(app: &mut EditorApp, mask: PasteOverMask) -> Result<(), 
     app.commit_and_sync_tracked("paste over", cmd, commit_type, &tracked)
 }
 
-fn handle_pending_encoding_open(app: &mut EditorApp, path: PathBuf, decoded_text: String) {
+fn handle_pending_encoding_open(app: &mut EditorApp, path: &Path, decoded_text: &str) {
     let chosen_enc = if app.shell.choose_encoding.selected_encoding.is_empty() {
         "UTF-8".to_owned()
     } else {
@@ -1096,12 +1044,12 @@ fn handle_pending_encoding_open(app: &mut EditorApp, path: PathBuf, decoded_text
     if is_non_ass && app.pending_encoding_stamp.is_none() {
         let enc = (!app.shell.choose_encoding.selected_encoding.is_empty())
             .then(|| app.shell.choose_encoding.selected_encoding.clone());
-        if let Err(err) = crate::file_menu::open_subtitle_interactive(app, &path, enc.as_deref()) {
+        if let Err(err) = crate::file_menu::open_subtitle_interactive(app, path, enc.as_deref()) {
             crate::file_menu::show_error_loading_modal(app, &err.to_string());
         }
         return;
     }
-    let result = checked_preview_stamp(app, &path).and_then(|stamp| {
+    let result = checked_preview_stamp(app, path).and_then(|stamp| {
         if is_non_ass
             && path
                 .extension()
@@ -1109,22 +1057,22 @@ fn handle_pending_encoding_open(app: &mut EditorApp, path: PathBuf, decoded_text
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("sub"))
             && matches!(
                 open_subtitle_text(
-                    &decoded_text,
+                    decoded_text,
                     SubtitleFormat::MicroDvd,
                     &subtitle_formats::OpenOptions::default(),
                 ),
                 Err(SubtitleFormatError::MicroDvdFpsRequired)
             )
         {
-            return crate::file_menu::open_subtitle_interactive(app, &path, Some(&chosen_enc));
+            return crate::file_menu::open_subtitle_interactive(app, path, Some(&chosen_enc));
         }
-        load_with_stamp_meta(app, &path, &decoded_text, stamp, &chosen_enc, has_bom)
+        load_with_stamp_meta(app, path, decoded_text, stamp, &chosen_enc, has_bom)
     });
     if let Err(err) = result {
         crate::file_menu::show_error_loading_modal(app, &err.to_string());
     } else if app.shell.file_menu.modal.is_none() {
         if app.pending_post_open.is_none() {
-            app.finish_subtitle_open_hooks(&path);
+            app.finish_subtitle_open_hooks(path);
         }
         let shown_enc = normalize_encoding_label(&chosen_enc);
         let msg = app.fmt_msg(
@@ -1177,7 +1125,7 @@ pub fn process_pending_extra_actions(app: &mut EditorApp) {
     }
 
     if let Some((path, decoded_text)) = app.shell.pending_encoding_open.take() {
-        handle_pending_encoding_open(app, path, decoded_text);
+        handle_pending_encoding_open(app, &path, &decoded_text);
     }
     if app.shell.dialogs.open != Some(ActiveDialog::ChooseEncoding) {
         // Release the preview after confirm, cancel or close. Only the active document

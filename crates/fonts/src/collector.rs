@@ -168,20 +168,26 @@ impl FontsCollectorError {
                     .to_owned()
             }
             Self::InvalidFontPath { path } => {
-                if vi {
-                    format!(
-                        "Đường dẫn tệp phông chữ không có tên tệp hợp lệ: {}",
-                        path.display()
-                    )
+                let path_s = path.display().to_string();
+                let mut msg = String::new();
+                if catalog.format_into(
+                    "dlg-fonts-err-invalid-path",
+                    &[("path", path_s.as_str())],
+                    &mut msg,
+                ) {
+                    msg
                 } else {
                     self.to_string()
                 }
             }
             Self::ZipLimitExceeded { entry } => {
-                if vi {
-                    format!(
-                        "Mục phông chữ `{entry}` vượt quá giới hạn lưu trữ ZIP 4 GiB tiêu chuẩn."
-                    )
+                let mut msg = String::new();
+                if catalog.format_into(
+                    "dlg-fonts-err-zip-limit",
+                    &[("entry", entry.as_str())],
+                    &mut msg,
+                ) {
+                    msg
                 } else {
                     self.to_string()
                 }
@@ -191,8 +197,8 @@ impl FontsCollectorError {
                     return self.to_string();
                 }
                 catalog
-                    .get("err-fonts-cancelled")
-                    .or_else(|| catalog.get("status-fonts-collector-cancelled"))
+                    .get("status-fonts-collector-cancelled")
+                    .or_else(|| catalog.get("err-fonts-cancelled"))
                     .unwrap_or("Đã hủy Thu thập phông chữ.")
                     .to_owned()
             }

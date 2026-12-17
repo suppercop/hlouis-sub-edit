@@ -284,12 +284,12 @@ fn ass_10_accepts_zero_event_bomless_utf32_ass_and_ssa() {
     fs::write(&le_ass, encode_utf32(ass_zero, true)).expect("write utf32le ass");
     fs::write(&be_ssa, encode_utf32(ssa_zero, false)).expect("write utf32be ssa");
 
-    let mut app_le = new_app_with_isolated_autosave(dir.path());
-    open_subtitle_any_format(&mut app_le, &le_ass, None)
+    let mut little_app = new_app_with_isolated_autosave(dir.path());
+    open_subtitle_any_format(&mut little_app, &le_ass, None)
         .expect("open zero-event BOM-less UTF-32LE ASS");
-    assert_eq!(app_le.current_path.as_deref(), Some(le_ass.as_path()));
+    assert_eq!(little_app.current_path.as_deref(), Some(le_ass.as_path()));
     assert_eq!(
-        app_le
+        little_app
             .shell
             .doc
             .script()
@@ -298,11 +298,11 @@ fn ass_10_accepts_zero_event_bomless_utf32_ass_and_ssa() {
         Some("Utf32AssZero")
     );
 
-    let mut app_be = new_app_with_isolated_autosave(dir.path());
-    open_subtitle_any_format(&mut app_be, &be_ssa, None)
+    let mut big_app = new_app_with_isolated_autosave(dir.path());
+    open_subtitle_any_format(&mut big_app, &be_ssa, None)
         .expect("open zero-event BOM-less UTF-32BE SSA");
     assert_eq!(
-        app_be
+        big_app
             .shell
             .doc
             .script()
@@ -568,7 +568,12 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Line\n";
         .join(format!("{stem}.AUTOSAVE.1700000000000-0001.ass"));
     fs::write(&snap, ass_with_links).expect("write snap");
     app_c.shell.record_recent_file(src_a);
-    app_c.previous_session_unclean = Some(true);
+    fs::write(
+        app_c.autosave_cfg.autosave_dir.join(".hlouis_session.lock"),
+        "pid=99999999\nts=0000000000001\n",
+    )
+    .expect("write stale sentinel");
+    assert!(app_c.begin_session_sentinel());
     assert_eq!(app_c.check_crash_recovery(), 1);
     app_c.recover_candidate(0).expect("recover");
     assert!(app_c.current_path.is_none());

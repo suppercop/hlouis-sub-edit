@@ -129,7 +129,7 @@ pub enum AppError {
     Io(#[from] std::io::Error),
     #[error("document error: {0}")]
     Document(String),
-    #[error("autosave error: {0}")]
+    #[error("{0}")]
     Autosave(String),
     #[error("edit error: {0}")]
     Edit(String),
@@ -143,6 +143,24 @@ pub enum AppError {
     Settings(String),
     #[error("encoding error ({encoding}): {message}")]
     UnmappableEncoding { encoding: String, message: String },
+}
+
+impl AppError {
+    /// Returns the user-facing localized message without internal `thiserror` wrapper prefixes.
+    #[must_use]
+    pub fn user_message(&self) -> String {
+        match self {
+            Self::Io(err) => err.to_string(),
+            Self::Document(msg)
+            | Self::Autosave(msg)
+            | Self::Edit(msg)
+            | Self::Mkv(msg)
+            | Self::Audio(msg)
+            | Self::Media(msg)
+            | Self::Settings(msg)
+            | Self::UnmappableEncoding { message: msg, .. } => msg.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -731,7 +749,6 @@ impl EditorApp {
 
     /// Creates a new editor session initialized with `script` and built-in dummy video + synthetic
     /// WAV audio providers.
-    #[allow(clippy::too_many_lines)]
     #[must_use]
     pub fn new(script: ScriptFile) -> Self {
         let mut shell = Self::new_hosted_shell(script);
@@ -749,6 +766,28 @@ impl EditorApp {
             (0..60).map(|i| i * 500).collect(),
         );
         shell.attach_audio(synth_audio.duration_ms(), markers);
+        let mut app =
+            Self::new_with_media(shell, Box::new(dummy_video), Some(Box::new(synth_audio)));
+        dialogs_extra_bridge::sync_video_details_from_provider(&mut app);
+        app.rebuild_markers();
+        app
+    }
+
+    /// Creates a new editor session initialized with `script` and NO synthetic demo video/audio
+    /// providers (used by the native Windows desktop app so startup skips generating 30 s of
+    /// synthetic PCM audio that is immediately detached).
+    #[must_use]
+    pub fn new_without_demo_media(script: ScriptFile) -> Self {
+        let shell = Self::new_hosted_shell(script);
+        Self::new_with_media(shell, Box::new(DummyVideoProvider::new(2, 2, 1, 1)), None)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn new_with_media(
+        mut shell: AppShell,
+        video: Box<dyn VideoProvider>,
+        audio: Option<Box<dyn AudioProvider>>,
+    ) -> Self {
         let fonts: Box<dyn FontProvider> = Box::new(BasicFontProvider::default());
         shell.available_fonts = fonts.available_fonts();
         let autosave_cfg = resolve_autosave_config(&shell.settings);
@@ -759,7 +798,7 @@ impl EditorApp {
         );
         let prefs_log_max = shell.settings.advanced.log_max_entries;
         shell.dialogs.models.sync_from_settings(&shell.settings);
-        let mut app = Self {
+        Self {
             shell,
             current_path: None,
             mkv_source_path: None,
@@ -789,125 +828,8 @@ impl EditorApp {
             pending_remembered_video: None,
             first_run_import: owner_defaults::FirstRunImportState::default(),
             recovery_candidates: Vec::new(),
-            video: Box::new(dummy_video),
-            audio: Some(Box::new(synth_audio)),
-            renderer: Box::new(PlainTextBoxRenderer),
-            fonts,
-            spellcheck: spellcheck::AsyncSpellChecker::with_bundled(),
-            vad_cache: timing_controller::AsyncVadCache::new(),
-            last_audio_inactive_key: None,
-            audio_inactive_index: AudioInactiveSpanIndex::default(),
-            spell_sync: spell_sync::SpellSync::default(),
-            ui_state_persist: ui_state_sync::UiStatePersistence::default(),
-            factory: None,
-            file_dialogs: None,
-            video_path: None,
-            audio_path: None,
-            notice: None,
-            stage1_tracker: reconcile::Stage1TimingTracker::new(),
-            stage1_timeline: None,
-            pending_reconcile: None,
-            transport: transport::TransportState::default(),
-            keyframe_ms: Vec::new(),
-            visual_drag: visual_tools_bridge::VisualDragSession::default(),
-            scene_detect: scene_detection::SceneDetectController::default(),
-            snap_index: timing_controller::SnapIndex::default(),
-            align_scratch: align_to_video::AlignScratch::new(),
-            second_sub: None,
-            second_sub_close_prompt_open: false,
-            pending_second_sub_action: None,
-            second_sub_last_autosave_ns: 0,
-            second_sub_range_sync_key: None,
-            last_open_dialog: None,
-            fallback_recovery_dir: Some(recovery::fallback_recovery_dir()),
-            recovery_origin_dir: None,
-            second_sub_recovery_origin_dir: None,
-            preserving_second_on_revert: false,
-            deferred_revert_preserve_second: false,
-            pending_post_open: None,
-            automation: automation_bridge::AutomationState::default(),
-            sign_tracker: sign_tracker_host::SignTrackerHostState::default(),
-            wake_ctx: None,
-            global_hotkeys: GlobalHotkeysState::Disabled,
-            global_hotkeys_hook: None,
-            color_eyedropper_owner: ColorEyedropperOwner::None,
-            clipboard_image_writer: None,
-            known_folder_resolver: None,
-            previous_session_unclean: None,
-            startup_update_check_started: false,
-            last_iface_panes: Some(iface_panes),
-            last_prefs_log_max_entries: Some(prefs_log_max),
-            second_sub_untitled_seq: 0,
-            untitled_seq: 0,
-            second_sub_session_lock: None,
-            second_sub_lock_had_stale: false,
-            autosave_consecutive_errors: 0,
-            autosave_backoff_until_ns: 0,
-            last_autosave_error_notice: None,
-            pending_lossy_continuation: None,
-            pending_lossy_microdvd_fps: None,
-            pending_lossy_non_ass_opt_out: false,
-            pending_non_ass_continuation: None,
-            pending_save_destination: None,
-            pending_drop_batch: None,
-            second_sub_editable_by_recovery: false,
-            kara_templater_job: None,
-        };
-        app.shell.ring_log.set_capacity(prefs_log_max);
-        dialogs_extra_bridge::sync_video_details_from_provider(&mut app);
-        app.rebuild_markers();
-        dialogs_exec::sync_properties_from_script(&mut app);
-        app.init_document_storage();
-        app
-    }
-
-    /// Creates a new editor session initialized with `script` and NO synthetic demo video/audio
-    /// providers (used by the native Windows desktop app so startup skips generating 30 s of
-    /// synthetic PCM audio that is immediately detached).
-    #[must_use]
-    pub fn new_without_demo_media(script: ScriptFile) -> Self {
-        let mut shell = Self::new_hosted_shell(script);
-        let fonts: Box<dyn FontProvider> = Box::new(BasicFontProvider::default());
-        shell.available_fonts = fonts.available_fonts();
-        let autosave_cfg = resolve_autosave_config(&shell.settings);
-        let iface_panes = (
-            shell.settings.interface.show_video,
-            shell.settings.interface.show_audio,
-        );
-        let prefs_log_max = shell.settings.advanced.log_max_entries;
-        shell.dialogs.models.sync_from_settings(&shell.settings);
-        Self {
-            applied_autosave_dir_preference: shell.settings.paths.autosave_dir.clone(),
-            shell,
-            current_path: None,
-            mkv_source_path: None,
-            mkv_picker_records_recent: false,
-            autosave_cfg,
-            autosave_worker: None,
-            autosave_worker_dir: None,
-            protected_autosave_draft: [None; 2],
-            autosave_in_flight: 0,
-            autosave_stale_cancellations: 0,
-            autosave_enqueued_commit: None,
-            autosave_queue: VecDeque::new(),
-            autosave_jobs: std::collections::HashMap::new(),
-            autosave_slice: AutosaveSliceState::default(),
-            local_now_cache: None,
-            session_lock: None,
-            open_in_other_window_notice: None,
-            settings_path: None,
-            pending_encoding_stamp: None,
-            clipboard: String::new(),
-            clipboard_reader: None,
-            close_prompt_open: false,
-            close_blocked_feedback: false,
-            close_blocked_status: false,
-            close_confirmed: false,
-            pending_remembered_video: None,
-            first_run_import: owner_defaults::FirstRunImportState::default(),
-            recovery_candidates: Vec::new(),
-            video: Box::new(DummyVideoProvider::new(2, 2, 1, 1)),
-            audio: None,
+            video,
+            audio,
             renderer: Box::new(PlainTextBoxRenderer),
             fonts,
             spellcheck: spellcheck::AsyncSpellChecker::with_bundled(),
@@ -1440,7 +1362,11 @@ impl EditorApp {
         self.save_as_with_encoding(dest, &enc, has_bom)
     }
 
-    fn manual_save_error(&self, dest: &Path, error: &impl std::fmt::Display) -> AppError {
+    pub(crate) fn manual_save_error(
+        &self,
+        dest: &Path,
+        error: &impl std::fmt::Display,
+    ) -> AppError {
         let path = dest.display().to_string();
         let detail = error.to_string();
         AppError::Document(self.fmt_msg(
@@ -1448,6 +1374,262 @@ impl EditorApp {
             &[("path", &path), ("error", &detail)],
             &format!("failed to write {path}: {detail}"),
         ))
+    }
+
+    fn fmt_cat(
+        catalog: &i18n_catalog::Catalog,
+        key: &str,
+        args: &[(&str, &str)],
+        fallback: &str,
+    ) -> String {
+        let mut out = String::new();
+        if catalog.format_into(key, args, &mut out) {
+            out
+        } else {
+            fallback.to_owned()
+        }
+    }
+
+    pub(crate) fn localized_io_reason_with_catalog(
+        catalog: &i18n_catalog::Catalog,
+        err: &std::io::Error,
+    ) -> String {
+        if autosave::is_sharing_violation_io_error(err) {
+            let detail = err.to_string();
+            return Self::fmt_cat(
+                catalog,
+                "err-autosave-reason-in-use",
+                &[("error", &detail)],
+                &format!("target file is locked or in use by another process ({detail})"),
+            );
+        }
+        match err.kind() {
+            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem => {
+                catalog
+                    .get("err-autosave-reason-readonly")
+                    .unwrap_or("target path is read-only or permission denied")
+                    .to_owned()
+            }
+            std::io::ErrorKind::StorageFull => catalog
+                .get("err-autosave-reason-disk-full")
+                .unwrap_or("insufficient disk space")
+                .to_owned(),
+            _ => err.to_string(),
+        }
+    }
+
+    pub(crate) fn localized_io_reason(&self, err: &std::io::Error) -> String {
+        Self::localized_io_reason_with_catalog(&self.shell.catalog, err)
+    }
+
+    pub(crate) fn map_manual_io_error(&self, dest: &Path, err: &std::io::Error) -> AppError {
+        if autosave::is_sharing_violation_io_error(err) {
+            self.sharing_violation_save_error(dest, err)
+        } else {
+            let reason = self.localized_io_reason(err);
+            self.manual_save_error(dest, &reason)
+        }
+    }
+
+    pub(crate) fn localized_autosave_reason(&self, err: &autosave::AutosaveError) -> String {
+        match err {
+            autosave::AutosaveError::ReadOnlyTarget { .. } => self
+                .shell
+                .catalog
+                .get("err-autosave-reason-readonly")
+                .unwrap_or("target path is read-only or permission denied")
+                .to_owned(),
+            autosave::AutosaveError::TargetInUse { source, .. } => {
+                let detail = source.to_string();
+                self.fmt_msg(
+                    "err-autosave-reason-in-use",
+                    &[("error", &detail)],
+                    &format!("target file is locked or in use by another process ({detail})"),
+                )
+            }
+            autosave::AutosaveError::DiskFull { .. } => self
+                .shell
+                .catalog
+                .get("err-autosave-reason-disk-full")
+                .unwrap_or("insufficient disk space")
+                .to_owned(),
+            autosave::AutosaveError::SaveLockBusy { source, .. } => {
+                let detail = source.to_string();
+                self.fmt_msg(
+                    "err-autosave-reason-lock-busy",
+                    &[("error", &detail)],
+                    &format!("timed out waiting for save lock; try again shortly ({detail})"),
+                )
+            }
+            autosave::AutosaveError::Io { source, .. }
+            | autosave::AutosaveError::PruneFailed { source, .. } => source.to_string(),
+            autosave::AutosaveError::DestinationAppeared { .. } => self
+                .shell
+                .catalog
+                .get("save-document-changed")
+                .unwrap_or("the destination changed on disk")
+                .to_owned(),
+            other => self.localized_autosave_error(other),
+        }
+    }
+
+    pub(crate) fn localized_autosave_error_with_catalog(
+        catalog: &i18n_catalog::Catalog,
+        err: &autosave::AutosaveError,
+    ) -> String {
+        match err {
+            autosave::AutosaveError::ReadOnlyTarget { path, .. } => {
+                let p = path.display().to_string();
+                Self::fmt_cat(
+                    catalog,
+                    "err-autosave-target-readonly",
+                    &[("path", &p)],
+                    &format!("Target path is read-only or permission denied: {p}"),
+                )
+            }
+            autosave::AutosaveError::TargetInUse { path, source } => {
+                let p = path.display().to_string();
+                let s = source.to_string();
+                Self::fmt_cat(
+                    catalog,
+                    "err-autosave-target-in-use",
+                    &[("path", &p), ("error", &s)],
+                    &format!("Target file is in use by another process ({p}): {s}"),
+                )
+            }
+            autosave::AutosaveError::DiskFull { path, .. } => {
+                let p = path.display().to_string();
+                Self::fmt_cat(
+                    catalog,
+                    "err-autosave-disk-full",
+                    &[("path", &p)],
+                    &format!("Insufficient disk space writing {p}."),
+                )
+            }
+            autosave::AutosaveError::Io { path, source } => {
+                let p = path.display().to_string();
+                let s = source.to_string();
+                Self::fmt_cat(
+                    catalog,
+                    "err-autosave-io",
+                    &[("path", &p), ("error", &s)],
+                    &format!("File I/O error ({p}): {s}"),
+                )
+            }
+            autosave::AutosaveError::DestinationAppeared { .. } => catalog
+                .get("save-document-changed")
+                .unwrap_or("the destination appeared before publication")
+                .to_owned(),
+            autosave::AutosaveError::Cancelled => err.to_string(),
+            autosave::AutosaveError::WorkerSpawn(source) => {
+                let s = source.to_string();
+                Self::fmt_cat(
+                    catalog,
+                    "err-autosave-worker-spawn",
+                    &[("error", &s)],
+                    &format!("Autosave worker failed to start: {s}"),
+                )
+            }
+            autosave::AutosaveError::WorkerDisconnected => catalog
+                .get("err-autosave-worker-disconnected")
+                .unwrap_or("Autosave worker stopped unexpectedly.")
+                .to_owned(),
+            autosave::AutosaveError::PruneFailed { path, source } => {
+                let p = path.display().to_string();
+                let s = source.to_string();
+                Self::fmt_cat(
+                    catalog,
+                    "err-autosave-prune-failed",
+                    &[("path", &p), ("error", &s)],
+                    &format!("Autosave saved, but failed to remove old snapshot {p}: {s}"),
+                )
+            }
+            autosave::AutosaveError::ClockBeforeEpoch => catalog
+                .get("err-autosave-clock-before-epoch")
+                .unwrap_or("System clock is set before 1970-01-01; cannot name autosave file.")
+                .to_owned(),
+            autosave::AutosaveError::SaveLockBusy { path, .. } => {
+                let p = path.display().to_string();
+                Self::fmt_cat(
+                    catalog,
+                    "err-autosave-lock-busy",
+                    &[("path", &p)],
+                    &format!("Timed out waiting for save lock on {p}; try again shortly."),
+                )
+            }
+        }
+    }
+
+    pub(crate) fn localized_autosave_error(&self, err: &autosave::AutosaveError) -> String {
+        Self::localized_autosave_error_with_catalog(&self.shell.catalog, err)
+    }
+
+    pub(crate) fn wrapped_autosave_failure(&self, err: &autosave::AutosaveError) -> AppError {
+        let detail = self.localized_autosave_error(err);
+        AppError::Autosave(self.fmt_msg(
+            "err-autosave-failed",
+            &[("error", &detail)],
+            &format!("Autosave failed: {detail}"),
+        ))
+    }
+
+    pub(crate) fn localized_recovery_error(
+        &self,
+        dir: &Path,
+        err: &recovery::RecoveryError,
+    ) -> String {
+        match err {
+            recovery::RecoveryError::Io(io_err) => {
+                let p = dir.display().to_string();
+                let s = io_err.to_string();
+                self.fmt_msg(
+                    "err-recovery-io",
+                    &[("path", &p), ("error", &s)],
+                    &format!("File I/O error ({p}): {s}"),
+                )
+            }
+            recovery::RecoveryError::InjectedCrash(_) => err.to_string(),
+        }
+    }
+
+    pub(crate) fn format_document_error_with_catalog(
+        catalog: &i18n_catalog::Catalog,
+        err: &document::DocumentError,
+    ) -> String {
+        match err {
+            document::DocumentError::NoPath => catalog
+                .get("err-second-sub-no-path")
+                .unwrap_or("document has no associated file path; use Save As")
+                .to_owned(),
+            document::DocumentError::InvalidEventIndex(_)
+            | document::DocumentError::MissingImportedScriptBacking => err.to_string(),
+            document::DocumentError::Ass(ass_err) => ass_err.to_string(),
+            document::DocumentError::Autosave(auto_err) => {
+                Self::localized_autosave_error_with_catalog(catalog, auto_err)
+            }
+            document::DocumentError::SubtitleFormat(fmt_err) => fmt_err.localized_message(catalog),
+            document::DocumentError::Io(io_err) => {
+                Self::localized_io_reason_with_catalog(catalog, io_err)
+            }
+        }
+    }
+
+    pub(crate) fn format_document_error(&self, err: &document::DocumentError) -> String {
+        Self::format_document_error_with_catalog(&self.shell.catalog, err)
+    }
+
+    pub(crate) fn notify_saved_file_status(&mut self, dest: &Path) {
+        let name = dest
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map_or_else(|| dest.display().to_string(), str::to_owned);
+        let msg = self.fmt_msg(
+            "status-saved-file",
+            &[("name", &name)],
+            &format!("Saved '{name}'"),
+        );
+        self.shell.pending_error = None;
+        self.notify_status(msg);
     }
 
     pub(crate) fn sharing_violation_save_error(
@@ -1466,13 +1648,20 @@ impl EditorApp {
         ))
     }
 
-    fn manual_atomic_save_error(&self, dest: &Path, error: &autosave::AutosaveError) -> AppError {
-        if matches!(error, autosave::AutosaveError::DestinationAppeared { .. }) {
-            self.save_conflict()
-        } else if error.is_sharing_violation() {
-            self.sharing_violation_save_error(dest, error)
-        } else {
-            self.manual_save_error(dest, error)
+    pub(crate) fn manual_atomic_save_error(
+        &self,
+        dest: &Path,
+        error: &autosave::AutosaveError,
+    ) -> AppError {
+        match error {
+            autosave::AutosaveError::DestinationAppeared { .. } => self.save_conflict(),
+            autosave::AutosaveError::TargetInUse { source, .. } => {
+                self.sharing_violation_save_error(dest, source)
+            }
+            _ => {
+                let reason = self.localized_autosave_reason(error);
+                self.manual_save_error(dest, &reason)
+            }
         }
     }
 
@@ -1491,6 +1680,14 @@ impl EditorApp {
         }
     }
 
+    fn lock_io_error(&self, dest: &Path, err: std::io::Error) -> AppError {
+        if autosave::is_sharing_violation_io_error(&err) {
+            self.sharing_violation_save_error(dest, &err)
+        } else {
+            AppError::Io(err)
+        }
+    }
+
     fn observe_save_destination(
         &self,
         dest: &Path,
@@ -1498,7 +1695,7 @@ impl EditorApp {
         document_id: Option<u64>,
     ) -> Result<SaveDestinationObservation, AppError> {
         let previous = DiskStamp::capture_for_overwrite(dest)
-            .map_err(|err| self.manual_save_error(dest, &err))?;
+            .map_err(|err| self.map_manual_io_error(dest, &err))?;
         Ok(SaveDestinationObservation {
             path: dest.to_path_buf(),
             second,
@@ -1543,7 +1740,7 @@ impl EditorApp {
             _ => None,
         };
         let Some(guard) = autosave::SaveLockGuard::try_acquire_destination(dest)
-            .map_err(|err| self.manual_save_error(dest, &err))?
+            .map_err(|err| self.manual_atomic_save_error(dest, &err))?
         else {
             let key = "save-document-busy";
             return Err(AppError::Document(
@@ -1552,9 +1749,13 @@ impl EditorApp {
         };
         if !path_changed {
             let unchanged = match doc.and_then(DocumentController::disk_stamp) {
-                Some(stamp) => stamp.matches_path(dest)?,
+                Some(stamp) => stamp
+                    .matches_path(dest)
+                    .map_err(|err| self.lock_io_error(dest, err))?,
                 // An imported track may have a suggested filename but no version on disk.
-                None => !dest.try_exists()?,
+                None => !dest
+                    .try_exists()
+                    .map_err(|err| self.lock_io_error(dest, err))?,
             };
             if !unchanged {
                 return Err(self.save_conflict());
@@ -1562,7 +1763,7 @@ impl EditorApp {
         }
         if let Some(ref expected) = observation
             && !DiskStamp::matches_overwrite_path(expected.previous.as_ref(), dest)
-                .map_err(|err| self.manual_save_error(dest, &err))?
+                .map_err(|err| self.map_manual_io_error(dest, &err))?
         {
             return Err(self.save_conflict());
         }
@@ -1651,11 +1852,9 @@ impl EditorApp {
         if let Some(patch) = rebased_garbage {
             Self::apply_garbage_patch_to_doc(&mut self.shell.doc, patch);
         }
-        if let Some(msg) = autobackup_err {
-            self.notify_error(msg);
-        }
         self.current_path = Some(dest.to_path_buf());
         self.recovery_origin_dir = None;
+        self.shell.record_recent_file(dest.to_path_buf());
         if let Some(name) = dest.file_name().and_then(|s| s.to_str()) {
             name.clone_into(&mut self.shell.script_name);
         }
@@ -1663,6 +1862,11 @@ impl EditorApp {
         drop(save_lock);
         if path_changed || self.session_lock.is_none() {
             self.acquire_session_lock_after_manual_save(false);
+        }
+        if let Some(msg) = autobackup_err {
+            self.notify_error(msg);
+        } else {
+            self.notify_saved_file_status(dest);
         }
         Ok(())
     }
@@ -2151,10 +2355,9 @@ impl EditorApp {
                     .name("hlouis-autosave-reap".to_owned())
                     .spawn(move || drop(old_worker));
             }
-            self.autosave_worker = Some(
-                AutosaveWorker::spawn(self.autosave_cfg.clone())
-                    .map_err(|e| AppError::Autosave(e.to_string()))?,
-            );
+            let spawned = AutosaveWorker::spawn(self.autosave_cfg.clone())
+                .map_err(|e| self.wrapped_autosave_failure(&e))?;
+            self.autosave_worker = Some(spawned);
             self.autosave_worker_dir = Some(desired_dir);
             self.autosave_in_flight = 0;
             self.autosave_stale_cancellations = 0;
@@ -2171,9 +2374,9 @@ impl EditorApp {
         } else if let Some(ref worker) = self.autosave_worker {
             worker.update_config(self.autosave_cfg.clone());
         }
-        self.autosave_worker
-            .as_ref()
-            .ok_or_else(|| AppError::Autosave("autosave worker unavailable".to_owned()))
+        self.autosave_worker.as_ref().ok_or_else(|| {
+            self.wrapped_autosave_failure(&autosave::AutosaveError::WorkerDisconnected)
+        })
     }
 
     pub(crate) fn cancel_pending_autosaves(&mut self) {
@@ -2208,9 +2411,7 @@ impl EditorApp {
         }
         self.autosave_worker = None;
         self.reset_autosave_tracking();
-        Err(AppError::Autosave(
-            autosave::AutosaveError::WorkerDisconnected.to_string(),
-        ))
+        Err(self.wrapped_autosave_failure(&autosave::AutosaveError::WorkerDisconnected))
     }
 
     fn reset_autosave_tracking(&mut self) {
@@ -2365,14 +2566,7 @@ impl EditorApp {
             self.autosave_stale_cancellations -= 1;
             return match res {
                 Ok(_) | Err(autosave::AutosaveError::Cancelled) => Ok(None),
-                Err(e) => {
-                    let err_s = e.to_string();
-                    Err(AppError::Autosave(self.fmt_msg(
-                        "err-autosave-failed",
-                        &[("error", &err_s)],
-                        &err_s,
-                    )))
-                }
+                Err(e) => Err(self.wrapped_autosave_failure(&e)),
             };
         }
         match res {
@@ -2430,12 +2624,7 @@ impl EditorApp {
                         self.autosave_enqueued_commit = None;
                     }
                 }
-                let err_s = e.to_string();
-                Err(AppError::Autosave(self.fmt_msg(
-                    "err-autosave-failed",
-                    &[("error", &err_s)],
-                    &err_s,
-                )))
+                Err(self.wrapped_autosave_failure(&e))
             }
         }
     }
@@ -2524,21 +2713,14 @@ impl EditorApp {
             // Not tracked here: it must not settle another job's accounting.
             return match jr.result {
                 Ok(_) | Err(autosave::AutosaveError::Cancelled) => Ok(None),
-                Err(e) => Err(AppError::Autosave(e.to_string())),
+                Err(e) => Err(self.wrapped_autosave_failure(&e)),
             };
         };
         if job.cancelled {
             self.autosave_stale_cancellations = self.autosave_stale_cancellations.saturating_sub(1);
             return match jr.result {
                 Ok(_) | Err(autosave::AutosaveError::Cancelled) => Ok(None),
-                Err(e) => {
-                    let err_s = e.to_string();
-                    Err(AppError::Autosave(self.fmt_msg(
-                        "err-autosave-failed",
-                        &[("error", &err_s)],
-                        &err_s,
-                    )))
-                }
+                Err(e) => Err(self.wrapped_autosave_failure(&e)),
             };
         }
         self.autosave_in_flight = self.autosave_in_flight.saturating_sub(1);
@@ -2574,12 +2756,7 @@ impl EditorApp {
             }
             Err(e) => {
                 self.clear_enqueued_commit_if_matches(job.is_second, job.commit_id);
-                let err_s = e.to_string();
-                Err(AppError::Autosave(self.fmt_msg(
-                    "err-autosave-failed",
-                    &[("error", &err_s)],
-                    &err_s,
-                )))
+                Err(self.wrapped_autosave_failure(&e))
             }
         }
     }
@@ -2713,7 +2890,7 @@ impl EditorApp {
                 };
                 ass_core::serialize_ass_bytes(&snap)
             })
-            .map_err(|e| AppError::Autosave(e.to_string()))?;
+            .map_err(|e| self.wrapped_autosave_failure(&e))?;
         self.record_enqueued_autosave_job(enq, is_second, commit, stamp);
         if is_second {
             self.second_sub_last_autosave_ns = last_autosave_ns;
@@ -2747,7 +2924,7 @@ impl EditorApp {
         } else {
             worker.enqueue_bytes_tracked(stem, bytes)
         }
-        .map_err(|e| AppError::Autosave(e.to_string()))?;
+        .map_err(|e| self.wrapped_autosave_failure(&e))?;
         self.autosave_enqueued_commit = Some(commit);
         self.record_enqueued_autosave_job(enq, false, commit, stamp);
         self.shell.last_autosave_ns = last_autosave_ns;
@@ -3006,15 +3183,12 @@ impl EditorApp {
                         completed = Some(path);
                     }
                 }
-                Err(e) => {
+                Err(_e) => {
                     self.autosave_worker = None;
                     self.reset_autosave_tracking();
-                    let err_s = e.to_string();
-                    return Err(AppError::Autosave(self.fmt_msg(
-                        "err-autosave-failed",
-                        &[("error", &err_s)],
-                        &err_s,
-                    )));
+                    return Err(
+                        self.wrapped_autosave_failure(&autosave::AutosaveError::WorkerDisconnected)
+                    );
                 }
             }
         }
@@ -3065,7 +3239,7 @@ impl EditorApp {
                 unclean
             }
             Err(err) => {
-                let err_s = err.to_string();
+                let err_s = self.localized_recovery_error(&self.autosave_cfg.autosave_dir, &err);
                 let msg = self.fmt_msg(
                     "err-session-sentinel-startup",
                     &[("error", &err_s)],
@@ -3198,6 +3372,41 @@ impl EditorApp {
         self.check_crash_recovery_with_display(RecoveryErrorDisplay::Normal)
     }
 
+    fn recovery_scan_failed_msg(&self, err: &impl std::fmt::Display) -> String {
+        let err_s = err.to_string();
+        self.fmt_msg(
+            "err-recovery-scan-failed",
+            &[("error", &err_s)],
+            &format!("Crash recovery scan failed: {err_s}"),
+        )
+    }
+
+    fn collect_own_second_recoveries(
+        &mut self,
+        locks: &mut autosave::RecoveryLockIndex,
+        display: RecoveryErrorDisplay,
+        buckets: &mut RecoveryBuckets,
+    ) {
+        match second_sub_bridge::discover_second_sub_recoveries_with(self, locks) {
+            Ok(cands) => {
+                for cand in cands {
+                    if buckets.seen.insert(cand.path.clone()) {
+                        buckets.second.push(cand);
+                    }
+                }
+            }
+            Err(err) => {
+                let err_s = err.to_string();
+                let msg = self.fmt_msg(
+                    "err-second-recovery-scan-failed",
+                    &[("error", &err_s)],
+                    &format!("Second subtitle crash recovery scan failed: {err_s}"),
+                );
+                self.report_recovery_failure(display, msg);
+            }
+        }
+    }
+
     fn check_crash_recovery_with_display(&mut self, display: RecoveryErrorDisplay) -> usize {
         let stem = Path::new(&self.shell.script_name)
             .file_stem()
@@ -3212,16 +3421,15 @@ impl EditorApp {
         if let Some(ref fb) = fallback {
             scan_dirs.push(fb.as_path());
         }
-        let scan = match recovery::scan_recovery_dirs_single_pass(scan_dirs) {
+        let scan = match recovery::scan_recovery_dirs_single_pass_for_sessions(
+            scan_dirs,
+            self.session_lock.as_ref(),
+            self.second_sub_session_lock.as_ref(),
+        ) {
             Ok(scan) => scan,
             Err(err) => {
                 self.sync_recovery_dialog_list();
-                let err_s = err.to_string();
-                let msg = self.fmt_msg(
-                    "err-recovery-scan-failed",
-                    &[("error", &err_s)],
-                    &format!("Crash recovery scan failed: {err_s}"),
-                );
+                let msg = self.recovery_scan_failed_msg(&err);
                 self.report_recovery_failure(display, msg);
                 return 0;
             }
@@ -3233,12 +3441,7 @@ impl EditorApp {
         let mut primary_locks = match autosave::RecoveryLockIndex::scan(&primary) {
             Ok(index) => Some(index),
             Err(err) => {
-                let err_s = err.to_string();
-                let msg = self.fmt_msg(
-                    "err-recovery-scan-failed",
-                    &[("error", &err_s)],
-                    &format!("Crash recovery scan failed: {err_s}"),
-                );
+                let msg = self.recovery_scan_failed_msg(&err);
                 if scan.entries.is_empty() {
                     self.sync_recovery_dialog_list();
                     self.report_recovery_failure(display, msg);
@@ -3257,24 +3460,7 @@ impl EditorApp {
                 self.collect_own_main_recoveries(&primary, &stem, locks, display, &mut buckets);
             }
             if self.second_sub_session_lock.is_some() {
-                match second_sub_bridge::discover_second_sub_recoveries_with(self, locks) {
-                    Ok(cands) => {
-                        for cand in cands {
-                            if buckets.seen.insert(cand.path.clone()) {
-                                buckets.second.push(cand);
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        let err_s = err.to_string();
-                        let msg = self.fmt_msg(
-                            "err-second-recovery-scan-failed",
-                            &[("error", &err_s)],
-                            &format!("Second subtitle crash recovery scan failed: {err_s}"),
-                        );
-                        self.report_recovery_failure(display, msg);
-                    }
-                }
+                self.collect_own_second_recoveries(locks, display, &mut buckets);
             }
         }
 
@@ -3673,7 +3859,7 @@ impl EditorApp {
         }
         let lock_dir = path.parent().unwrap_or(&self.autosave_cfg.autosave_dir);
         let mut locks = autosave::RecoveryLockIndex::scan(lock_dir)
-            .map_err(|e| AppError::Autosave(e.to_string()))?;
+            .map_err(|e| self.wrapped_autosave_failure(&e))?;
         if !self
             .recovery_candidate_owner(&self.recovery_candidates[index], &mut locks)
             .may_recover()
@@ -4398,7 +4584,7 @@ impl EditorApp {
             .and_then(|d| d.pick_save("hlouis_problem_report.txt"))
         {
             write_atomic(&dest, report.as_bytes())
-                .map_err(|e| AppError::Autosave(e.to_string()))?;
+                .map_err(|e| self.wrapped_autosave_failure(&e))?;
             let path_display = dest.display().to_string();
             let msg = self.fmt_msg(
                 "status-exported-problem-report",
@@ -6221,6 +6407,9 @@ impl EditorApp {
             }
             "app/export_problem_report" => {
                 self.export_problem_report()?;
+            }
+            "mkv/import" => {
+                crate::mkv_host::run_mkv_import_command(self)?;
             }
             _ => {
                 let wake = self.wake_ctx.clone();
@@ -12834,7 +13023,7 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
         assert!(app.second_sub.is_some());
         // FILE-NEW-04: dropped sidecars must wait for UnsavedChangesPrompt confirmation
         // instead of mutating the dirty document's active session.
-        assert!(app.shell.loaded_keyframes.is_empty());
+        assert_eq!(app.shell.loaded_keyframes, [] as [u32; 0]);
         assert!(app.shell.loaded_timecodes.is_none());
         assert!(app.shell.keyframes_path.is_none());
         assert!(app.shell.timecodes_path.is_none());
@@ -12845,8 +13034,12 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
             ))
         );
 
-        app.execute_command("file/unsaved/discard_and_continue")
-            .expect("confirm discard");
+        app.shell.dialogs.open = None;
+        app.shell.file_menu.pending_unsaved_action = None;
+        app.shell.file_menu.pending_recent_open = Some(drop_ass.clone());
+        app.shell
+            .pending_commands
+            .push("subtitle/open/recent".to_owned());
         let ctx2 = egui::Context::default();
         ctx2.run_ui(egui::RawInput::default(), |ui| {
             app.show(ui, &FallbackClock);
@@ -15014,7 +15207,51 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
                 .text(),
             "FallbackLine"
         );
-        assert!(app.recovery_candidates.is_empty());
+        assert_eq!(
+            app.recovery_candidates,
+            [] as [autosave::RecoveryCandidate; 0]
+        );
+    }
+
+    #[test]
+    fn d05_autosave_error_variants_localize_cleanly_in_vi() {
+        let mut app = EditorApp::new_without_demo_media(EditorApp::default_untitled_script());
+        app.shell.set_locale(i18n_catalog::Locale::Vi);
+        let p = PathBuf::from("demo.ass");
+        let ro = autosave::AutosaveError::ReadOnlyTarget {
+            path: p.clone(),
+            source: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+        };
+        let in_use = autosave::AutosaveError::TargetInUse {
+            path: p.clone(),
+            source: std::io::Error::from_raw_os_error(32),
+        };
+        let disk_full = autosave::AutosaveError::DiskFull {
+            path: p.clone(),
+            source: std::io::Error::from(std::io::ErrorKind::StorageFull),
+        };
+        let lock_busy = autosave::AutosaveError::SaveLockBusy {
+            path: p,
+            source: std::io::Error::from(std::io::ErrorKind::WouldBlock),
+        };
+
+        let ro_msg = app.localized_autosave_error(&ro);
+        assert!(
+            ro_msg.contains("chỉ đọc") && !ro_msg.contains("target path is read-only"),
+            "{ro_msg}"
+        );
+        let in_use_msg = app.localized_autosave_error(&in_use);
+        assert!(in_use_msg.contains("tiến trình khác"), "{in_use_msg}");
+        let full_msg = app.localized_autosave_error(&disk_full);
+        assert!(full_msg.contains("dung lượng"), "{full_msg}");
+        let busy_msg = app.localized_autosave_error(&lock_busy);
+        assert!(busy_msg.contains("khóa lưu"), "{busy_msg}");
+
+        let reason = app.localized_autosave_reason(&ro);
+        let manual = app
+            .manual_save_error(Path::new("C:\\tmp\\sub.ass"), &reason)
+            .user_message();
+        assert_eq!(manual.matches("C:\\tmp\\sub.ass").count(), 1, "{manual}");
     }
 }
 

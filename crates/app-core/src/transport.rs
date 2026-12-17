@@ -2640,11 +2640,11 @@ impl EditorApp {
                         | "file/microdvd_fps_confirmed"
                         | "file/txt_import_confirmed"
                 ) {
-                    crate::file_menu::show_error_loading_modal(self, &e.to_string());
+                    crate::file_menu::show_error_loading_modal(self, &e.user_message());
                 } else if cmd.starts_with("dialog/") && self.shell.dialogs.open.is_some() {
-                    self.notify_dialog_inline_error(format!("{cmd}: {e}"));
+                    self.notify_dialog_inline_error(e.user_message());
                 } else {
-                    self.notify_error(format!("{cmd}: {e}"));
+                    self.notify_error(e.user_message());
                 }
             }
         }
@@ -2806,11 +2806,7 @@ impl EditorApp {
                 }
             }
             "mkv/import" => {
-                if self.transport.mkv_picker_for_second_sub.is_some() {
-                    crate::second_sub_bridge::import_selected_second_sub_mkv_track(self)?;
-                } else {
-                    crate::mkv_host::start_mkv_import_job(self)?;
-                }
+                crate::mkv_host::run_mkv_import_command(self)?;
             }
             "mkv/replace_confirmed" => {
                 crate::mkv_host::confirm_video_replacement_without_save(self)?;

@@ -1,7 +1,7 @@
 use i18n_catalog::{Catalog, Locale};
 
 #[test]
-fn w23_file_closeout_en_vi_parity_and_vi_polish() {
+fn w23_file_closeout_en_vi_key_parity() {
     let en = Catalog::for_locale(Locale::En);
     let vi = Catalog::for_locale(Locale::Vi);
 
@@ -61,20 +61,18 @@ fn w23_file_closeout_en_vi_parity_and_vi_polish() {
     ];
     let mut buf = String::new();
     for &(key, args) in required_formatted {
-        assert!(
-            en.format_into(key, args, &mut buf),
-            "EN format failed `{key}`"
-        );
+        assert!(en.format_into(key, args, &mut buf), "EN `{key}` failed");
         let en_out = buf.clone();
-        assert!(
-            vi.format_into(key, args, &mut buf),
-            "VI format failed `{key}`"
-        );
+        assert!(vi.format_into(key, args, &mut buf), "VI `{key}` failed");
         assert!(!buf.trim().is_empty(), "empty VI format `{key}`");
         assert_ne!(en_out, buf, "VI `{key}` must differ from EN");
     }
+}
 
-    // Defect #7: no raw "Save As" in VI recovered-autosave status message.
+#[test]
+fn w23_file_closeout_vi_polish_and_webvtt_loss_copy() {
+    let vi = Catalog::for_locale(Locale::Vi);
+
     let autosave_vi = vi
         .get("status-opened-autosave")
         .expect("status-opened-autosave");
@@ -87,7 +85,6 @@ fn w23_file_closeout_en_vi_parity_and_vi_polish() {
         "VI status-opened-autosave must use Vietnamese Save As label: {autosave_vi}"
     );
 
-    // Defect #7 / #29: JumpTo unified to "Nhảy tới", MKV unified to "rãnh", keyframes unified to "khung hình khóa".
     for jump_key in ["menu-vid-jump", "tb-main-jump-to", "status-jumped-no-video"] {
         let val = vi
             .get(jump_key)
@@ -111,8 +108,9 @@ fn w23_file_closeout_en_vi_parity_and_vi_polish() {
         let val = vi
             .get(mkv_key)
             .unwrap_or_else(|| panic!("missing {mkv_key}"));
+        let without_vars = val.replace("$track", "");
         assert!(
-            !val.to_ascii_lowercase().contains("track"),
+            !without_vars.to_ascii_lowercase().contains("track"),
             "VI `{mkv_key}` still mixes English `track`: `{val}`"
         );
     }
@@ -154,8 +152,13 @@ fn w23_file_closeout_en_vi_parity_and_vi_polish() {
             "VI `{sec_key}` should unify to `phụ đề phụ`, got `{val}`"
         );
     }
+}
 
-    // Defect #20 / #26: dlg-second-vtt-loss must reflect CORE-16 WebVTT preservation in BOTH EN and VI.
+#[test]
+fn w23_file_closeout_webvtt_loss_copy() {
+    let en = Catalog::for_locale(Locale::En);
+    let vi = Catalog::for_locale(Locale::Vi);
+
     let vtt_en = en
         .get("dlg-second-vtt-loss")
         .expect("dlg-second-vtt-loss EN");

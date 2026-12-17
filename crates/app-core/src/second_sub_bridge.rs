@@ -938,14 +938,61 @@ impl EditorApp {
         save_per_file_prefs(self);
     }
 
+    fn second_sub_error_to_app(&self, err: SecondSubError) -> AppError {
+        match err {
+            SecondSubError::Io(io_err) => AppError::Document(self.localized_io_reason(&io_err)),
+            SecondSubError::Format(fmt_err) => {
+                AppError::Document(fmt_err.localized_message(&self.shell.catalog))
+            }
+            SecondSubError::ZeroEvents(path) => AppError::Document(self.fmt_msg(
+                "err-second-sub-zero-events",
+                &[("path", &path)],
+                &format!("No subtitle cues or lines found in {path}."),
+            )),
+            SecondSubError::UnsupportedFormat(fmt) => AppError::Document(self.fmt_msg(
+                "err-second-sub-unsupported",
+                &[("format", &fmt)],
+                &format!("Unsupported second subtitle format: {fmt}"),
+            )),
+            SecondSubError::MkvImport(imp_err) => AppError::Mkv(
+                crate::mkv_host::format_mkv_import_failed(self, &imp_err.to_string()),
+            ),
+            SecondSubError::MkvTrackNotFound { .. } | SecondSubError::Mkv(_) => {
+                let msg = err.to_string();
+                AppError::Mkv(msg)
+            }
+            SecondSubError::ReadOnly => AppError::Document(
+                self.shell
+                    .catalog
+                    .get("err-second-sub-readonly")
+                    .unwrap_or("Second subtitle is read-only; switch to editable mode first.")
+                    .to_owned(),
+            ),
+            SecondSubError::NoSavePath => AppError::Document(
+                self.shell
+                    .catalog
+                    .get("err-second-sub-no-path")
+                    .unwrap_or("Second subtitle has no file path; use Save As.")
+                    .to_owned(),
+            ),
+            SecondSubError::Document(doc_err) => {
+                AppError::Document(self.format_document_error(&doc_err))
+            }
+            SecondSubError::Autosave(auto_err) => {
+                AppError::Autosave(self.localized_autosave_error(&auto_err))
+            }
+            SecondSubError::EventIndexOutOfRange(_) => AppError::Edit(err.to_string()),
+        }
+    }
+
     /// Opens a second subtitle file (honoring pre-selected Mode A/B in `second_sub_ui.editable`).
     ///
     /// # Errors
-    /// Returns [`AppError::Document`] if reading or parsing `path` fails.
+    /// Returns [`AppError`] if reading or parsing `path` fails.
     pub fn open_second_subtitle(&mut self, path: &Path) -> Result<(), AppError> {
         crate::file_menu::reject_directory_open(self, path)?;
         let ctrl =
-            SecondSubController::open_path(path).map_err(|e| AppError::Document(e.to_string()))?;
+            SecondSubController::open_path(path).map_err(|e| self.second_sub_error_to_app(e))?;
         self.second_sub_recovery_origin_dir = None;
         self.attach_second_sub_ctrl(ctrl);
         let path_s = path.display().to_string();
@@ -1205,13 +1252,16 @@ impl EditorApp {
         self.shell
             .doc
             .flush_amend()
-            .map_err(|e| AppError::Document(e.to_string()))?;
+            .map_err(|e| AppError::Document(self.format_document_error(&e)))?;
         let Some(ref mut sec) = self.second_sub else {
             return Ok(false);
         };
-        sec.doc
-            .flush_amend()
-            .map_err(|e| AppError::Document(e.to_string()))?;
+        sec.doc.flush_amend().map_err(|e| {
+            AppError::Document(crate::EditorApp::format_document_error_with_catalog(
+                &self.shell.catalog,
+                &e,
+            ))
+        })?;
         sec.sync_index();
         let Some(cmd) = sec.build_copy_text_to_main_cmd(self.shell.doc.script(), row, None) else {
             return Ok(false);
@@ -1230,13 +1280,16 @@ impl EditorApp {
         self.shell
             .doc
             .flush_amend()
-            .map_err(|e| AppError::Document(e.to_string()))?;
+            .map_err(|e| AppError::Document(self.format_document_error(&e)))?;
         let Some(ref mut sec) = self.second_sub else {
             return Ok(false);
         };
-        sec.doc
-            .flush_amend()
-            .map_err(|e| AppError::Document(e.to_string()))?;
+        sec.doc.flush_amend().map_err(|e| {
+            AppError::Document(crate::EditorApp::format_document_error_with_catalog(
+                &self.shell.catalog,
+                &e,
+            ))
+        })?;
         sec.sync_index();
         let Some(cmd) =
             sec.build_use_second_timing_for_main_cmd(self.shell.doc.script(), row, None)
@@ -1264,13 +1317,16 @@ impl EditorApp {
         self.shell
             .doc
             .flush_amend()
-            .map_err(|e| AppError::Document(e.to_string()))?;
+            .map_err(|e| AppError::Document(self.format_document_error(&e)))?;
         let Some(ref mut sec) = self.second_sub else {
             return Ok(false);
         };
-        sec.doc
-            .flush_amend()
-            .map_err(|e| AppError::Document(e.to_string()))?;
+        sec.doc.flush_amend().map_err(|e| {
+            AppError::Document(crate::EditorApp::format_document_error_with_catalog(
+                &self.shell.catalog,
+                &e,
+            ))
+        })?;
         let res = sec
             .apply_main_timing_to_second(self.shell.doc.script(), row, None)
             .map_err(|e| AppError::Edit(e.to_string()))?;
@@ -1339,18 +1395,58 @@ impl EditorApp {
         update_second_sub_dirty_menu_flags(self);
     }
 
-    fn save_second_subtitle_as_inner(
-        &mut self,
+    fn prepare_second_sub_rebased_garbage(
+        &self,
         dest: &Path,
-        encoding_override: Option<(&str, bool)>,
-    ) -> Result<(), AppError> {
-        crate::file_menu::commit_pending_time_before_save(self, true);
+    ) -> Result<project::GarbageSectionPatch, AppError> {
         let fmt_is_ass = matches!(
             second_sub::detect_format(dest),
             None | Some(second_sub::SecondSubFormat::Ass)
         );
-        let rebased_garbage = {
-            let Some(ref sec) = self.second_sub else {
+        let Some(ref sec) = self.second_sub else {
+            return Err(AppError::Document(
+                self.shell
+                    .catalog
+                    .get("err-no-second-subtitle")
+                    .unwrap_or("no second subtitle is open")
+                    .to_owned(),
+            ));
+        };
+        if sec.mode != SecondSubMode::Editable {
+            return Err(self.second_sub_error_to_app(SecondSubError::ReadOnly));
+        }
+        if !fmt_is_ass {
+            return Ok(project::GarbageSectionPatch::Unchanged);
+        }
+        let old_dir = sec
+            .path
+            .as_deref()
+            .and_then(Path::parent)
+            .and_then(Path::to_str);
+        let origin_dir = self
+            .second_sub_recovery_origin_dir
+            .as_deref()
+            .and_then(Path::to_str);
+        Ok(match dest.parent().and_then(Path::to_str) {
+            Some(nd) => project::patch_rebased_project_links_for_save(
+                sec.doc.script(),
+                old_dir.or(origin_dir),
+                nd,
+            ),
+            None => project::GarbageSectionPatch::Unchanged,
+        })
+    }
+
+    fn encode_rebased_second_ass_bytes(
+        &mut self,
+        dest: &Path,
+        encoding_override: Option<(&str, bool)>,
+        rebased_garbage: &project::GarbageSectionPatch,
+        save_lock: &mut crate::LockedSaveDestination,
+        autobackup_err: Option<&str>,
+    ) -> Result<(String, bool, Vec<u8>), AppError> {
+        let (enc, has_bom, payload_res) = {
+            let Some(ref mut sec) = self.second_sub else {
                 return Err(AppError::Document(
                     self.shell
                         .catalog
@@ -1359,31 +1455,164 @@ impl EditorApp {
                         .to_owned(),
                 ));
             };
-            if sec.mode != SecondSubMode::Editable {
-                return Err(AppError::Document(SecondSubError::ReadOnly.to_string()));
-            }
-            if fmt_is_ass {
-                let old_dir = sec
-                    .path
-                    .as_deref()
-                    .and_then(Path::parent)
-                    .and_then(Path::to_str);
-                let origin_dir = self
-                    .second_sub_recovery_origin_dir
-                    .as_deref()
-                    .and_then(Path::to_str);
-                match dest.parent().and_then(Path::to_str) {
-                    Some(nd) => project::patch_rebased_project_links_for_save(
-                        sec.doc.script(),
-                        old_dir.or(origin_dir),
-                        nd,
-                    ),
-                    None => project::GarbageSectionPatch::Unchanged,
+            sec.doc.flush_amend().map_err(|e| {
+                AppError::Document(crate::EditorApp::format_document_error_with_catalog(
+                    &self.shell.catalog,
+                    &e,
+                ))
+            })?;
+            let (enc, bom) = match encoding_override {
+                Some((e, b)) => (e.to_owned(), b),
+                None => (sec.doc.encoding().to_owned(), sec.doc.has_bom()),
+            };
+            let res = Self::encode_ass_payload_bytes(
+                sec.doc.script(),
+                &enc,
+                bom,
+                rebased_garbage.clone(),
+            );
+            (enc, bom, res)
+        };
+        match payload_res {
+            Ok(bytes) => Ok((enc, has_bom, bytes)),
+            Err(crate::AssEncodeError::Unmappable { encoding, snap }) => {
+                if let Some(msg) = autobackup_err {
+                    self.push_log_line(format!("ERROR {msg}"));
                 }
-            } else {
-                project::GarbageSectionPatch::Unchanged
+                self.pending_save_destination = save_lock.observation.take();
+                let message = self.open_lossy_encoding_prompt(
+                    dialogs_model::LossyEncodingTarget::Second,
+                    dest,
+                    &encoding,
+                    &snap,
+                );
+                Err(AppError::UnmappableEncoding { encoding, message })
+            }
+            Err(crate::AssEncodeError::Format { message }) => {
+                if let Some(msg) = autobackup_err {
+                    self.push_log_line(format!("ERROR {msg}"));
+                }
+                let dest_s = dest.display().to_string();
+                let msg = self.fmt_msg(
+                    "warn-save-unmappable-chars",
+                    &[("encoding", &enc), ("path", &dest_s)],
+                    &format!(
+                        "Cannot save cleanly in {enc}: some characters cannot be \
+                         represented when saving '{dest_s}'."
+                    ),
+                );
+                self.shell.status_message.clone_from(&msg);
+                self.notice = Some(msg.clone());
+                Err(AppError::Document(format!("{msg}: {message}")))
+            }
+        }
+    }
+
+    fn finish_rebased_second_ass_save(
+        &mut self,
+        dest: &Path,
+        encoding_override: Option<(&str, bool)>,
+        rebased_garbage: project::GarbageSectionPatch,
+        mut save_lock: crate::LockedSaveDestination,
+        autobackup_err: Option<String>,
+    ) -> Result<(), AppError> {
+        let (enc, has_bom, bytes) = self.encode_rebased_second_ass_bytes(
+            dest,
+            encoding_override,
+            &rebased_garbage,
+            &mut save_lock,
+            autobackup_err.as_deref(),
+        )?;
+        let meta = match autosave::write_atomic_metadata_with_publication(
+            dest,
+            &bytes,
+            false,
+            save_lock.publication,
+        ) {
+            Ok(m) => m,
+            Err(error) => {
+                if let Some(msg) = autobackup_err {
+                    self.push_log_line(format!("ERROR {msg}"));
+                }
+                return Err(self.manual_atomic_save_error(dest, &error));
             }
         };
+        let stamp = document::DiskStamp::from_bytes(&meta, bytes);
+        if let Some(ref mut sec) = self.second_sub {
+            crate::EditorApp::apply_garbage_patch_to_doc(&mut sec.doc, rebased_garbage);
+            sec.mark_saved_at_path_with_bom(dest, SecondSubFormat::Ass, &enc, has_bom, Some(stamp));
+        }
+        let path_changed = save_lock.path_changed;
+        drop(save_lock);
+        self.finish_second_sub_save(path_changed);
+        self.notify_second_sub_saved(dest, autobackup_err);
+        Ok(())
+    }
+
+    fn notify_second_sub_saved(&mut self, dest: &Path, autobackup_err: Option<String>) {
+        let dest_s = dest.display().to_string();
+        let saved_msg = self.fmt_msg(
+            "status-saved-second-sub",
+            &[("path", &dest_s)],
+            &format!("Saved second subtitle: {dest_s}"),
+        );
+        self.notify_status(saved_msg);
+        if let Some(msg) = autobackup_err {
+            self.notify_error(msg);
+        }
+    }
+
+    fn map_second_sub_save_error(
+        &mut self,
+        dest: &Path,
+        save_lock: &mut crate::LockedSaveDestination,
+        autobackup_err: Option<String>,
+        e: SecondSubError,
+    ) -> AppError {
+        if let Some(msg) = autobackup_err {
+            self.push_log_line(format!("ERROR {msg}"));
+        }
+        let unmappable_enc = match e {
+            SecondSubError::Format(SubtitleFormatError::UnmappableCharacters { ref encoding })
+            | SecondSubError::Document(document::DocumentError::SubtitleFormat(
+                SubtitleFormatError::UnmappableCharacters { ref encoding },
+            )) => Some(encoding.clone()),
+            _ => None,
+        };
+        if let Some(encoding) = unmappable_enc {
+            let snap_text = self.second_sub.as_ref().map_or_else(String::new, |sec| {
+                let snap = sec.doc.snapshot_script_with_pending_amend();
+                ass_core::serialize_ass(&snap)
+            });
+            self.pending_save_destination = save_lock.observation.take();
+            let message = self.open_lossy_encoding_prompt(
+                dialogs_model::LossyEncodingTarget::Second,
+                dest,
+                &encoding,
+                &snap_text,
+            );
+            return AppError::UnmappableEncoding { encoding, message };
+        }
+        match e {
+            SecondSubError::Autosave(ref error)
+            | SecondSubError::Document(document::DocumentError::Autosave(ref error)) => {
+                self.manual_atomic_save_error(dest, error)
+            }
+            SecondSubError::Io(ref io_err) => self.map_manual_io_error(dest, io_err),
+            other => {
+                let msg = self.second_sub_error_to_app(other).user_message();
+                self.manual_save_error(dest, &msg)
+            }
+        }
+    }
+
+    fn save_second_subtitle_as_inner(
+        &mut self,
+        dest: &Path,
+        encoding_override: Option<(&str, bool)>,
+    ) -> Result<(), AppError> {
+        crate::file_menu::commit_pending_time_before_save(self, true);
+        let rebased_garbage = self.prepare_second_sub_rebased_garbage(dest)?;
         let mut save_lock = self.lock_save_destination(dest, true)?;
         let mut autobackup_err: Option<String> = None;
         if self.shell.applied_settings().autosave.backup_enabled
@@ -1399,103 +1628,13 @@ impl EditorApp {
             autobackup_err = Some(msg);
         }
         if !matches!(rebased_garbage, project::GarbageSectionPatch::Unchanged) {
-            let (enc, has_bom, payload_res) = {
-                let Some(ref mut sec) = self.second_sub else {
-                    return Err(AppError::Document(
-                        self.shell
-                            .catalog
-                            .get("err-no-second-subtitle")
-                            .unwrap_or("no second subtitle is open")
-                            .to_owned(),
-                    ));
-                };
-                sec.doc
-                    .flush_amend()
-                    .map_err(|e| AppError::Document(e.to_string()))?;
-                let (enc, bom) = match encoding_override {
-                    Some((e, b)) => (e.to_owned(), b),
-                    None => (sec.doc.encoding().to_owned(), sec.doc.has_bom()),
-                };
-                let res = Self::encode_ass_payload_bytes(
-                    sec.doc.script(),
-                    &enc,
-                    bom,
-                    rebased_garbage.clone(),
-                );
-                (enc, bom, res)
-            };
-            let bytes = match payload_res {
-                Ok(b) => b,
-                Err(crate::AssEncodeError::Unmappable { encoding, snap }) => {
-                    if let Some(msg) = autobackup_err {
-                        self.push_log_line(format!("ERROR {msg}"));
-                    }
-                    self.pending_save_destination = save_lock.observation.take();
-                    let message = self.open_lossy_encoding_prompt(
-                        dialogs_model::LossyEncodingTarget::Second,
-                        dest,
-                        &encoding,
-                        &snap,
-                    );
-                    return Err(AppError::UnmappableEncoding { encoding, message });
-                }
-                Err(crate::AssEncodeError::Format { message }) => {
-                    if let Some(msg) = autobackup_err {
-                        self.push_log_line(format!("ERROR {msg}"));
-                    }
-                    let dest_s = dest.display().to_string();
-                    let msg = self.fmt_msg(
-                        "warn-save-unmappable-chars",
-                        &[("encoding", &enc), ("path", &dest_s)],
-                        &format!(
-                            "Cannot save cleanly in {enc}: some characters cannot be \
-                             represented when saving '{dest_s}'."
-                        ),
-                    );
-                    self.shell.status_message.clone_from(&msg);
-                    self.notice = Some(msg.clone());
-                    return Err(AppError::Document(format!("{msg}: {message}")));
-                }
-            };
-            let meta = match autosave::write_atomic_metadata_with_publication(
+            return self.finish_rebased_second_ass_save(
                 dest,
-                &bytes,
-                false,
-                save_lock.publication,
-            ) {
-                Ok(m) => m,
-                Err(error) => {
-                    if let Some(msg) = autobackup_err {
-                        self.push_log_line(format!("ERROR {msg}"));
-                    }
-                    return Err(self.manual_atomic_save_error(dest, &error));
-                }
-            };
-            let stamp = document::DiskStamp::from_bytes(&meta, bytes);
-            if let Some(ref mut sec) = self.second_sub {
-                crate::EditorApp::apply_garbage_patch_to_doc(&mut sec.doc, rebased_garbage);
-                sec.mark_saved_at_path_with_bom(
-                    dest,
-                    SecondSubFormat::Ass,
-                    &enc,
-                    has_bom,
-                    Some(stamp),
-                );
-            }
-            let path_changed = save_lock.path_changed;
-            drop(save_lock);
-            self.finish_second_sub_save(path_changed);
-            let dest_s = dest.display().to_string();
-            let saved_msg = self.fmt_msg(
-                "status-saved-second-sub",
-                &[("path", &dest_s)],
-                &format!("Saved second subtitle: {dest_s}"),
+                encoding_override,
+                rebased_garbage,
+                save_lock,
+                autobackup_err,
             );
-            self.notify_status(saved_msg);
-            if let Some(msg) = autobackup_err {
-                self.notify_error(msg);
-            }
-            return Ok(());
         }
         let save_res = {
             let Some(ref mut sec) = self.second_sub else {
@@ -1515,56 +1654,12 @@ impl EditorApp {
             }
         };
         if let Err(e) = save_res {
-            if let Some(msg) = autobackup_err {
-                self.push_log_line(format!("ERROR {msg}"));
-            }
-            let unmappable_enc = match e {
-                SecondSubError::Format(SubtitleFormatError::UnmappableCharacters {
-                    ref encoding,
-                })
-                | SecondSubError::Document(document::DocumentError::SubtitleFormat(
-                    SubtitleFormatError::UnmappableCharacters { ref encoding },
-                )) => Some(encoding.clone()),
-                _ => None,
-            };
-            if let Some(encoding) = unmappable_enc {
-                let snap_text = self.second_sub.as_ref().map_or_else(String::new, |sec| {
-                    let snap = sec.doc.snapshot_script_with_pending_amend();
-                    ass_core::serialize_ass(&snap)
-                });
-                self.pending_save_destination = save_lock.observation.take();
-                let message = self.open_lossy_encoding_prompt(
-                    dialogs_model::LossyEncodingTarget::Second,
-                    dest,
-                    &encoding,
-                    &snap_text,
-                );
-                return Err(AppError::UnmappableEncoding { encoding, message });
-            }
-            return Err(match &e {
-                SecondSubError::Autosave(error)
-                | SecondSubError::Document(document::DocumentError::Autosave(error)) => {
-                    self.manual_atomic_save_error(dest, error)
-                }
-                SecondSubError::Io(io_err) if autosave::is_sharing_violation_io_error(io_err) => {
-                    self.sharing_violation_save_error(dest, io_err)
-                }
-                _ => self.manual_save_error(dest, &e),
-            });
+            return Err(self.map_second_sub_save_error(dest, &mut save_lock, autobackup_err, e));
         }
         let path_changed = save_lock.path_changed;
         drop(save_lock);
         self.finish_second_sub_save(path_changed);
-        let dest_s = dest.display().to_string();
-        let saved_msg = self.fmt_msg(
-            "status-saved-second-sub",
-            &[("path", &dest_s)],
-            &format!("Saved second subtitle: {dest_s}"),
-        );
-        self.notify_status(saved_msg);
-        if let Some(msg) = autobackup_err {
-            self.notify_error(msg);
-        }
+        self.notify_second_sub_saved(dest, autobackup_err);
         Ok(())
     }
 

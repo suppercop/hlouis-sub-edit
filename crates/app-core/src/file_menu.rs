@@ -293,9 +293,8 @@ pub fn open_mkv_subtitles_or_auto_import(app: &mut EditorApp, path: &Path) -> Re
     reject_directory_open(app, path)?;
     app.transport.mkv_picker_for_second_sub = None;
     if app.wake_ctx.is_some() {
-        crate::mkv_host::start_mkv_scan_job(app, path);
+        crate::mkv_host::start_mkv_scan_job_for_open(app, path, true);
         app.mkv_picker_records_recent = true;
-        app.transport.mkv_picker_from_video = false;
         return Ok(());
     }
     let file = fs::File::open(path)?;
@@ -662,7 +661,7 @@ fn open_subtitle_any_format_inner(
                         .to_owned(),
                 ));
             }
-            Err(e) => return Err(AppError::Document(e.to_string())),
+            Err(e) => return Err(AppError::Document(e.localized_message(&app.shell.catalog))),
         }
     };
 
@@ -690,17 +689,23 @@ pub(crate) fn apply_opened_subtitle_script(
     let norm_enc = crate::dialogs_extra_bridge::normalize_encoding_label(detected_encoding);
     let has_bom = script.has_bom;
     let is_ass = format == SubtitleFormat::Ass;
-    for w in &warnings {
-        let trimmed = w.trim();
-        if !trimmed.is_empty() {
-            app.push_log_line(format!("WARN  {trimmed}"));
-        }
+    let localized_warnings: Vec<String> = warnings
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|w| !w.is_empty())
+        .map(|w| subtitle_formats::localize_warning(w, &app.shell.catalog))
+        .collect();
+    for w in &localized_warnings {
+        app.push_log_line(format!("WARN  {w}"));
     }
-    if !warnings.is_empty() {
-        let joined = format!(
-            "Subtitle open warnings ({}): {}",
-            path.display(),
-            warnings.join("; ")
+    if !localized_warnings.is_empty() {
+        let path_s = path.display().to_string();
+        let warns_s = localized_warnings.join("; ");
+        let joined = app.fmt_msg(
+            "warn-sub-open-warnings",
+            &[("path", &path_s), ("warnings", &warns_s)],
+            &format!("Subtitle open warnings ({path_s}): {warns_s}"),
         );
         match app.notice {
             Some(ref mut existing) => {
@@ -813,7 +818,7 @@ fn map_write_subtitle_error(
                 message,
             }
         }
-        other => AppError::Document(other.to_string()),
+        other => AppError::Document(other.localized_message(&app.shell.catalog)),
     }
 }
 
@@ -894,9 +899,12 @@ pub fn save_subtitle_any_format_for(
                         .to_owned(),
                 )
             })?;
-            sec.doc
-                .flush_amend()
-                .map_err(|e| AppError::Document(e.to_string()))?;
+            sec.doc.flush_amend().map_err(|e| {
+                AppError::Document(EditorApp::format_document_error_with_catalog(
+                    &app.shell.catalog,
+                    &e,
+                ))
+            })?;
             let bom = sec.doc.has_bom();
             if fmt == SubtitleFormat::Ass {
                 let old_dir = sec
@@ -941,7 +949,7 @@ pub fn save_subtitle_any_format_for(
         app.shell
             .doc
             .flush_amend()
-            .map_err(|e| AppError::Document(e.to_string()))?;
+            .map_err(|e| AppError::Document(app.format_document_error(&e)))?;
         let bom = app.shell.doc.has_bom();
         if fmt == SubtitleFormat::Ass {
             rebased_garbage = app.save_garbage_patch_for_dest(Some(dest));
@@ -974,10 +982,8 @@ pub fn save_subtitle_any_format_for(
         }
         return Err(app.manual_atomic_save_error(dest, &e));
     }
-    if let Some(msg) = autobackup_err {
-        app.notify_error(msg);
-    }
-    let stamp = Some(DiskStamp::from_bytes(&fs::metadata(dest)?, bytes));
+    let meta = fs::metadata(dest).map_err(|err| app.map_manual_io_error(dest, &err))?;
+    let stamp = Some(DiskStamp::from_bytes(&meta, bytes));
     let second_path_changed = save_lock.path_changed;
     drop(save_lock);
     if fmt == SubtitleFormat::Ass {
@@ -1020,6 +1026,11 @@ pub fn save_subtitle_any_format_for(
     }
     if !is_second && fmt == SubtitleFormat::Ass {
         app.shell.record_recent_file(dest.to_path_buf());
+    }
+    if let Some(msg) = autobackup_err {
+        app.notify_error(msg);
+    } else if !is_second {
+        app.notify_saved_file_status(dest);
     }
     Ok(())
 }
@@ -1599,7 +1610,7 @@ pub(crate) fn start_background_fonts_collect(app: &mut EditorApp) -> Result<(), 
     app.shell
         .doc
         .flush_amend()
-        .map_err(|e| AppError::Document(e.to_string()))?;
+        .map_err(|e| AppError::Document(app.format_document_error(&e)))?;
     let mode = app.shell.fonts_check.mode;
     let dest_str = app.shell.fonts_check.destination.trim().to_owned();
     let script_path = app.current_path.clone();
@@ -1984,13 +1995,14 @@ pub(crate) fn run_file_menu_host_command(
         }
         "file/fonts_collector/start" => {
             if let Err(err) = start_background_fonts_collect(app) {
+                let msg = err.user_message();
                 app.shell.fonts_check.running = false;
                 app.shell.fonts_check.log_lines.push(FontsLogLine {
-                    text: err.to_string(),
+                    text: msg.clone(),
                     is_error: true,
                 });
                 app.shell.fonts_check.bump_generation();
-                app.notify_error(err.to_string());
+                app.notify_error(msg);
             }
         }
         "file/fonts_collector/cancel" => {

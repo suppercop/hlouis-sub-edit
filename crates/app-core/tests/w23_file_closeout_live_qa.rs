@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use subtitle_formats::{SubtitleFormatError, encode_text_strict, is_invalid_binary_subtitle};
+use subtitle_formats::{encode_text_strict, is_invalid_binary_subtitle};
 use tempfile::tempdir;
 use ui_dialogs_extra::FontsCollectorMode;
 use ui_shell::file_menu_state::NonAssSaveRequest;
@@ -260,7 +260,6 @@ fn d03_non_ass_save_stl_limit_exceeded_localizes_in_vi_without_command_prefix() 
         stl_notice.contains("65535") || stl_notice.contains("65.535"),
         "STL limit notice must cite limit: {stl_notice}"
     );
-    let _unused = SubtitleFormatError::EmptyInput;
 }
 
 #[test]
@@ -568,9 +567,14 @@ fn d07_open_linked_files_prompt_and_errors_localize_sidecar_labels_in_vi() {
         notice.contains("Tệp âm thanh:"),
         "expected localized 'Tệp âm thanh:' in notice: {notice}"
     );
+    app.notice = None;
 
     let ctx = egui::Context::default();
-    let texts = pump_frame_texts(&mut app, &ctx).join("\n");
+    let mut texts_vec = Vec::new();
+    for _ in 0..3 {
+        texts_vec = pump_frame_texts(&mut app, &ctx);
+    }
+    let texts = texts_vec.join("\n");
     assert!(
         !texts.contains("Video File:"),
         "Open Linked Files dialog leaked raw 'Video File:':\n{texts}"

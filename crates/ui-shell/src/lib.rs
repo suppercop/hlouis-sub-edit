@@ -7277,6 +7277,7 @@ impl AppShell {
         self.dialogs.cleanup_on_close(ctx, timecodes);
         match self.dialogs.open {
             Some(ActiveDialog::AttachmentConflicts) => self.pending_attachment_batch = None,
+            Some(ActiveDialog::Export) => self.export_dialog.clear_status(),
             Some(ActiveDialog::SortLines) => self.sort_targets_second = false,
             Some(ActiveDialog::StyleManager | ActiveDialog::StyleEditor) => {
                 self.second_sub_ui.style_editor_targets_second = false;
@@ -7313,7 +7314,6 @@ impl AppShell {
                 | ActiveDialog::VideoDetails
                 | ActiveDialog::DummyVideo
                 | ActiveDialog::FrameCheck
-                | ActiveDialog::Export
                 | ActiveDialog::AudioEqualizer
                 | ActiveDialog::OpenAutosave
                 | ActiveDialog::UpdateChecker

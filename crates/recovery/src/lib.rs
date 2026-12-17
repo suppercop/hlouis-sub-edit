@@ -974,6 +974,8 @@ fn scan_one_recovery_dir(
     read_buf: &mut Vec<u8>,
     seen_files: &mut HashSet<PathBuf>,
     report: &mut MultiDirRecoveryScan,
+    own_main: Option<&autosave::SessionLock>,
+    own_second: Option<&autosave::SessionLock>,
 ) -> Result<bool, RecoveryError> {
     let (mut locks, scripts) =
         autosave::RecoveryLockIndex::scan_with_script_entries(dir).map_err(map_autosave_err)?;
@@ -988,7 +990,12 @@ fn scan_one_recovery_dir(
             read_buf,
             &mut report.warnings,
             &mut |file_name| {
-                locks.may_offer_name(file_name, None)
+                let own = if autosave::is_second_sub_autosave_filename(file_name) {
+                    own_second
+                } else {
+                    own_main
+                };
+                locks.may_offer_name(file_name, own)
                     && seen_files.insert(recovery_dedup_key(&entry.path()))
             },
         ) {
@@ -1013,6 +1020,24 @@ where
     I: IntoIterator<Item = P>,
     P: AsRef<Path>,
 {
+    scan_recovery_dirs_single_pass_for_sessions(dirs, None, None)
+}
+
+/// Variant of [`scan_recovery_dirs_single_pass`] that also treats snapshots belonging to the
+/// caller's active `own_main` / `own_second` session locks as inspectable (matching legacy
+/// single-directory recovery discovery warnings for corrupt snapshots).
+///
+/// # Errors
+/// Returns [`RecoveryError`] only if no directory could be read and at least one directory failed.
+pub fn scan_recovery_dirs_single_pass_for_sessions<I, P>(
+    dirs: I,
+    own_main: Option<&autosave::SessionLock>,
+    own_second: Option<&autosave::SessionLock>,
+) -> Result<MultiDirRecoveryScan, RecoveryError>
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<Path>,
+{
     let mut scan = MultiDirRecoveryScan::default();
     let mut seen_dirs = HashSet::new();
     let mut seen_files = HashSet::new();
@@ -1025,7 +1050,14 @@ where
         if dir.as_os_str().is_empty() || !seen_dirs.insert(recovery_dedup_key(dir)) {
             continue;
         }
-        match scan_one_recovery_dir(dir, &mut read_buf, &mut seen_files, &mut scan) {
+        match scan_one_recovery_dir(
+            dir,
+            &mut read_buf,
+            &mut seen_files,
+            &mut scan,
+            own_main,
+            own_second,
+        ) {
             Ok(dir_present) => {
                 if dir_present {
                     any_readable = true;

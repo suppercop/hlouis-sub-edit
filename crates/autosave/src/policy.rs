@@ -602,20 +602,31 @@ pub fn cleanup_untitled_autosaves(autosave_dir: &Path) -> Result<usize, Autosave
     cleanup_untitled_autosaves_for_pid(autosave_dir, std::process::id())
 }
 
-/// Strips a trailing `.<16 hex chars>` path-namespace hash suffix to produce a readable name.
+/// Strips a `.<16 hex chars>` path-namespace hash suffix (including before `.second`) to
+/// produce a readable display name.
 fn display_name_from_stem_key(stem_key: &str) -> String {
-    let base = if let Some((prefix, suffix)) = stem_key.rsplit_once('.')
-        && suffix.len() == 16
-        && suffix.bytes().all(|b| b.is_ascii_hexdigit())
-    {
-        prefix
-    } else {
-        stem_key
+    let (core, is_second) = match stem_key.strip_suffix(".second") {
+        Some(prefix) => (prefix, true),
+        None => (stem_key, false),
     };
-    if base.is_empty() {
-        "Untitled".to_owned()
+    let clean = match core.rsplit_once('.') {
+        Some((prefix, suffix))
+            if suffix.len() == 16 && suffix.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            prefix
+        }
+        _ => core,
+    };
+    if clean.is_empty() {
+        if is_second {
+            "Untitled.second".to_owned()
+        } else {
+            "Untitled".to_owned()
+        }
+    } else if is_second {
+        format!("{clean}.second")
     } else {
-        base.to_owned()
+        clean.to_owned()
     }
 }
 

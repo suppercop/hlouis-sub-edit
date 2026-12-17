@@ -140,8 +140,10 @@ fn file_new_07_recent_dedups_alias_case_and_uses_live_menu_shortcuts() {
 
     // 2. File menu renders dynamic shortcut from `shell.commands` instead of hardcoded `Ctrl+S`.
     let ctrl_s = KeyChord::from_parts(KeyChord::CTRL, "S").expect("ctrl+s");
+    let f2 = KeyChord::from_parts(0, "F2").expect("f2");
     for ctx_kind in HotkeyContext::ALL {
         let _ = shell.commands.unbind(ctx_kind, ctrl_s);
+        let _ = shell.commands.unbind(ctx_kind, f2);
     }
     shell.commands.rebind(
         HotkeyContext::Always,
@@ -157,8 +159,9 @@ fn file_new_07_recent_dedups_alias_case_and_uses_live_menu_shortcuts() {
     );
 
     let ctx = egui::Context::default();
-    let out1 = ctx.run_ui(base_raw(), |ui| shell.show(ui, None, None, &ZeroClock));
+    let mut out1 = ctx.run_ui(base_raw(), |ui| shell.show(ui, None, None, &ZeroClock));
     let texts1 = collect_text_shapes_and_positions(&out1.shapes);
+    out1.textures_delta.clear();
     let file_pos = texts1
         .iter()
         .find(|(t, _)| t == "File")
@@ -179,12 +182,14 @@ fn file_new_07_recent_dedups_alias_case_and_uses_live_menu_shortcuts() {
         pressed: false,
         modifiers: Modifiers::NONE,
     });
-    let _ = ctx.run_ui(click_raw, |ui| shell.show(ui, None, None, &ZeroClock));
-    let out_menu = ctx.run_ui(base_raw(), |ui| shell.show(ui, None, None, &ZeroClock));
+    let mut out_click = ctx.run_ui(click_raw, |ui| shell.show(ui, None, None, &ZeroClock));
+    out_click.textures_delta.clear();
+    let mut out_menu = ctx.run_ui(base_raw(), |ui| shell.show(ui, None, None, &ZeroClock));
     let menu_texts: Vec<String> = collect_text_shapes_and_positions(&out_menu.shapes)
         .into_iter()
         .map(|(t, _)| t)
         .collect();
+    out_menu.textures_delta.clear();
 
     assert!(
         menu_texts.iter().any(|t| t == "Save Subtitles"),
@@ -205,7 +210,8 @@ fn item_c_double_modal_picker_hotkeys_queue_at_most_one_command() {
     // 1. Double Ctrl+Shift+S in one frame must queue at most ONE `subtitle/save/as`.
     let mut shell = AppShell::new(ScriptFile::new_default());
     let ctx = egui::Context::default();
-    let _ = ctx.run_ui(base_raw(), |ui| shell.show(ui, None, None, &ZeroClock));
+    let mut out0 = ctx.run_ui(base_raw(), |ui| shell.show(ui, None, None, &ZeroClock));
+    out0.textures_delta.clear();
 
     let mut raw_save_as = base_raw();
     let ctrl_shift = Modifiers {
@@ -223,7 +229,8 @@ fn item_c_double_modal_picker_hotkeys_queue_at_most_one_command() {
             modifiers: ctrl_shift,
         });
     }
-    let _ = ctx.run_ui(raw_save_as, |ui| shell.show(ui, None, None, &ZeroClock));
+    let mut out1 = ctx.run_ui(raw_save_as, |ui| shell.show(ui, None, None, &ZeroClock));
+    out1.textures_delta.clear();
     let save_as_count = shell
         .pending_commands
         .iter()
@@ -238,7 +245,8 @@ fn item_c_double_modal_picker_hotkeys_queue_at_most_one_command() {
     // 2. Double Ctrl+O on clean doc must queue at most ONE `subtitle/open`.
     let mut shell_open = AppShell::new(ScriptFile::new_default());
     let ctx_open = egui::Context::default();
-    let _ = ctx_open.run_ui(base_raw(), |ui| shell_open.show(ui, None, None, &ZeroClock));
+    let mut out2 = ctx_open.run_ui(base_raw(), |ui| shell_open.show(ui, None, None, &ZeroClock));
+    out2.textures_delta.clear();
     let mut raw_open = base_raw();
     let ctrl = Modifiers {
         ctrl: true,
@@ -254,7 +262,8 @@ fn item_c_double_modal_picker_hotkeys_queue_at_most_one_command() {
             modifiers: ctrl,
         });
     }
-    let _ = ctx_open.run_ui(raw_open, |ui| shell_open.show(ui, None, None, &ZeroClock));
+    let mut out3 = ctx_open.run_ui(raw_open, |ui| shell_open.show(ui, None, None, &ZeroClock));
+    out3.textures_delta.clear();
     let open_count = shell_open
         .pending_commands
         .iter()
@@ -269,7 +278,8 @@ fn item_c_double_modal_picker_hotkeys_queue_at_most_one_command() {
 
 #[test]
 fn file_new_08_and_09_fonts_reset_attachments_status_clear_and_localized_unsaved_conjunction() {
-    let mut shell = AppShell::new(ScriptFile::new_default());
+    let (script, _) = make_single_line_script("initial");
+    let mut shell = AppShell::new(script);
 
     // 1. Opening Fonts Collector calls `prepare_new_run()`, clearing stale `log_lines`.
     shell.fonts_check.log_lines.push(FontsLogLine {
@@ -304,11 +314,15 @@ fn file_new_08_and_09_fonts_reset_attachments_status_clear_and_localized_unsaved
     shell.dialogs.open = Some(ActiveDialog::UnsavedChangesPrompt);
 
     let ctx = egui::Context::default();
-    let out = ctx.run_ui(base_raw(), |ui| shell.show(ui, None, None, &ZeroClock));
-    let texts: Vec<String> = collect_text_shapes_and_positions(&out.shapes)
-        .into_iter()
-        .map(|(t, _)| t)
-        .collect();
+    let mut texts = Vec::new();
+    for _ in 0..3 {
+        let mut out = ctx.run_ui(base_raw(), |ui| shell.show(ui, None, None, &ZeroClock));
+        texts = collect_text_shapes_and_positions(&out.shapes)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        out.textures_delta.clear();
+    }
     let combined = texts.join(" ");
     assert!(
         combined.contains(" và ") && !combined.contains(" & "),

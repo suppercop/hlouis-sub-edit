@@ -136,12 +136,6 @@ impl CachedMenuLabels {
         locale: Locale,
         commands: &commands::CommandRegistry,
     ) {
-        let key = (locale, commands.custom_bindings_hash());
-        if self.shortcuts_key == Some(key) {
-            return;
-        }
-        self.shortcuts_key = Some(key);
-        let is_vi = locale == Locale::Vi;
         const FILE_CMDS: [&str; 5] = [
             "subtitle/new",
             "subtitle/open",
@@ -149,6 +143,12 @@ impl CachedMenuLabels {
             "subtitle/save/as",
             "app/exit",
         ];
+        let key = (locale, commands.custom_bindings_hash());
+        if self.shortcuts_key == Some(key) {
+            return;
+        }
+        self.shortcuts_key = Some(key);
+        let is_vi = locale == Locale::Vi;
         for (slot, cmd_id) in self.file_shortcuts.iter_mut().zip(FILE_CMDS) {
             slot.clear();
             if let Some(lbl) = commands.primary_shortcut_label(cmd_id, is_vi) {

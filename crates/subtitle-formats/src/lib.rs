@@ -191,6 +191,157 @@ pub enum SubtitleFormatError {
     Io(#[from] std::io::Error),
 }
 
+impl SubtitleFormatError {
+    /// Formats this subtitle-format error using localized entries from `catalog`.
+    #[must_use]
+    pub fn localized_message(&self, catalog: &i18n_catalog::Catalog) -> String {
+        let fmt_key = |key: &str, args: &[(&str, &str)], fallback: String| {
+            let mut out = String::new();
+            if catalog.format_into(key, args, &mut out) {
+                out
+            } else {
+                fallback
+            }
+        };
+        match self {
+            Self::UnsupportedFormat(format) => fmt_key(
+                "err-sub-unsupported-format",
+                &[("format", format.as_str())],
+                self.to_string(),
+            ),
+            Self::EmptyInput => catalog
+                .get("err-sub-empty-input")
+                .map_or_else(|| self.to_string(), str::to_owned),
+            Self::InvalidEncoding(enc) => fmt_key(
+                "err-sub-invalid-encoding",
+                &[("encoding", enc.as_str())],
+                self.to_string(),
+            ),
+            Self::UnmappableCharacters { encoding } => fmt_key(
+                "err-sub-unmappable-chars",
+                &[("encoding", encoding.as_str())],
+                self.to_string(),
+            ),
+            Self::MicroDvdFpsRequired => catalog
+                .get("err-sub-microdvd-fps-required")
+                .map_or_else(|| self.to_string(), str::to_owned),
+            Self::LimitExceeded(detail) => {
+                if let Some(rest) = detail.strip_prefix("EBU STL supports at most ") {
+                    if let Some((max_s, tail)) = rest.split_once(" subtitles (got ")
+                        && let Some(count_s) = tail.strip_suffix(')')
+                    {
+                        return fmt_key(
+                            "err-sub-limit-stl-events",
+                            &[("max", max_s), ("count", count_s)],
+                            self.to_string(),
+                        );
+                    }
+                    if let Some(max_s) = rest.strip_suffix(" TTI blocks") {
+                        return fmt_key(
+                            "err-sub-limit-stl-tti",
+                            &[("max", max_s)],
+                            self.to_string(),
+                        );
+                    }
+                }
+                fmt_key(
+                    "err-sub-limit-exceeded",
+                    &[("detail", detail.as_str())],
+                    self.to_string(),
+                )
+            }
+            Self::ParseError(detail) => {
+                if matches!(
+                    detail.as_str(),
+                    "binary or control characters are not valid subtitle text"
+                        | "binary file cannot be loaded as text subtitles"
+                        | "binary data or unrecognized character encoding cannot be loaded as subtitles"
+                ) {
+                    return catalog
+                        .get("err-sub-binary-data")
+                        .map_or_else(|| self.to_string(), str::to_owned);
+                }
+                fmt_key(
+                    "err-sub-parse",
+                    &[("detail", detail.as_str())],
+                    self.to_string(),
+                )
+            }
+            Self::Io(err) => err.to_string(),
+        }
+    }
+}
+
+/// Localizes common open/parse warnings produced by subtitle format readers.
+#[must_use]
+pub fn localize_warning(warning: &str, catalog: &i18n_catalog::Catalog) -> String {
+    let fmt_key = |key: &str, args: &[(&str, &str)]| -> Option<String> {
+        let mut out = String::new();
+        catalog.format_into(key, args, &mut out).then_some(out)
+    };
+    let trimmed = warning.trim();
+    match trimmed {
+        "WebVTT header is missing blank line before first cue" => {
+            return catalog
+                .get("warn-vtt-header-missing-blank")
+                .map_or_else(|| trimmed.to_owned(), str::to_owned);
+        }
+        "WebVTT file is missing the WEBVTT header" => {
+            return catalog
+                .get("warn-vtt-missing-header")
+                .map_or_else(|| trimmed.to_owned(), str::to_owned);
+        }
+        "WebVTT cue ends earlier than start, clamped" => {
+            return catalog
+                .get("warn-vtt-cue-clamped")
+                .map_or_else(|| trimmed.to_owned(), str::to_owned);
+        }
+        "WebVTT file contains 0 subtitle cues" => {
+            return fmt_key("warn-sub-zero-cues", &[("format", "WebVTT")])
+                .unwrap_or_else(|| trimmed.to_owned());
+        }
+        "SRT file contains 0 subtitle cues" => {
+            return fmt_key("warn-sub-zero-cues", &[("format", "SRT")])
+                .unwrap_or_else(|| trimmed.to_owned());
+        }
+        "SSA file contains 0 subtitle events" => {
+            return fmt_key("warn-sub-zero-events", &[("format", "SSA")])
+                .unwrap_or_else(|| trimmed.to_owned());
+        }
+        "MicroDVD file contains 0 subtitle events" => {
+            return fmt_key("warn-sub-zero-events", &[("format", "MicroDVD")])
+                .unwrap_or_else(|| trimmed.to_owned());
+        }
+        "EBU STL file contains 0 subtitle events" => {
+            return fmt_key("warn-sub-zero-events", &[("format", "EBU STL")])
+                .unwrap_or_else(|| trimmed.to_owned());
+        }
+        _ => {}
+    }
+    if let Some(rest) = trimmed.strip_prefix("line ")
+        && let Some((line_no, msg)) = rest.split_once(": ")
+    {
+        let loc_msg = match msg {
+            "malformed WebVTT timing line" => catalog
+                .get("warn-vtt-malformed-timing")
+                .unwrap_or(msg)
+                .to_owned(),
+            "invalid WebVTT timestamp" => catalog
+                .get("warn-vtt-invalid-timestamp")
+                .unwrap_or(msg)
+                .to_owned(),
+            _ => msg.to_owned(),
+        };
+        if let Some(formatted) = fmt_key(
+            "warn-sub-line-detail",
+            &[("line", line_no), ("detail", loc_msg.as_str())],
+        ) {
+            return formatted;
+        }
+    }
+    trimmed.to_owned()
+}
+
 /// RFC 1456 VISCII mapping table for byte values `0x80..=0xFF`.
 const VISCII_HIGH_TABLE: [char; 128] = [
     '\u{1EA0}', '\u{1EAE}', '\u{1EB0}', '\u{1EB6}', '\u{1EA4}', '\u{1EA6}', '\u{1EA8}', '\u{1EAC}',

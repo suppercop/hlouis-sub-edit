@@ -525,7 +525,7 @@ fn rel01b_discard_allows_fallback_dir_protects_bare_temp_and_open_autosave_wires
         None,
     )
     .expect("write fallback snapshot");
-    let _fb_guard = CleanupFile(fb_written.path.clone());
+    let _fb_guard = CleanupFile(fb_written.clone());
 
     // Build a validly named snapshot in bare `%TEMP%` (outside primary and fallback subdirs).
     let staging = dir.path().join("staging");
@@ -537,15 +537,15 @@ fn rel01b_discard_allows_fallback_dir_protects_bare_temp_and_open_autosave_wires
         None,
     )
     .expect("write staging snapshot");
-    let bare_temp_name = staged.path.file_name().expect("file name").to_owned();
+    let bare_temp_name = staged.file_name().expect("file name").to_owned();
     let bare_temp_path = std::env::temp_dir().join(bare_temp_name);
-    fs::copy(&staged.path, &bare_temp_path).expect("copy to bare temp");
+    fs::copy(&staged, &bare_temp_path).expect("copy to bare temp");
     let _temp_guard = CleanupFile(bare_temp_path.clone());
 
     let mut app = new_app_in(dir.path());
     app.recovery_candidates = vec![
         RecoveryCandidate {
-            path: fb_written.path.clone(),
+            path: fb_written.clone(),
             modified: SystemTime::now(),
         },
         RecoveryCandidate {
@@ -557,7 +557,7 @@ fn rel01b_discard_allows_fallback_dir_protects_bare_temp_and_open_autosave_wires
         .expect("run discard command");
 
     assert!(
-        !fb_written.path.exists(),
+        !fb_written.exists(),
         "fallback recovery snapshot in hlouis-sub-edit-recovery must be discardable"
     );
     assert!(
@@ -601,7 +601,10 @@ fn file_new01_fonts_check_flushes_pending_editbox_text_and_time_before_scan() {
         .doc
         .amend_text(0, "typing", r"{\fnUncommittedF4Font}Updated")
         .expect("amend text");
-    assert_eq!(app.shell.doc.amended_text_line(), Some(0));
+    assert_eq!(
+        app.shell.doc.amended_text_line(),
+        Some((0, r"{\fnUncommittedF4Font}Updated"))
+    );
 
     // Simulate opening Fonts Collector directly via shell menu/toolbar command.
     app.shell.execute_command("tool/fonts_collector");

@@ -1518,7 +1518,7 @@ mod tests {
             second: 23,
             key: "LayoutResX",
         };
-        for (locale, action) in [(Locale::En, "one at a time"), (Locale::Vi, "từng track")] {
+        for (locale, action) in [(Locale::En, "one at a time"), (Locale::Vi, "từng rãnh")] {
             let mut state = MkvImportDialogState::default();
             state.record_import_result(Err(&err), &Catalog::for_locale(locale));
             let warning = state.status_warning.expect("visible conflict warning");

@@ -38,6 +38,24 @@ impl EditorApp {
             || self.transport.pending_sidecars.keyframes.is_some()
     }
 
+    fn localized_link_label<'a>(&'a self, key: &'a str) -> &'a str {
+        match key {
+            keys::VIDEO_FILE => self.shell.catalog.get("link-label-video").unwrap_or(key),
+            keys::AUDIO_FILE => self.shell.catalog.get("link-label-audio").unwrap_or(key),
+            keys::TIMECODES_FILE => self
+                .shell
+                .catalog
+                .get("link-label-timecodes")
+                .unwrap_or(key),
+            keys::KEYFRAMES_FILE => self
+                .shell
+                .catalog
+                .get("link-label-keyframes")
+                .unwrap_or(key),
+            _ => key,
+        }
+    }
+
     pub(super) fn link_prompt_paths(&self) -> String {
         let extras = &self.transport.pending_sidecars;
         [
@@ -47,7 +65,10 @@ impl EditorApp {
             (keys::KEYFRAMES_FILE, &extras.keyframes),
         ]
         .into_iter()
-        .filter_map(|(key, p)| p.as_ref().map(|p| format!("{key}: {}", p.display())))
+        .filter_map(|(key, p)| {
+            p.as_ref()
+                .map(|p| format!("{}: {}", self.localized_link_label(key), p.display()))
+        })
         .collect::<Vec<_>>()
         .join("\n")
     }
@@ -85,7 +106,11 @@ impl EditorApp {
             && let Some(path) = &declared
             && candidate.as_ref() != Some(path)
         {
-            errors.push(format!("{}: {}", keys::VIDEO_FILE, path.display()));
+            errors.push(format!(
+                "{}: {}",
+                self.localized_link_label(keys::VIDEO_FILE),
+                path.display()
+            ));
         }
         let video = candidate.filter(|p| self.video_path.as_ref() != Some(p));
         let script = std::path::absolute(sub_path).ok();
@@ -106,7 +131,22 @@ impl EditorApp {
                 || !path.is_absolute()
                 || !available(sub_path, &path)
             {
-                errors.push(format!("{label}: {}", path.display()));
+                let disp_label = match label {
+                    keys::VIDEO_FILE => self.shell.catalog.get("link-label-video").unwrap_or(label),
+                    keys::AUDIO_FILE => self.shell.catalog.get("link-label-audio").unwrap_or(label),
+                    keys::TIMECODES_FILE => self
+                        .shell
+                        .catalog
+                        .get("link-label-timecodes")
+                        .unwrap_or(label),
+                    keys::KEYFRAMES_FILE => self
+                        .shell
+                        .catalog
+                        .get("link-label-keyframes")
+                        .unwrap_or(label),
+                    _ => label,
+                };
+                errors.push(format!("{disp_label}: {}", path.display()));
                 return None;
             }
             Some(path)
