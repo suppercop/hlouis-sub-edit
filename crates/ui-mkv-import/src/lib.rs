@@ -1006,7 +1006,7 @@ pub fn show_mkv_import_dialog(
         .get("mkv-import-bitmap-disabled")
         .unwrap_or("Bitmap track unsupported");
     let encrypted_fallback = if catalog.locale() == Locale::Vi {
-        "Không thể nhập track Matroska đã mã hóa"
+        "Không thể nhập rãnh Matroska đã mã hóa"
     } else {
         "Encrypted Matroska track cannot be imported"
     };

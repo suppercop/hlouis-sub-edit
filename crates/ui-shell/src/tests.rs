@@ -5078,6 +5078,7 @@ fn w14_ui_shell_log_report_export_and_menu_cache_zero_misses() {
         .borrow_mut()
         .record_recent_file(std::path::PathBuf::from("C:\\subs\\ep_cache_test.ass"));
     h.run();
+    shell_rc.borrow().file_menu.wait_for_recent_probe();
     h.get_by_label("File").click();
     h.run();
     h.get_by_label("Recent").hover();

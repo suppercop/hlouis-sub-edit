@@ -641,16 +641,20 @@ impl FileMenuState {
     pub(crate) fn poll_and_prefetch_recent_probes(&self, ctx: &egui::Context) {
         self.poll_recent_probe_results();
         let sig = self.all_mru_sig();
-        if self.recent_probe.borrow().prefetch_sig == Some(sig) {
-            return;
-        }
+        let session_active = {
+            let probe = self.recent_probe.borrow();
+            if probe.prefetch_sig == Some(sig) {
+                return;
+            }
+            probe.session_active
+        };
         self.recent_probe.borrow_mut().prefetch_sig = Some(sig);
         let paths = self.collect_all_mru_paths_with_known();
         if !paths.is_empty() {
             let _ = self
                 .recent_probe
                 .borrow_mut()
-                .enqueue(paths, Some(ctx.clone()));
+                .enqueue(paths, session_active.then(|| ctx.clone()));
         }
     }
 

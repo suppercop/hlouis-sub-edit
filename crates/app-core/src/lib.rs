@@ -4094,17 +4094,21 @@ impl EditorApp {
                 .is_some_and(second_sub_bridge::second_sub_has_unsaved_changes)
     }
 
+    fn notify_open_failed(&mut self, err: &AppError) {
+        let err_s = err.user_message();
+        let msg = self.fmt_msg(
+            "err-open-failed",
+            &[("error", &err_s)],
+            &format!("Open failed: {err_s}"),
+        );
+        self.notify_error(msg);
+    }
+
     /// Opens a dropped batch in the command-line order: media, subtitles, keyframes/timecodes.
     pub(crate) fn open_drop_batch(&mut self, batch: DropBatch, ctx: &egui::Context) {
         for p in batch.media.into_iter().chain(batch.subs).chain(batch.aux) {
             if let Err(err) = self.open_any(&p, ctx) {
-                let err_s = err.to_string();
-                let msg = self.fmt_msg(
-                    "err-open-failed",
-                    &[("error", &err_s)],
-                    &format!("Open failed: {err_s}"),
-                );
-                self.notify_error(msg);
+                self.notify_open_failed(&err);
             }
         }
     }
@@ -4136,15 +4140,7 @@ impl EditorApp {
             for sub_path in batch.subs.drain(..) {
                 match file_menu::validate_dropped_subtitle_candidate(self, &sub_path) {
                     Ok(()) => valid_subs.push(sub_path),
-                    Err(err) => {
-                        let err_s = err.to_string();
-                        let msg = self.fmt_msg(
-                            "err-open-failed",
-                            &[("error", &err_s)],
-                            &format!("Open failed: {err_s}"),
-                        );
-                        self.notify_error(msg);
-                    }
+                    Err(err) => self.notify_open_failed(&err),
                 }
             }
             batch.subs = valid_subs;
