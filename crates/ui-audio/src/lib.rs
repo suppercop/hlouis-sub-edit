@@ -1775,8 +1775,28 @@ fn role_color(role: ColorRole, pal: &Palette) -> Color32 {
             rgba(pal.audio_karaoke_label)
         }
         ColorRole::WaveformPeak | ColorRole::WaveformRms => rgba(pal.audio_waveform),
-        ColorRole::SecondSubMarker | ColorRole::SecondSubHandle => rgba(pal.warning),
+        ColorRole::SecondSubMarker | ColorRole::SecondSubHandle => {
+            if theme::contrast(pal.audio_bg, pal.warning) >= 4.5 {
+                rgba(pal.warning)
+            } else {
+                rgba(pal.audio_waveform_selected)
+            }
+        }
     }
+}
+
+#[inline]
+fn snap_badge_text_color(bg: Rgba8, pal: &Palette) -> Color32 {
+    let mut best = pal.audio_bg;
+    let mut best_c = theme::contrast(bg, best);
+    for cand in [pal.text_inverse, pal.text_primary] {
+        let c = theme::contrast(bg, cand);
+        if c > best_c {
+            best_c = c;
+            best = cand;
+        }
+    }
+    rgba(best)
 }
 
 fn push_dashed_vertical_line(
@@ -1809,11 +1829,14 @@ fn push_second_sub_overlay(
 ) {
     let line_col = role_color(ColorRole::SecondSubMarker, palette);
     let handle_col = role_color(ColorRole::SecondSubHandle, palette);
+    let halo_col = with_alpha(rgba(palette.audio_bg), 220);
     let line_w = (1.5 / ppp.max(0.5)).max(1.0);
+    let halo_stroke = Stroke::new((line_w + 2.0).max(3.0), halo_col);
     let stroke = Stroke::new(line_w, line_col);
     for local_x in [overlay.start_x, overlay.end_x] {
         let sx = snap_px(rect.left() + local_x, ppp);
         if sx >= rect.left() && sx <= rect.right() {
+            push_dashed_vertical_line(shapes, sx, rect.top(), rect.bottom(), halo_stroke);
             push_dashed_vertical_line(shapes, sx, rect.top(), rect.bottom(), stroke);
         }
     }
@@ -1823,6 +1846,12 @@ fn push_second_sub_overlay(
             Pos2::new(rect.left() + h.x1, rect.top() + h.y1),
         );
         if hr.right() >= rect.left() && hr.left() <= rect.right() {
+            shapes.push(Shape::rect_stroke(
+                hr,
+                2.0,
+                Stroke::new(1.0, halo_col),
+                egui::StrokeKind::Outside,
+            ));
             shapes.push(Shape::rect_filled(hr, 2.0, handle_col));
         }
     }
@@ -4082,14 +4111,16 @@ pub fn show_audio_panel_with_snap(
             {
                 let hx = snap_px(rect.left() + state.viewport.ms_to_x(hint.time_ms), ppp);
                 if hx >= rect.left() && hx <= rect.right() {
-                    let badge_bg = if hint.is_keyframe {
-                        rgba(palette.audio_keyframe)
+                    let badge_bg_rgba = if hint.is_keyframe {
+                        palette.audio_keyframe
                     } else {
-                        rgba(palette.focus_ring)
+                        palette.audio_line_boundary
                     };
+                    let badge_bg = rgba(badge_bg_rgba);
                     let outer_halo = with_alpha(badge_bg, 45);
                     let inner_halo = with_alpha(badge_bg, 120);
-                    let badge_text_col = rgba(palette.text_inverse);
+                    let line_backing = with_alpha(rgba(palette.audio_bg), 220);
+                    let badge_text_col = snap_badge_text_color(badge_bg_rgba, palette);
                     if state.snap_badge_galley_key != (badge_text_col, generation) {
                         state.snap_badge_galleys = [None, None];
                         state.snap_badge_galley_key = (badge_text_col, generation);
@@ -4165,7 +4196,17 @@ pub fn show_audio_panel_with_snap(
                         ),
                         Shape::line_segment(
                             [Pos2::new(hx, rect.top()), Pos2::new(hx, rect.bottom())],
+                            Stroke::new(3.5 * (1.0 / ppp.max(0.5)), line_backing),
+                        ),
+                        Shape::line_segment(
+                            [Pos2::new(hx, rect.top()), Pos2::new(hx, rect.bottom())],
                             Stroke::new(2.0 * (1.0 / ppp.max(0.5)), badge_bg),
+                        ),
+                        Shape::rect_stroke(
+                            badge_rect,
+                            pill_h * 0.5,
+                            Stroke::new(1.0, line_backing),
+                            egui::StrokeKind::Outside,
                         ),
                         Shape::rect_filled(badge_rect, pill_h * 0.5, badge_bg),
                         Shape::galley(gpos, galley, badge_text_col),

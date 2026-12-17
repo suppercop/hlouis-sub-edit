@@ -1767,6 +1767,7 @@ impl AppShell {
             let mut sort_second_clicked = false;
             let mut chosen_auto_macro: Option<String> = None;
             let mut auto_menu_open = false;
+            let mut recent_host_menu_open = false;
             let mut recent_submenu_open = false;
             let mut recent_clicked: Option<(RecentMenuKind, PathBuf, bool)> = None;
             let mut next_help: Option<HelpTopic> = None;
@@ -1790,6 +1791,8 @@ impl AppShell {
                 ui.menu_button(self.cached_menu_labels.title(0), |ui| {
                     let pal = Arc::clone(&self.cached_palette);
                     wrap_top_menu_popup(ui, &pal, top_menu_space, |ui| {
+                    recent_host_menu_open = true;
+                    self.file_menu.ensure_recent_session_probe(ui.ctx());
                     ui.set_min_width(file_inner_w);
                     ui.set_max_width(file_inner_w);
                     ui.spacing_mut().item_spacing.y = 1.0;
@@ -3115,6 +3118,8 @@ impl AppShell {
                 ui.menu_button(self.cached_menu_labels.title(4), |ui| {
                     let pal = Arc::clone(&self.cached_palette);
                     wrap_top_menu_popup(ui, &pal, top_menu_space, |ui| {
+                    recent_host_menu_open = true;
+                    self.file_menu.ensure_recent_session_probe(ui.ctx());
                     ui.set_min_width(video_inner_w);
                     ui.set_max_width(video_inner_w);
                     ui.spacing_mut().item_spacing.y = 1.0;
@@ -3890,6 +3895,8 @@ impl AppShell {
                 ui.menu_button(self.cached_menu_labels.title(5), |ui| {
                     let pal = Arc::clone(&self.cached_palette);
                     wrap_top_menu_popup(ui, &pal, top_menu_space, |ui| {
+                    recent_host_menu_open = true;
+                    self.file_menu.ensure_recent_session_probe(ui.ctx());
                     ui.set_min_width(audio_inner_w);
                     ui.set_max_width(audio_inner_w);
                     ui.spacing_mut().item_spacing.y = 1.0;
@@ -5209,8 +5216,8 @@ impl AppShell {
             .rect,
         );
 
-            if !recent_submenu_open {
-                self.file_menu.invalidate_recent_exists_cache();
+            if !recent_submenu_open && !recent_host_menu_open {
+                self.file_menu.end_recent_probe_session();
             }
             if let Some(topic) = next_help {
                 self.dialogs.open = Some(ActiveDialog::Help(topic));

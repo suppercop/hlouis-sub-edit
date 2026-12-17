@@ -7370,6 +7370,7 @@ fn recent_renamed_file_retains_row_and_explains_saved_path() {
         h.get_by_label(recent).hover();
         h.run();
         let row_label = format!("1. {filename}");
+        h.state().file_menu.wait_for_recent_probe();
         h.get_by_role_and_label(egui::accesskit::Role::Button, &row_label)
             .hover();
         h.run_steps(6);
@@ -8898,4 +8899,88 @@ fn w23_ui03_karaoke_sync_cache_invalidates_across_doc_replacement() {
             .is_some_and(ui_audio::KaraokeTimingController::is_dirty),
         "dirty karaoke state must not survive replacing the document with an identical line"
     );
+}
+
+#[test]
+fn w23_ui13_background_probe_does_not_block_ui_and_coalesces_generations() {
+    use std::sync::{Arc, Barrier, Mutex};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let valid_file = dir.path().join("valid.ass");
+    let missing_file = dir.path().join("missing.ass");
+    let folder_entry = dir.path().join("folder.ass");
+    std::fs::write(&valid_file, b"[Script Info]\n").expect("write valid");
+    std::fs::create_dir_all(&folder_entry).expect("create dir");
+
+    let mut state = file_menu_state::FileMenuState::default();
+    state.record_recent(valid_file.clone());
+    state.record_recent(missing_file.clone());
+    state.record_recent(folder_entry.clone());
+
+    let seen_gens: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+    let gen1_entered = Arc::new(Barrier::new(2));
+    let release_gen1 = Arc::new(Barrier::new(2));
+    let seen_c = Arc::clone(&seen_gens);
+    let entered_c = Arc::clone(&gen1_entered);
+    let release_c = Arc::clone(&release_gen1);
+
+    state.set_recent_probe_hook_for_tests(Some(Arc::new(move |gen_id| {
+        seen_c.lock().expect("lock").push(gen_id);
+        if gen_id == 1 {
+            entered_c.wait();
+            release_c.wait();
+        }
+    })));
+
+    let g1 = state
+        .enqueue_recent_probe_for_tests(vec![valid_file.clone()])
+        .expect("spawn g1");
+    assert_eq!(g1, 1);
+    gen1_entered.wait();
+
+    // Queue generation 2 and supersede it with generation 3 before gen 1 finishes.
+    let g2 = state
+        .enqueue_recent_probe_for_tests(vec![missing_file.clone()])
+        .expect("enqueue g2");
+    let g3 = state
+        .enqueue_recent_probe_for_tests(vec![
+            valid_file.clone(),
+            missing_file.clone(),
+            folder_entry.clone(),
+        ])
+        .expect("enqueue g3");
+    assert_eq!((g2, g3), (2, 3));
+
+    // UI-thread lookup MUST remain completely non-blocking while the background worker is paused.
+    let start = std::time::Instant::now();
+    let count = state.with_recent_kind(0, <[file_menu_state::RecentMenuEntry]>::len);
+    assert_eq!(count, 3);
+    assert!(
+        start.elapsed() < std::time::Duration::from_millis(50),
+        "UI-thread Recent query must not wait on in-flight background probe"
+    );
+
+    // Release gen 1 -> worker runs gen 3 cleanly and skips coalesced gen 2.
+    release_gen1.wait();
+    state.wait_for_recent_probe();
+    let _ = state.poll_recent_probe_results_for_tests();
+
+    let gens = seen_gens.lock().expect("lock").clone();
+    assert_eq!(
+        gens,
+        vec![1, 3],
+        "pending generation 2 must coalesce into generation 3 without blocking"
+    );
+
+    let entries = state.with_recent_kind(0, <[file_menu_state::RecentMenuEntry]>::to_vec);
+    let find_exists = |p: &std::path::PathBuf| {
+        entries
+            .iter()
+            .find(|e| &e.path == p)
+            .expect("entry present")
+            .exists
+    };
+    assert!(find_exists(&valid_file));
+    assert!(!find_exists(&missing_file));
+    assert!(!find_exists(&folder_entry));
 }

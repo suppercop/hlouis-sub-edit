@@ -343,7 +343,7 @@ pub struct AppShell {
     snap_index_key: Option<(u64, u64, u64, usize, bool)>,
     snap_index_epoch: u64,
     pub karaoke: Option<ui_audio::KaraokeTimingController>,
-    karaoke_sync_key: Option<(usize, u64, u32, u32)>,
+    karaoke_sync_key: Option<(u64, usize, u64, u32, u32)>,
     pub video: VideoPanelState,
     pub dialogs: DialogHostState,
     pub prefs_dialog: PreferencesDialogState,
@@ -474,8 +474,9 @@ pub struct AppShell {
     pub automation_script_action_id: Option<String>,
     /// True strictly on frames when the Automation dropdown menu is open (drives lazy load/validation).
     pub automation_menu_opened_this_frame: bool,
-    /// Cached `(commit_id, has_karaoke_templates)` check for `Automation -> Apply Karaoke Template...`.
-    kara_tpl_cache: Option<(u64, bool)>,
+    /// Cached `(doc_instance_id, commit_id, has_karaoke_templates)` check for
+    /// `Automation -> Apply Karaoke Template...`.
+    kara_tpl_cache: Option<(u64, u64, bool)>,
     /// Cached FNV-1a signature for Tab 2 live AE/Mocha motion data parsing.
     last_motion_parse_key: Option<(u64, u64)>,
     /// Live scene-detection indicator displayed right-aligned on the main icon toolbar (`#18`).
@@ -495,7 +496,8 @@ pub struct AppShell {
     detached_pos_applied: bool,
     last_detached_theme_dark: Option<bool>,
     last_detached_title_locale: Option<Locale>,
-    hlouis_clean_preview_key: Option<(u64, u64, hlouis_tools::CleanOptions)>,
+    last_second_sub_main_doc_id: Option<u64>,
+    hlouis_clean_preview_key: Option<(u64, u64, u64, hlouis_tools::CleanOptions)>,
     /// Undo budget last applied from Preferences. Every document installed through
     /// [`Self::install_doc`] (and every second subtitle) gets it, so New / Open / import never fall
     /// back to the `DocumentController` default while Settings say otherwise.
@@ -783,6 +785,7 @@ impl AppShell {
             detached_pos_applied: false,
             last_detached_theme_dark: None,
             last_detached_title_locale: None,
+            last_second_sub_main_doc_id: None,
             hlouis_clean_preview_key: None,
             undo_budget: UndoBudget::from_settings(&AppSettings::default()),
         };
@@ -1171,6 +1174,20 @@ impl AppShell {
         }
         self.undo_budget.apply_to(&mut doc);
         self.doc = doc;
+        if self.editbox.target_doc_slot == 0 {
+            self.editbox.invalidate_cache();
+        }
+        self.kara_tpl_cache = None;
+        self.hlouis_clean_preview_key = None;
+        self.dialogs.hlouis_clean_preview = None;
+        self.karaoke = None;
+        self.karaoke_sync_key = None;
+        self.cached_active_timing = None;
+        self.dialogue_timing_sync_key = None;
+        self.snap_index_key = None;
+        self.last_second_sub_main_doc_id = None;
+        self.second_sub_ui.panel_state.clear();
+        self.sync_script_style_names();
         // Only the custom destination and preferred mode survive a document switch.
         // In particular, never let a previous source override scale this script.
         self.dialogs.restore_resample_snapshot();
@@ -1569,6 +1586,7 @@ impl AppShell {
             let _ = self.doc.flush_amend();
         }
         let key = (
+            self.doc.instance_id(),
             self.doc.commit_id(),
             self.selection_fingerprint(),
             self.dialogs.hlouis_clean_opts,
@@ -3804,6 +3822,7 @@ impl AppShell {
         // W22 K2: dialogs and menus stay inside what the shell gets, i.e. under the host's
         // caption bar (drawn as a top panel before `show`), never over its native buttons.
         ui_theme::modal::set_client_rect(ui.ctx(), ui.available_rect_before_wrap());
+        self.file_menu.poll_and_prefetch_recent_probes(ui.ctx());
         let frame_now_ns = clock.now_ns();
         let dt_ms = if self.perf_last_frame_ns > 0 && frame_now_ns > self.perf_last_frame_ns {
             ((frame_now_ns - self.perf_last_frame_ns) as f32 * 1.0e-6).clamp(0.1, 2_000.0)
@@ -4484,6 +4503,7 @@ impl AppShell {
                                     .effective_event_text(active_idx)
                                     .unwrap_or_else(|| ev.text());
                                 let key = (
+                                    self.doc.instance_id(),
                                     active_idx,
                                     str_fnv_hash(eff_txt),
                                     ev.start().as_cs(),
@@ -4622,6 +4642,11 @@ impl AppShell {
                         .as_ref()
                         .or_else(|| self.playback.as_ref().map(PlaybackController::timecodes));
                     if let Some(ref sec) = second_sub {
+                        let main_doc_id = self.doc.instance_id();
+                        if self.last_second_sub_main_doc_id != Some(main_doc_id) {
+                            self.second_sub_ui.panel_state.clear();
+                            self.last_second_sub_main_doc_id = Some(main_doc_id);
+                        }
                         let panel_act = show_second_sub_panel_localized(
                             &mut child,
                             self.doc.script(),

@@ -1759,13 +1759,13 @@ fn actor_effect_suggestion_cache_hits_on_unchanged_non_text_revision() {
         sec.push_event(ev);
     }
     let mut cache = ComboSuggestionCache::default();
-    let s1 = cache.suggestions(&script, 1, true, "al", 8).to_vec();
+    let s1 = cache.suggestions(&script, 1, 1, true, "al", 8).to_vec();
     assert_eq!(s1, vec!["Alice".to_owned()]);
     assert!(cache.valid && cache.last_query_valid);
     let ptr_before = cache.filtered.as_ptr();
     let cap_before = cache.filtered.capacity();
 
-    let s2 = cache.suggestions(&script, 1, true, "al", 8).to_vec();
+    let s2 = cache.suggestions(&script, 1, 1, true, "al", 8).to_vec();
     assert_eq!(s2, vec!["Alice".to_owned()]);
     assert_eq!(cache.filtered.as_ptr(), ptr_before);
     assert_eq!(cache.filtered.capacity(), cap_before);
@@ -3394,7 +3394,10 @@ fn w16_editbox_line_switch_reuses_single_scroll_area_and_resets_offset() {
             "switching editbox to line {target} should reuse ScrollArea ID and settle in <=2 steps (took {steps})"
         );
         assert_eq!(
-            state.borrow().scroll_line_key.map(|(s, idx, _)| (s, idx)),
+            state
+                .borrow()
+                .scroll_line_key
+                .map(|(_, s, idx, _)| (s, idx)),
             Some((0, target))
         );
     }

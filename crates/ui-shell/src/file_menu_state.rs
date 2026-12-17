@@ -8,6 +8,7 @@ use recovery::{OpenAutosaveAction, OpenAutosaveDialogState, show_open_autosave_d
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 const AEGISUB_FPS_CHOICES: [(&str, Option<f64>); 12] = [
     ("From video (CFR)", None),
     ("15", Some(15.0)),
@@ -152,6 +153,184 @@ impl MenuIconAtlasCache {
 }
 
 type CachedRecentList = Option<(u64, Vec<RecentMenuEntry>)>;
+#[cfg(test)]
+type TestProbeHook = Arc<dyn Fn(u64) + Send + Sync>;
+
+#[inline]
+fn is_recent_regular_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
+}
+
+struct ProbeBatch {
+    gen_id: u64,
+    paths: Vec<PathBuf>,
+    ctx: Option<egui::Context>,
+}
+
+struct ProbeResultBatch {
+    gen_id: u64,
+    entries: Vec<(PathBuf, bool)>,
+}
+
+#[derive(Default)]
+struct ProbeInbox {
+    pending: Option<ProbeBatch>,
+    latest_gen: u64,
+    shutdown: bool,
+}
+
+struct RecentProbeState {
+    inbox: Arc<(Mutex<ProbeInbox>, Condvar)>,
+    done: Arc<(Mutex<u64>, Condvar)>,
+    tx: mpsc::Sender<ProbeResultBatch>,
+    rx: mpsc::Receiver<ProbeResultBatch>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    next_gen: u64,
+    applied_gen: u64,
+    prefetch_sig: Option<u64>,
+    session_active: bool,
+    session_sig: Option<u64>,
+    #[cfg(test)]
+    test_hook: Option<TestProbeHook>,
+}
+
+impl RecentProbeState {
+    fn new() -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            inbox: Arc::new((Mutex::new(ProbeInbox::default()), Condvar::new())),
+            done: Arc::new((Mutex::new(0), Condvar::new())),
+            tx,
+            rx,
+            worker: None,
+            next_gen: 0,
+            applied_gen: 0,
+            prefetch_sig: None,
+            session_active: false,
+            session_sig: None,
+            #[cfg(test)]
+            test_hook: None,
+        }
+    }
+
+    fn ensure_worker_started(&mut self) -> bool {
+        if self.worker.is_some() {
+            return true;
+        }
+        let inbox = Arc::clone(&self.inbox);
+        let done = Arc::clone(&self.done);
+        let tx = self.tx.clone();
+        #[cfg(test)]
+        let test_hook = self.test_hook.clone();
+        match std::thread::Builder::new()
+            .name("hlouis-recent-probe".to_owned())
+            .spawn(move || {
+                run_recent_probe_worker(
+                    &inbox,
+                    &done,
+                    &tx,
+                    #[cfg(test)]
+                    test_hook.as_ref(),
+                );
+            }) {
+            Ok(handle) => {
+                self.worker = Some(handle);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn enqueue(&mut self, paths: Vec<PathBuf>, ctx: Option<egui::Context>) -> Option<u64> {
+        if !self.ensure_worker_started() {
+            return None;
+        }
+        self.next_gen = self.next_gen.wrapping_add(1).max(1);
+        let gen_id = self.next_gen;
+        let mut guard = self.inbox.0.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.latest_gen = gen_id;
+        guard.pending = Some(ProbeBatch { gen_id, paths, ctx });
+        drop(guard);
+        self.inbox.1.notify_one();
+        Some(gen_id)
+    }
+}
+
+impl Drop for RecentProbeState {
+    fn drop(&mut self) {
+        if let Some(handle) = self.worker.take() {
+            {
+                let mut guard = self.inbox.0.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.shutdown = true;
+                guard.pending = None;
+            }
+            self.inbox.1.notify_all();
+            let _ = handle.join();
+        }
+    }
+}
+
+fn run_recent_probe_worker(
+    inbox: &(Mutex<ProbeInbox>, Condvar),
+    done: &(Mutex<u64>, Condvar),
+    tx: &mpsc::Sender<ProbeResultBatch>,
+    #[cfg(test)] test_hook: Option<&TestProbeHook>,
+) {
+    loop {
+        let batch = {
+            let mut guard = inbox.0.lock().unwrap_or_else(PoisonError::into_inner);
+            loop {
+                if guard.shutdown {
+                    return;
+                }
+                if let Some(b) = guard.pending.take() {
+                    break b;
+                }
+                guard = inbox.1.wait(guard).unwrap_or_else(PoisonError::into_inner);
+            }
+        };
+        #[cfg(test)]
+        if let Some(hook) = test_hook {
+            hook(batch.gen_id);
+        }
+        let superseded = {
+            let guard = inbox.0.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.shutdown || guard.latest_gen > batch.gen_id
+        };
+        if !superseded {
+            let mut entries = Vec::with_capacity(batch.paths.len());
+            for p in batch.paths {
+                let ok = is_recent_regular_file(&p);
+                entries.push((p, ok));
+            }
+            if tx
+                .send(ProbeResultBatch {
+                    gen_id: batch.gen_id,
+                    entries,
+                })
+                .is_ok()
+                && let Some(ref ctx) = batch.ctx
+            {
+                ctx.request_repaint();
+            }
+        }
+        let mut done_gen = done.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if batch.gen_id > *done_gen {
+            *done_gen = batch.gen_id;
+        }
+        done.1.notify_all();
+    }
+}
+
+fn wait_for_probe_gen(done: &(Mutex<u64>, Condvar), target_gen: u64) {
+    let mut done_gen = done.0.lock().unwrap_or_else(PoisonError::into_inner);
+    while *done_gen < target_gen {
+        done_gen = done
+            .1
+            .wait(done_gen)
+            .unwrap_or_else(PoisonError::into_inner);
+    }
+}
 
 /// Shell-side state for the Aegisub 3.5.1 + owner File & Video menu reworks.
 #[allow(clippy::struct_excessive_bools)]
@@ -218,12 +397,14 @@ pub struct FileMenuState {
     pub confirmed_second_vtt: Option<(u64, PathBuf, SecondVttChoice)>,
     /// Lazily built Cyber-HUD icon atlas covering File, Edit, and Subtitle menus.
     menu_icon_atlas: MenuIconAtlasCache,
-    /// Per-menu-session cache of `Path::exists()` checks so open Recent submenus do not hit disk
-    /// synchronously every frame.
+    /// Per-menu-session cache of regular-file probe results (`metadata(p).is_file()`) so open
+    /// Recent submenus never hit disk synchronously on the UI thread.
     recent_exists_cache: RefCell<HashMap<PathBuf, bool>>,
     /// Per-menu-session cache of formatted Recent entry vectors keyed by `(kind, list_len, limit)`
     /// so steady open-menu frames allocate zero bytes (`#185`).
     recent_entries_cache: RefCell<[CachedRecentList; 5]>,
+    /// Lazy background worker & coalesced generation state for off-thread Recent probing.
+    recent_probe: RefCell<RecentProbeState>,
 }
 
 impl Default for FileMenuState {
@@ -263,6 +444,7 @@ impl Default for FileMenuState {
             menu_icon_atlas: MenuIconAtlasCache::default(),
             recent_exists_cache: RefCell::new(HashMap::new()),
             recent_entries_cache: RefCell::new([None, None, None, None, None]),
+            recent_probe: RefCell::new(RecentProbeState::new()),
         }
     }
 }
@@ -291,13 +473,13 @@ fn remove_mru_path(list: &mut Vec<PathBuf>, path: &Path) {
     list.retain(|p| p.as_path() != path);
 }
 
-fn build_mru_entries_cached(
+fn build_mru_entries_from_map(
     list: &[PathBuf],
-    cache: &RefCell<HashMap<PathBuf, bool>>,
+    cache: &HashMap<PathBuf, bool>,
     limit: usize,
+    optimistic_pending: bool,
 ) -> Vec<RecentMenuEntry> {
     let cap = limit.clamp(1, 64);
-    let mut cache_ref = cache.borrow_mut();
     let mut out = Vec::with_capacity(list.len().min(cap));
     for (idx, path) in list.iter().take(cap).enumerate() {
         let name = path
@@ -305,9 +487,10 @@ fn build_mru_entries_cached(
             .and_then(|s| s.to_str())
             .map_or_else(|| path.to_string_lossy().into_owned(), str::to_owned);
         let num = idx + 1;
-        let exists = *cache_ref
-            .entry(path.clone())
-            .or_insert_with(|| path.exists());
+        let exists = cache
+            .get(path.as_path())
+            .copied()
+            .unwrap_or(optimistic_pending);
         out.push(RecentMenuEntry {
             label: format!("{num}. {name}"),
             path: path.clone(),
@@ -323,8 +506,120 @@ impl FileMenuState {
         self.max_recent_files.clamp(1, 64)
     }
 
-    /// Clears cached `Path::exists()` results when menus close or recent lists mutate so the next
-    /// menu open refreshes disk status without blocking every frame while open.
+    fn all_mru_sig(&self) -> u64 {
+        let limit = self.effective_limit();
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (limit as u64);
+        for list in [
+            &self.recent_files,
+            &self.recent_videos,
+            &self.recent_timecodes,
+            &self.recent_keyframes,
+            &self.recent_audios,
+        ] {
+            h ^= mru_list_sig(list, limit);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h
+    }
+
+    fn collect_all_mru_paths(&self) -> Vec<PathBuf> {
+        let cap = self.effective_limit();
+        let mut out = Vec::new();
+        for list in [
+            &self.recent_files,
+            &self.recent_videos,
+            &self.recent_timecodes,
+            &self.recent_keyframes,
+            &self.recent_audios,
+        ] {
+            for p in list.iter().take(cap) {
+                if !out.contains(p) {
+                    out.push(p.clone());
+                }
+            }
+        }
+        out
+    }
+
+    fn poll_recent_probe_results(&self) -> bool {
+        let mut updated = false;
+        {
+            let mut probe = self.recent_probe.borrow_mut();
+            let mut cache_ref = self.recent_exists_cache.borrow_mut();
+            while let Ok(batch) = probe.rx.try_recv() {
+                if batch.gen_id < probe.applied_gen {
+                    continue;
+                }
+                probe.applied_gen = batch.gen_id;
+                for (path, ok) in batch.entries {
+                    let prev = cache_ref.insert(path, ok);
+                    if prev != Some(ok) {
+                        updated = true;
+                    }
+                }
+            }
+        }
+        if updated {
+            let mut entries = self.recent_entries_cache.borrow_mut();
+            for slot in entries.iter_mut() {
+                *slot = None;
+            }
+        }
+        updated
+    }
+
+    /// Non-blockingly drains completed worker results and starts an off-thread probe across all 5
+    /// Recent lists whenever any list changes (0 allocs on steady frames).
+    pub(crate) fn poll_and_prefetch_recent_probes(&self, ctx: &egui::Context) {
+        self.poll_recent_probe_results();
+        let sig = self.all_mru_sig();
+        if self.recent_probe.borrow().prefetch_sig == Some(sig) {
+            return;
+        }
+        self.recent_probe.borrow_mut().prefetch_sig = Some(sig);
+        let paths = self.collect_all_mru_paths();
+        if !paths.is_empty() {
+            let _ = self
+                .recent_probe
+                .borrow_mut()
+                .enqueue(paths, Some(ctx.clone()));
+        }
+    }
+
+    /// Starts a coalesced off-thread disk probe for all 5 Recent lists when a host menu opens.
+    pub(crate) fn ensure_recent_session_probe(&self, ctx: &egui::Context) {
+        self.poll_recent_probe_results();
+        let sig = self.all_mru_sig();
+        let need_probe = {
+            let mut probe = self.recent_probe.borrow_mut();
+            let first = !probe.session_active || probe.session_sig != Some(sig);
+            if first {
+                probe.session_active = true;
+                probe.session_sig = Some(sig);
+            }
+            first
+        };
+        if need_probe {
+            let paths = self.collect_all_mru_paths();
+            if !paths.is_empty() {
+                let _ = self
+                    .recent_probe
+                    .borrow_mut()
+                    .enqueue(paths, Some(ctx.clone()));
+            }
+        }
+    }
+
+    /// Ends the active Recent menu session when host menus close so the next open refreshes disk
+    /// status (O(1) 0-alloc check when already closed).
+    pub(crate) fn end_recent_probe_session(&self) {
+        if self.recent_probe.borrow().session_active {
+            self.invalidate_recent_exists_cache();
+        }
+    }
+
+    /// Clears cached file-probe results when menus close or recent lists mutate so the next menu
+    /// open refreshes disk status off the UI thread.
     pub fn invalidate_recent_exists_cache(&self) {
         let mut c = self.recent_exists_cache.borrow_mut();
         if !c.is_empty() {
@@ -334,14 +629,69 @@ impl FileMenuState {
         for slot in entries.iter_mut() {
             *slot = None;
         }
+        let mut probe = self.recent_probe.borrow_mut();
+        probe.session_active = false;
+        probe.session_sig = None;
+        probe.prefetch_sig = None;
     }
 
-    /// Borrows cached recent entries for slot `slot_idx` (`0..5`) without allocating on steady frames.
+    #[cfg(test)]
+    pub(crate) fn wait_for_recent_probe(&self) {
+        let (target_gen, done) = {
+            let probe = self.recent_probe.borrow();
+            (probe.next_gen, Arc::clone(&probe.done))
+        };
+        if target_gen > 0 {
+            wait_for_probe_gen(&done, target_gen);
+            self.poll_recent_probe_results();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_recent_probe_hook_for_tests(&self, hook: Option<TestProbeHook>) {
+        self.recent_probe.borrow_mut().test_hook = hook;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enqueue_recent_probe_for_tests(&self, paths: Vec<PathBuf>) -> Option<u64> {
+        self.recent_probe.borrow_mut().enqueue(paths, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn poll_recent_probe_results_for_tests(&self) -> bool {
+        self.poll_recent_probe_results()
+    }
+
+    fn build_mru_entries_via_worker(&self, list: &[PathBuf]) -> Vec<RecentMenuEntry> {
+        let cap = self.effective_limit();
+        self.poll_recent_probe_results();
+        let missing: Vec<PathBuf> = {
+            let cache_ref = self.recent_exists_cache.borrow();
+            self.collect_all_mru_paths()
+                .into_iter()
+                .filter(|p| !cache_ref.contains_key(p.as_path()))
+                .collect()
+        };
+        if !missing.is_empty() {
+            let done = Arc::clone(&self.recent_probe.borrow().done);
+            let queued_gen = self.recent_probe.borrow_mut().enqueue(missing, None);
+            if let Some(gen_id) = queued_gen {
+                wait_for_probe_gen(&done, gen_id);
+                self.poll_recent_probe_results();
+            }
+        }
+        let cache_ref = self.recent_exists_cache.borrow();
+        build_mru_entries_from_map(list, &cache_ref, cap, false)
+    }
+
+    /// Borrows cached recent entries for slot `slot_idx` (`0..5`) without touching disk or
+    /// allocating on steady frames.
     pub(crate) fn with_recent_kind<R>(
         &self,
         slot_idx: usize,
         f: impl FnOnce(&[RecentMenuEntry]) -> R,
     ) -> R {
+        self.poll_recent_probe_results();
         let list = match slot_idx {
             0 => &self.recent_files,
             1 => &self.recent_videos,
@@ -352,7 +702,8 @@ impl FileMenuState {
         self.with_cached_recent_entries(slot_idx, list, f)
     }
 
-    /// Borrows cached recent entries for slot `slot_idx` (`0..5`) without allocating on steady frames.
+    /// Borrows cached recent entries for slot `slot_idx` (`0..5`) without blocking or hitting disk
+    /// on the UI thread, allocating zero bytes on steady frames (`#185`).
     pub(crate) fn with_cached_recent_entries<R>(
         &self,
         slot_idx: usize,
@@ -364,7 +715,8 @@ impl FileMenuState {
         let mut slots = self.recent_entries_cache.borrow_mut();
         let slot = &mut slots[slot_idx.min(4)];
         if !matches!(slot, Some((s, _)) if *s == sig) {
-            let built = build_mru_entries_cached(list, &self.recent_exists_cache, limit);
+            let cache_ref = self.recent_exists_cache.borrow();
+            let built = build_mru_entries_from_map(list, &cache_ref, limit, true);
             *slot = Some((sig, built));
         }
         let entries = slot.as_ref().map_or(&[][..], |(_, v)| v.as_slice());
@@ -388,11 +740,7 @@ impl FileMenuState {
     /// Builds up to `self.max_recent_files` Recent subtitle submenu entries.
     #[must_use]
     pub fn build_recent_entries(&self) -> Vec<RecentMenuEntry> {
-        build_mru_entries_cached(
-            &self.recent_files,
-            &self.recent_exists_cache,
-            self.effective_limit(),
-        )
+        self.build_mru_entries_via_worker(&self.recent_files)
     }
 
     /// Records `path` in `Video -> Recent >` (ignoring synthetic `?dummy:` URIs).
@@ -414,11 +762,7 @@ impl FileMenuState {
     /// Builds up to `self.max_recent_files` Recent video entries.
     #[must_use]
     pub fn build_recent_video_entries(&self) -> Vec<RecentMenuEntry> {
-        build_mru_entries_cached(
-            &self.recent_videos,
-            &self.recent_exists_cache,
-            self.effective_limit(),
-        )
+        self.build_mru_entries_via_worker(&self.recent_videos)
     }
 
     /// Records `path` in `Video -> Timecodes -> Recent >`.
@@ -437,11 +781,7 @@ impl FileMenuState {
     /// Builds up to `self.max_recent_files` Recent timecode entries.
     #[must_use]
     pub fn build_recent_timecodes_entries(&self) -> Vec<RecentMenuEntry> {
-        build_mru_entries_cached(
-            &self.recent_timecodes,
-            &self.recent_exists_cache,
-            self.effective_limit(),
-        )
+        self.build_mru_entries_via_worker(&self.recent_timecodes)
     }
 
     /// Records `path` in `Video -> Keyframes -> Recent >`.
@@ -460,11 +800,7 @@ impl FileMenuState {
     /// Builds up to `self.max_recent_files` Recent keyframe entries.
     #[must_use]
     pub fn build_recent_keyframes_entries(&self) -> Vec<RecentMenuEntry> {
-        build_mru_entries_cached(
-            &self.recent_keyframes,
-            &self.recent_exists_cache,
-            self.effective_limit(),
-        )
+        self.build_mru_entries_via_worker(&self.recent_keyframes)
     }
 
     /// Records `path` in `Audio -> Recent >`.
@@ -483,11 +819,7 @@ impl FileMenuState {
     /// Builds up to `self.max_recent_files` Recent audio entries.
     #[must_use]
     pub fn build_recent_audio_entries(&self) -> Vec<RecentMenuEntry> {
-        build_mru_entries_cached(
-            &self.recent_audios,
-            &self.recent_exists_cache,
-            self.effective_limit(),
-        )
+        self.build_mru_entries_via_worker(&self.recent_audios)
     }
 
     /// Lazily ensures the unified File/Edit/Subtitle Cyber-HUD icon atlas is uploaded for the

@@ -40,13 +40,16 @@ pub(crate) fn count_karaoke_templates(script: &ScriptFile) -> (usize, usize) {
     (templates, codes)
 }
 
-/// Checks whether `doc` has any `template` or `mixin` comment rows, cached by `commit_id`.
+/// Checks whether `doc` has any `template` or `mixin` comment rows, cached by
+/// `(instance_id, commit_id)`.
 pub(crate) fn has_karaoke_templates_cached(
     doc: &document::DocumentController,
-    cache: &mut Option<(u64, bool)>,
+    cache: &mut Option<(u64, u64, bool)>,
 ) -> bool {
+    let doc_id = doc.instance_id();
     let cid = doc.commit_id();
-    if let Some((cached_cid, val)) = *cache
+    if let Some((cached_doc_id, cached_cid, val)) = *cache
+        && cached_doc_id == doc_id
         && cached_cid == cid
     {
         return val;
@@ -60,7 +63,7 @@ pub(crate) fn has_karaoke_templates_cached(
                 )
         })
     });
-    *cache = Some((cid, val));
+    *cache = Some((doc_id, cid, val));
     val
 }
 
@@ -72,7 +75,9 @@ impl AppShell {
             .styles()
             .map(|st| st.name().to_owned())
             .collect();
-        if !names.is_empty() {
+        if names.is_empty() {
+            self.dialogs.script_styles = vec!["Default".to_owned()];
+        } else {
             self.dialogs.script_styles = names;
         }
     }
