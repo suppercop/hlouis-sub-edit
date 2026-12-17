@@ -4767,3 +4767,922 @@ fn w23_ui03_editbox_actor_effect_suggestions_follow_doc_instance() {
         harness.run();
     }
 }
+
+#[test]
+fn w24_n1_ctrl_u_in_focused_subtitle_text_does_not_wipe_selected_text() {
+    use egui_kittest::kittest::Queryable as _;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let mut script = ScriptFile::new_default();
+    script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(200),
+            "First gap line",
+        ));
+    let mut doc = DocumentController::new(script);
+    doc.set_selection(Some(0), &[0]);
+    let shared = Rc::new(RefCell::new((doc, EditBoxState::default())));
+    let shared_ui = Rc::clone(&shared);
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(780.0, 260.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut g = shared_ui.borrow_mut();
+            let (ref mut doc, ref mut st) = *g;
+            let _ = show_edit_box(ui, doc, st, None, &pal, &cat);
+        });
+    h.run();
+
+    // Focus Subtitle Text and select all ("First gap line").
+    h.get_by_label("Subtitle Text").focus();
+    h.run();
+    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::A);
+    h.run();
+
+    // Simulate `Ctrl+B` -> `Ctrl+I` -> `Ctrl+U` where global shortcut queues `edit/style/underline`
+    // while `Key::U + CTRL` is present in raw input during `show_edit_box`.
+    for is_bold in [true, false] {
+        let mut g = shared.borrow_mut();
+        let (ref mut doc, ref mut st) = *g;
+        let styles: Vec<ass_core::AssStyle> = doc.script().styles().cloned().collect();
+        let sel = TextSelection::clamped(st.last_sel_start_byte, st.last_sel_end_byte, &st.text_buf);
+        let res = if is_bold {
+            toggle_bold(&st.text_buf, sel, &st.style_buf, &styles)
+        } else {
+            toggle_italic(&st.text_buf, sel, &st.style_buf, &styles)
+        };
+        let _ = doc.amend_text(0, "style", &res.text);
+        st.last_sel_start_byte = res.selection.start;
+        st.last_sel_end_byte = res.selection.end;
+        st.invalidate_cache();
+        drop(g);
+        h.run();
+    }
+    assert_eq!(shared.borrow().1.text_buf, r"{\b1\i1}First gap line{\b0\i0}");
+
+    // Press Ctrl+U while Subtitle Text has focus, then apply toggle_underline (host sequence).
+    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::U);
+    h.run();
+    assert_eq!(
+        shared.borrow().1.text_buf,
+        r"{\b1\i1}First gap line{\b0\i0}",
+        "N1: egui TextEdit must NOT wipe text before cursor when Ctrl+U is pressed"
+    );
+    {
+        let mut g = shared.borrow_mut();
+        let (ref mut doc, ref mut st) = *g;
+        let styles: Vec<ass_core::AssStyle> = doc.script().styles().cloned().collect();
+        let sel = TextSelection::clamped(st.last_sel_start_byte, st.last_sel_end_byte, &st.text_buf);
+        let res = toggle_underline(&st.text_buf, sel, &st.style_buf, &styles);
+        let _ = doc.amend_text(0, "underline", &res.text);
+        st.last_sel_start_byte = res.selection.start;
+        st.last_sel_end_byte = res.selection.end;
+        st.invalidate_cache();
+    }
+    h.run();
+    assert_eq!(
+        shared.borrow().1.text_buf,
+        r"{\b1\i1\u1}First gap line{\b0\i0\u0}"
+    );
+
+    // Other destructive Emacs-style Ctrl keys (Ctrl+H / Ctrl+K / Ctrl+W) must also leave text intact.
+    for key in [egui::Key::H, egui::Key::K, egui::Key::W] {
+        h.key_press_modifiers(egui::Modifiers::CTRL, key);
+        h.run();
+        assert_eq!(
+            shared.borrow().1.text_buf,
+            r"{\b1\i1\u1}First gap line{\b0\i0\u0}",
+            "Ctrl+{key:?} must not trigger destructive readline deletion in Subtitle Text"
+        );
+    }
+
+    // Toolbar buttons B -> I -> U on clean line after Ctrl+A also stack cleanly preserving selection.
+    {
+        let mut g = shared.borrow_mut();
+        let (ref mut doc, ref mut st) = *g;
+        let _ = doc.amend_text(0, "reset", "First gap line");
+        st.invalidate_cache();
+        st.sync_active_line(doc, None);
+    }
+    h.run();
+    h.get_by_label("Subtitle Text").focus();
+    h.run();
+    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::A);
+    h.run();
+    h.get_by_label("Bold").click();
+    h.run();
+    h.get_by_label("Italic").click();
+    h.run();
+    h.get_by_label("Underline").click();
+    h.run();
+    assert_eq!(
+        shared.borrow().1.text_buf,
+        r"{\b1\i1\u1}First gap line{\b0\i0\u0}"
+    );
+}
+
+#[test]
+fn w24_c1_e2_narrow_viewport_second_sub_wrap_and_editbox_row3_and_scroll() {
+    use egui_kittest::kittest::{NodeT as _, Queryable as _};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    // 1. SecondSubPanel at narrow 380px width (1280px 3-pane right pane) must wrap without clipping.
+    for locale in [Locale::En, Locale::Vi] {
+        let mut sec_script = ScriptFile::new_default();
+        sec_script
+            .ensure_events_section_mut()
+            .push_event(AssEvent::dialogue(
+                AssTime::ZERO,
+                AssTime::from_cs(200),
+                "Second subtitle text",
+            ));
+        let mut sec = second_sub::SecondSubController::from_script(
+            sec_script,
+            None,
+            second_sub::SecondSubFormat::Ass,
+        );
+        sec.doc.set_selection(Some(0), &[0]);
+        sec.mode = second_sub::SecondSubMode::Editable;
+        let mut main_script = ScriptFile::new_default();
+        main_script
+            .ensure_events_section_mut()
+            .push_event(AssEvent::dialogue(
+                AssTime::ZERO,
+                AssTime::from_cs(200),
+                "Main text",
+            ));
+        let mut main_doc = DocumentController::new(main_script);
+        main_doc.set_selection(Some(0), &[0]);
+        let mut panel_state = SecondSubPanelState::default();
+        let pal = theme::palette(ThemeSpec::Light);
+        let cat = Catalog::for_locale(locale);
+        let main_non_text_rev = main_doc.non_text_revision();
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+        let mut fonts_set = false;
+        let mut h = Harness::builder()
+            .with_size(Vec2::new(360.0, 220.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !fonts_set {
+                    ui.ctx().set_fonts(fonts.clone());
+                    fonts_set = true;
+                }
+                let _ = show_second_sub_panel_localized(
+                    ui,
+                    main_doc.script(),
+                    Some(0),
+                    main_non_text_rev,
+                    &sec,
+                    &mut panel_state,
+                    &pal,
+                    &cat,
+                );
+            });
+        h.run();
+        for btn in h.query_all_by_role(egui::accesskit::Role::Button) {
+            let r = btn.rect();
+            assert!(
+                r.max.x <= 360.0 - 2.0,
+                "E2 ({locale:?}): SecondSubPanel button {:?} overflows narrow right edge: max.x={}",
+                btn.accesskit_node().label(),
+                r.max.x
+            );
+        }
+    }
+
+    // 2. EditBox Row 3 width must contribute to `min_panel_w`, and tight height keeps Subtitle Text reachable/visible.
+    let mut script = ScriptFile::new_default();
+    script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(200),
+            "Narrow layout test",
+        ));
+    let mut doc = DocumentController::new(script);
+    doc.set_selection(Some(0), &[0]);
+    let shared = Rc::new(RefCell::new((doc, EditBoxState::default())));
+    let shared_ui = Rc::clone(&shared);
+    let pal = theme::palette(ThemeSpec::Light);
+    let cat = Catalog::for_locale(Locale::En);
+    let mut h_narrow = Harness::builder()
+        .with_size(Vec2::new(500.0, 145.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut g = shared_ui.borrow_mut();
+            let (ref mut doc, ref mut st) = *g;
+            let _ = show_edit_box(ui, doc, st, None, &pal, &cat);
+        });
+    h_narrow.run();
+
+    let sub_rect = h_narrow.get_by_label("Subtitle Text").rect();
+    assert!(
+        sub_rect.height() >= 20.0 && sub_rect.min.y < 145.0,
+        "C1: Subtitle Text must remain visible/reachable even at tight 145px panel height, got {sub_rect:?}"
+    );
+    let show_orig_rect = h_narrow.get_by_label("Show Original").rect();
+    assert!(
+        shared.borrow().1.row_fit.min_panel_w >= show_orig_rect.width(),
+        "min_panel_w must reflect Row 3 too"
+    );
+    // At exact reported min_panel_w, Show Original checkbox must NOT clip past right edge.
+    let target_w = shared.borrow().1.row_fit.min_panel_w.max(520.0);
+    let shared2 = Rc::clone(&shared);
+    let pal2 = theme::palette(ThemeSpec::Light);
+    let cat2 = Catalog::for_locale(Locale::En);
+    let mut h_fit = Harness::builder()
+        .with_size(Vec2::new(target_w, 260.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut g = shared2.borrow_mut();
+            let (ref mut doc, ref mut st) = *g;
+            let _ = show_edit_box(ui, doc, st, None, &pal2, &cat2);
+        });
+    h_fit.run();
+    let orig_r = h_fit.get_by_label("Show Original").rect();
+    assert!(
+        orig_r.max.x <= target_w + 0.5,
+        "C1: Show Original clipped past reported min_panel_w={target_w}: max.x={}",
+        orig_r.max.x
+    );
+}
+
+#[test]
+fn w24_h1_5_overwrite_timebox_ctrl_a_digit_backspace_selection_and_paste() {
+    use egui_kittest::kittest::Queryable as _;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    // Kittest Ctrl+A + digit / Backspace in overwrite Start timebox.
+    let mut script = ScriptFile::new_default();
+    script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::from_cs(100),
+            AssTime::from_cs(300),
+            "Line",
+        ));
+    let mut doc = DocumentController::new(script);
+    doc.set_selection(Some(0), &[0]);
+    let mut st = EditBoxState::default();
+    st.overwrite_time_boxes = true;
+    let shared = Rc::new(RefCell::new((doc, st)));
+    let shared_ui = Rc::clone(&shared);
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(780.0, 260.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut g = shared_ui.borrow_mut();
+            let (ref mut doc, ref mut st) = *g;
+            let _ = show_edit_box(ui, doc, st, None, &pal, &cat);
+        });
+    h.run();
+    assert_eq!(shared.borrow().1.start_buf, "0:00:01.00");
+
+    // Ctrl+A + '1' must cleanly overwrite starting from hours instead of corrupting format.
+    h.get_by_label("Start").focus();
+    h.run();
+    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::A);
+    h.run();
+    h.get_by_label("Start").type_text("1");
+    h.run();
+    assert_eq!(
+        shared.borrow().1.start_buf,
+        "1:00:00.00",
+        "H1: Ctrl+A + '1' in overwrite TimeBox must overwrite slot 0 cleanly"
+    );
+
+    // Ctrl+A + Backspace must reset cleanly to 0:00:00.00.
+    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::A);
+    h.run();
+    h.key_press(egui::Key::Backspace);
+    h.run();
+    assert_eq!(
+        shared.borrow().1.start_buf,
+        "0:00:00.00",
+        "H1: Ctrl+A + Backspace in overwrite TimeBox must reset digits cleanly"
+    );
+
+    // Valid paste replaces whole field cleanly.
+    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::A);
+    h.run();
+    h.ctx.input_mut(|i| {
+        i.events.push(egui::Event::Paste("0:01:23.45".to_owned()));
+    });
+    h.run();
+    assert_eq!(
+        shared.borrow().1.start_buf,
+        "0:01:23.45",
+        "H1: pasting valid ASS timestamp must be accepted"
+    );
+}
+
+#[test]
+fn w24_c4_undo_clears_dirty_time_and_numeric_flags() {
+    use egui_kittest::kittest::Queryable as _;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let mut script = ScriptFile::new_default();
+    script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::from_cs(100),
+            AssTime::from_cs(300),
+            "First",
+        ));
+    let mut doc = DocumentController::new(script);
+    doc.set_selection(Some(0), &[0]);
+    commit_field_for_selection(&mut doc, 0, "seed", |ev| ev.set_start(AssTime::from_cs(200)));
+    let mut st = EditBoxState::default();
+    st.overwrite_time_boxes = false;
+    let shared = Rc::new(RefCell::new((doc, st)));
+    let shared_ui = Rc::clone(&shared);
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(780.0, 260.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut g = shared_ui.borrow_mut();
+            let (ref mut doc, ref mut st) = *g;
+            let _ = show_edit_box(ui, doc, st, None, &pal, &cat);
+        });
+    h.run();
+
+    // Edit Start time while focused so dirty_time_field is active (and uncommitted until blur).
+    h.get_by_label("Start").focus();
+    h.run();
+    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::A);
+    h.run();
+    h.get_by_label("Start").type_text("0:00:05.00");
+    h.run();
+    assert!(shared.borrow().1.has_pending_time_edit());
+
+    // Simulate host Ctrl+Z external undo + invalidation while still on line 0.
+    {
+        let mut g = shared.borrow_mut();
+        let (ref mut doc, ref mut st) = *g;
+        let _ = doc.undo();
+        st.invalidate_if_external_commit(doc);
+        st.invalidate_cache();
+        st.sync_active_line(doc, None);
+    }
+    assert!(
+        !shared.borrow().1.has_pending_time_edit(),
+        "C4: external undo invalidation must clear stale dirty_time_field"
+    );
+
+    // Move focus away; undone start time (100cs) MUST NOT be overwritten by stale draft.
+    h.get_by_label("Subtitle Text").focus();
+    h.run();
+    let ev0_start = shared
+        .borrow()
+        .0
+        .script()
+        .events_section()
+        .and_then(|s| s.get_event(0))
+        .expect("ev0")
+        .start();
+    assert_eq!(ev0_start, AssTime::from_cs(100));
+}
+
+#[test]
+fn w24_m2_e3_show_original_commits_edits_and_refreshes_on_undo() {
+    use egui_kittest::kittest::Queryable as _;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let mut script = ScriptFile::new_default();
+    script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(200),
+            "Original line",
+        ));
+    let mut doc = DocumentController::new(script);
+    doc.set_selection(Some(0), &[0]);
+    let mut st = EditBoxState::default();
+    st.show_original = true;
+    let shared = Rc::new(RefCell::new((doc, st)));
+    let shared_ui = Rc::clone(&shared);
+    let pal = theme::palette(ThemeSpec::Light);
+    let cat = Catalog::for_locale(Locale::En);
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(780.0, 260.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut g = shared_ui.borrow_mut();
+            let (ref mut doc, ref mut st) = *g;
+            let _ = show_edit_box(ui, doc, st, None, &pal, &cat);
+        });
+    h.run();
+
+    // 1. Buffering an edit while Show Original is checked MUST still commit via `commit_pending_editbox_buffers`.
+    h.get_by_label("Subtitle Text").focus();
+    h.run();
+    {
+        let mut g = shared.borrow_mut();
+        let (ref mut doc, ref mut st) = *g;
+        st.text_buf = "Original line changed".to_owned();
+        assert!(commit_pending_editbox_buffers(st, doc, 0, None));
+        assert_eq!(
+            doc.effective_event_text(0),
+            Some("Original line changed"),
+            "M2: Show Original must not suppress committing Subtitle Text edits"
+        );
+        let _ = doc.flush_amend();
+        // Reload line via sync_active_line as if returning to row 0: original_snapshot becomes "Original line changed".
+        st.active_line = Some(99);
+        st.sync_active_line(doc, None);
+        assert_eq!(st.original_snapshot, "Original line changed");
+
+        // Same-line Undo externally back to "Original line": Show Original snapshot must refresh!
+        let _ = doc.undo();
+        st.invalidate_if_external_commit(doc);
+        st.invalidate_cache();
+        st.sync_active_line(doc, None);
+        assert_eq!(st.text_buf, "Original line");
+        assert_eq!(
+            st.original_snapshot, "Original line",
+            "E3: Show Original preview must refresh after same-line Undo"
+        );
+    }
+}
+
+#[test]
+fn w24_e1_unmapped_active_line_none_renders_disabled_empty_controls() {
+    use egui_kittest::kittest::{NodeT as _, Queryable as _};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let mut script = ScriptFile::new_default();
+    let mut ev0 = AssEvent::dialogue(AssTime::from_cs(100), AssTime::from_cs(300), "Row 0 leak");
+    ev0.set_name_str("Speaker0");
+    script.ensure_events_section_mut().push_event(ev0);
+    let mut doc = DocumentController::new(script);
+    doc.set_selection(Some(0), &[0]);
+    let shared = Rc::new(RefCell::new((doc, EditBoxState::default())));
+    let shared_ui = Rc::clone(&shared);
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(780.0, 260.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut g = shared_ui.borrow_mut();
+            let (ref mut doc, ref mut st) = *g;
+            let _ = show_edit_box(ui, doc, st, None, &pal, &cat);
+        });
+    h.run();
+    assert_eq!(shared.borrow().1.text_buf, "Row 0 leak");
+
+    // Unmap target row (`active_line == None`).
+    {
+        let mut g = shared.borrow_mut();
+        let (ref mut doc, ref mut st) = *g;
+        doc.set_selection(None, &[]);
+        st.sync_active_line(doc, None);
+    }
+    h.run();
+
+    assert_eq!(shared.borrow().1.text_buf, "");
+    assert_eq!(shared.borrow().1.actor_buf, "");
+    let sub = h.query_by_label("Subtitle Text");
+    assert!(
+        sub.is_some(),
+        "E1: EditBox must render disabled empty controls when active_line is None instead of vanishing or showing stale data"
+    );
+    assert!(sub.expect("sub").accesskit_node().is_disabled());
+}
+
+#[test]
+fn w24_e4_actor_and_effect_dropdown_list_all_distinct_values() {
+    use egui_kittest::kittest::Queryable as _;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let mut script = ScriptFile::new_default();
+    let sec = script.ensure_events_section_mut();
+    for (actor, effect, text) in [
+        ("Bob", "Kara", "Line 0"),
+        ("Alice", "Scroll", "Line 1"),
+        ("Narrator", "", "Line 2"),
+    ] {
+        let mut ev = AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(200), text);
+        ev.set_name_str(actor);
+        ev.set_effect_str(effect);
+        sec.push_event(ev);
+    }
+    let mut doc = DocumentController::new(script);
+    doc.set_selection(Some(0), &[0]);
+    let shared = Rc::new(RefCell::new((doc, EditBoxState::default())));
+    let shared_ui = Rc::clone(&shared);
+    let pal = theme::palette(ThemeSpec::Light);
+    let cat = Catalog::for_locale(Locale::En);
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(780.0, 340.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut g = shared_ui.borrow_mut();
+            let (ref mut doc, ref mut st) = *g;
+            let _ = show_edit_box(ui, doc, st, None, &pal, &cat);
+        });
+    h.run();
+
+    // Open Actor dropdown even though active line already has actor "Bob".
+    h.query_all_by_role(egui::accesskit::Role::ComboBox)
+        .nth(1)
+        .expect("actor combo")
+        .click();
+    h.run();
+    for actor in ["Alice", "Bob", "Narrator"] {
+        assert!(
+            h.query_by_label(actor).is_some(),
+            "E4: Actor dropdown must list all distinct script actors including {actor:?}"
+        );
+    }
+    h.key_press(egui::Key::Escape);
+    h.run();
+
+    // Open Effect dropdown even though active line already has effect "Kara".
+    h.query_all_by_role(egui::accesskit::Role::ComboBox)
+        .nth(2)
+        .expect("effect combo")
+        .click();
+    h.run();
+    for effect in ["Kara", "Scroll"] {
+        assert!(
+            h.query_by_label(effect).is_some(),
+            "E4: Effect dropdown must list all distinct script effects including {effect:?}"
+        );
+    }
+}
+
+#[test]
+fn w24_e7_four_ab_buttons_reflect_override_colors_at_caret() {
+    use egui_kittest::kittest::Queryable as _;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let mut script = ScriptFile::new_default();
+    let style = script
+        .ensure_styles_section_mut()
+        .get_style_mut(0)
+        .expect("default style");
+    // Green secondary & yellow back in ASS &HAABBGGRR.
+    style.set_primary_colour("&H00FFFFFF");
+    style.set_secondary_colour("&H0000FF00");
+    style.set_outline_colour("&H00000000");
+    style.set_back_colour("&H00FFFF00");
+    let line = r"{\c&H00FF00FF&\3c&H00123456&}Hello";
+    script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(200), line));
+
+    let mut doc = DocumentController::new(script);
+    doc.set_selection(Some(0), &[0]);
+    let mut st = EditBoxState::default();
+    st.last_sel_start_byte = line.len();
+    st.last_sel_end_byte = line.len();
+    let shared = Rc::new(RefCell::new((doc, st)));
+    let shared_ui = Rc::clone(&shared);
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(780.0, 260.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut g = shared_ui.borrow_mut();
+            let (ref mut doc, ref mut st) = *g;
+            let _ = show_edit_box(ui, doc, st, None, &pal, &cat);
+        });
+    h.run();
+
+    let swatches = shared.borrow().1.colour_swatches;
+    assert_eq!(
+        swatches[0],
+        Color32::from_rgb(0xFF, 0x00, 0xFF),
+        "E7: Primary AB must reflect active \\c&H00FF00FF& override"
+    );
+    assert_eq!(
+        swatches[1],
+        Color32::from_rgb(0x00, 0xFF, 0x00),
+        "E7: Secondary AB must reflect style SecondaryColour"
+    );
+    assert_eq!(
+        swatches[2],
+        Color32::from_rgb(0x56, 0x34, 0x12),
+        "E7: Outline AB must reflect active \\3c&H00123456& override"
+    );
+    assert_eq!(
+        swatches[3],
+        Color32::from_rgb(0x00, 0xFF, 0xFF),
+        "E7: Shadow AB must reflect style BackColour"
+    );
+
+    let pri_rect = h.get_by_label("Primary colour (\\1c)").rect();
+    let has_fill = h
+        .output()
+        .shapes
+        .iter()
+        .any(|cs| w23_shape_has_rect_fill(&cs.shape, pri_rect, swatches[0]));
+    assert!(
+        has_fill,
+        "E7: Primary AB button must paint its swatch color fill ({:?}) in Dark theme",
+        swatches[0]
+    );
+}
+
+#[test]
+fn w24_e8_m3_context_menu_undo_redo_and_break_coalescing() {
+    use egui_kittest::kittest::Queryable as _;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let mut script = ScriptFile::new_default();
+    script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(200),
+            "Hello wrld",
+        ));
+    let mut doc = DocumentController::new(script);
+    doc.set_selection(Some(0), &[0]);
+    let mut st = EditBoxState::default();
+    st.spellcheck_enabled = true;
+    st.spell_errors = vec![SpellErrorInfo {
+        start: 6,
+        end: 10,
+        word: "wrld".to_owned(),
+        suggestions: vec!["world".to_owned()],
+        soft: false,
+    }];
+    st.spell_errors_key = Some((0, spell_text_hash("Hello wrld")));
+    let shared = Rc::new(RefCell::new((doc, st)));
+    let shared_ui = Rc::clone(&shared);
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(780.0, 260.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut g = shared_ui.borrow_mut();
+            let (ref mut doc, ref mut st) = *g;
+            let _ = show_edit_box(ui, doc, st, None, &pal, &cat);
+        });
+    h.run();
+
+    // Right-click Subtitle Text and check Undo & Redo context menu items exist.
+    h.get_by_label("Subtitle Text")
+        .click_secondary();
+    h.run();
+    assert!(
+        h.query_by_label("Undo").is_some(),
+        "E8: Subtitle Text context menu must expose localized Undo"
+    );
+    assert!(
+        h.query_by_label("Redo").is_some(),
+        "E8: Subtitle Text context menu must expose localized Redo"
+    );
+    h.key_press(egui::Key::Escape);
+    h.run();
+
+    // Coalesced typing amend followed by spellcheck replacement must split into 2 Undo steps (`break_coalescing`).
+    {
+        let mut g = shared.borrow_mut();
+        let (ref mut doc, ref mut st) = *g;
+        let _ = doc.amend_text(0, "typing", "Hello wrld!");
+        st.spell_errors = vec![SpellErrorInfo {
+            start: 6,
+            end: 10,
+            word: "wrld".to_owned(),
+            suggestions: vec!["world".to_owned()],
+            soft: false,
+        }];
+        st.spell_errors_key = Some((0, spell_text_hash("Hello wrld!")));
+        st.sync_active_line(doc, None);
+    }
+    h.run();
+
+    // Trigger spellcheck popup right over the misspelled token `"wrld"`.
+    let sub_rect = h.get_by_label("Subtitle Text").rect();
+    let click_pos = egui::pos2(sub_rect.min.x + 56.0, sub_rect.min.y + 12.0);
+    h.ctx.input_mut(|i| {
+        i.events.push(egui::Event::PointerMoved(click_pos));
+        i.events.push(egui::Event::PointerButton {
+            pos: click_pos,
+            button: egui::PointerButton::Secondary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        i.events.push(egui::Event::PointerButton {
+            pos: click_pos,
+            button: egui::PointerButton::Secondary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+    });
+    h.run();
+    let world_btn = h
+        .query_by_label("world")
+        .expect("spellcheck suggestion button 'world' must appear in context menu");
+    world_btn.click();
+    h.run();
+    {
+        let mut g = shared.borrow_mut();
+        assert_eq!(g.0.effective_event_text(0), Some("Hello world!"));
+        // Single Undo must revert ONLY the spell replacement, keeping the preceding typing (`!`)!
+        assert!(g.0.undo().expect("undo").is_some());
+        assert_eq!(
+            g.0.effective_event_text(0),
+            Some("Hello wrld!"),
+            "E8: spellcheck replacement must call doc.break_coalescing() before amending"
+        );
+    }
+}
+
+#[test]
+fn w24_n2_tab_from_comment_checkbox_stays_inside_editbox() {
+    use egui_kittest::kittest::Queryable as _;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let mut script = ScriptFile::new_default();
+    script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(200),
+            "Tab test",
+        ));
+    let mut doc = DocumentController::new(script);
+    doc.set_selection(Some(0), &[0]);
+    let shared = Rc::new(RefCell::new((doc, EditBoxState::default())));
+    let shared_ui = Rc::clone(&shared);
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(780.0, 300.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            // Pre-EditBox focusable widget (simulates Titlebar / Menu bar).
+            let _ = ui.button("MenuBarSentinel");
+            let mut g = shared_ui.borrow_mut();
+            let (ref mut doc, ref mut st) = *g;
+            let _ = show_edit_box(ui, doc, st, None, &pal, &cat);
+            let _ = ui.button("GridAfterSentinel");
+        });
+    h.run();
+
+    // Clicking or focusing Comment and pressing Tab must advance cleanly across EditBox controls:
+    // Comment -> Style/Edit/Actor -> Effect -> ... -> Subtitle Text (never escaping to MenuBarSentinel early).
+    h.get_by_label("Comment").click();
+    h.run();
+
+    let mut reached_actor = false;
+    let mut reached_effect = false;
+    let mut reached_subtitle = false;
+    for step in 0..24 {
+        h.key_press(egui::Key::Tab);
+        h.run();
+        if !reached_subtitle {
+            assert!(
+                !h.get_by_label("MenuBarSentinel").is_focused(),
+                "N2 (step {step}): Tab from Comment jumped out to MenuBarSentinel before reaching Subtitle Text!"
+            );
+            assert!(
+                !h.get_by_label("GridAfterSentinel").is_focused(),
+                "N2 (step {step}): Tab exited EditBox before reaching Subtitle Text!"
+            );
+        }
+        if h.get_by_label("Actor").is_focused() {
+            reached_actor = true;
+        }
+        if h.get_by_label("Effect").is_focused() {
+            reached_effect = true;
+        }
+        if h.get_by_label("Subtitle Text").is_focused() {
+            reached_subtitle = true;
+            break;
+        }
+    }
+    assert!(reached_actor, "N2: Tab traversal from Comment must visit Actor");
+    assert!(reached_effect, "N2: Tab traversal from Comment must visit Effect");
+    assert!(reached_subtitle, "N2: Tab traversal from Comment must reach Subtitle Text");
+}
+
+#[test]
+fn w24_n6_color_dialog_enter_applies_hex_without_closing_and_palette_fits() {
+    use egui_kittest::kittest::{NodeT as _, Queryable as _};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    for spec in [ThemeSpec::Light, ThemeSpec::Dark] {
+        let mut script = ScriptFile::new_default();
+        script
+            .ensure_events_section_mut()
+            .push_event(AssEvent::dialogue(
+                AssTime::ZERO,
+                AssTime::from_cs(200),
+                "Color dialog test",
+            ));
+        let mut doc = DocumentController::new(script);
+        doc.set_selection(Some(0), &[0]);
+        let mut st = EditBoxState::default();
+        st.open_color_dialog_for_doc(&mut doc, 1);
+        let shared = Rc::new(RefCell::new((doc, st)));
+        let shared_ui = Rc::clone(&shared);
+        let pal = theme::palette(spec);
+        let cat = Catalog::for_locale(Locale::En);
+        let mut h = Harness::builder()
+            .with_size(Vec2::new(980.0, 560.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                let mut g = shared_ui.borrow_mut();
+                let (ref mut doc, ref mut st) = *g;
+                let _ = show_edit_box(ui, doc, st, None, &pal, &cat);
+            });
+        h.run();
+
+        // 1. All 32 palette swatch buttons must fit strictly inside the dialog rect (no 16th-col clip).
+        let dlg_rect = shared
+            .borrow()
+            .1
+            .color_dialog
+            .last_dlg_rect
+            .expect("dlg rect");
+        let pal_buttons: Vec<_> = h.query_all_by_label("Palette swatch").collect();
+        assert_eq!(pal_buttons.len(), 32, "expected 32 palette swatch buttons in {spec:?}");
+        let max_pal_x = pal_buttons.iter().map(|b| b.rect().max.x).fold(0.0f32, f32::max);
+        assert!(
+            max_pal_x <= dlg_rect.max.x - 4.0,
+            "N6 ({spec:?}): 16th palette column clips dialog right edge: pal_max_x={max_pal_x} vs dlg_max_x={}",
+            dlg_rect.max.x
+        );
+
+        // 2. Focusing HTML input, typing #FF00AA and pressing Enter updates color in-place WITHOUT closing.
+        let html_node = h
+            .query_all_by_role(egui::accesskit::Role::TextInput)
+            .find(|n| n.accesskit_node().value().as_deref() == Some("#FFFFFF"))
+            .expect("HTML input");
+        html_node.focus();
+        h.run();
+        h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::A);
+        h.run();
+        h.key_press(egui::Key::Backspace);
+        h.run();
+        let html_focused = h
+            .query_all_by_role(egui::accesskit::Role::TextInput)
+            .find(|n| n.is_focused())
+            .expect("focused HTML input");
+        html_focused.type_text("#FF00AA");
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run();
+        assert!(
+            shared.borrow().1.has_open_helper_dialog(),
+            "N6 ({spec:?}): pressing Enter inside HTML input must apply color without closing dialog"
+        );
+        assert_eq!(shared.borrow().1.color_dialog.rgb_u8, [0xFF, 0x00, 0xAA]);
+
+        // 3. Focusing ASS input, typing &H00FF88& and pressing Enter updates color in-place WITHOUT closing.
+        let ass_node = h
+            .query_all_by_role(egui::accesskit::Role::TextInput)
+            .find(|n| {
+                n.accesskit_node()
+                    .value()
+                    .is_some_and(|v| v.contains("FF00AA") || v.contains("AA00FF"))
+            })
+            .expect("ASS input");
+        ass_node.focus();
+        h.run();
+        h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::A);
+        h.run();
+        h.key_press(egui::Key::Backspace);
+        h.run();
+        let ass_focused = h
+            .query_all_by_role(egui::accesskit::Role::TextInput)
+            .find(|n| n.is_focused())
+            .expect("focused ASS input");
+        ass_focused.type_text("&H00FF88&");
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run();
+        assert!(
+            shared.borrow().1.has_open_helper_dialog(),
+            "N6 ({spec:?}): pressing Enter inside ASS input must apply color without closing dialog"
+        );
+        assert_eq!(shared.borrow().1.color_dialog.rgb_u8, [0x88, 0xFF, 0x00]);
+    }
+}

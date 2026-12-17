@@ -2,7 +2,7 @@
 
 use edit_box_ops::{
     EditBoxError, TextSelection, effective_state_at, insert_hard_newline, set_alignment, set_color,
-    set_font_size, toggle_bold,
+    set_font_size, toggle_bold, toggle_italic, toggle_strikeout, toggle_underline,
 };
 
 #[test]
@@ -165,4 +165,45 @@ fn w14_selection_offsets_paren_tags_t_recursion_and_case3_adjacent_block() {
     let b_idx = adj.find(r"{\b1}").expect("b1");
     let adj_res = toggle_bold(adj, TextSelection::caret(b_idx), "Default", &[]);
     assert_eq!(adj_res.text, r"{\an8}Hello world");
+}
+
+#[test]
+fn w24_n1_sequential_bold_italic_underline_strikeout_preserves_text_and_tags() {
+    let r1 = toggle_bold(
+        "First gap line",
+        TextSelection { start: 0, end: 14 },
+        "Default",
+        &[],
+    );
+    assert_eq!(r1.text, r"{\b1}First gap line{\b0}");
+    assert_eq!(&r1.text[r1.selection.start..r1.selection.end], "First gap line");
+
+    let r2 = toggle_italic(&r1.text, r1.selection, "Default", &[]);
+    assert_eq!(r2.text, r"{\b1\i1}First gap line{\b0\i0}");
+    assert_eq!(&r2.text[r2.selection.start..r2.selection.end], "First gap line");
+
+    let r3 = toggle_underline(&r2.text, r2.selection, "Default", &[]);
+    assert_eq!(r3.text, r"{\b1\i1\u1}First gap line{\b0\i0\u0}");
+    assert_eq!(&r3.text[r3.selection.start..r3.selection.end], "First gap line");
+
+    let r4 = toggle_strikeout(&r3.text, r3.selection, "Default", &[]);
+    assert_eq!(r4.text, r"{\b1\i1\u1\s1}First gap line{\b0\i0\u0\s0}");
+    assert_eq!(&r4.text[r4.selection.start..r4.selection.end], "First gap line");
+
+    // Extradata + Vietnamese UTF-8 full sequence.
+    let uni = "{=1}Tiếng Việt";
+    let u0 = uni.find("Tiếng").expect("Tiếng");
+    let u1 = toggle_bold(
+        uni,
+        TextSelection {
+            start: u0,
+            end: uni.len(),
+        },
+        "Default",
+        &[],
+    );
+    let u2 = toggle_italic(&u1.text, u1.selection, "Default", &[]);
+    let u3 = toggle_underline(&u2.text, u2.selection, "Default", &[]);
+    assert_eq!(u3.text, r"{=1}{\b1\i1\u1}Tiếng Việt{\b0\i0\u0}");
+    assert_eq!(&u3.text[u3.selection.start..u3.selection.end], "Tiếng Việt");
 }
