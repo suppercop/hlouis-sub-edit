@@ -2587,7 +2587,7 @@ mod tests {
             ),
             (
                 Locale::Vi,
-                "Không thể nhập track Matroska đã mã hóa",
+                "Không thể nhập rãnh Matroska đã mã hóa",
                 "Định dạng phụ đề này chưa được hỗ trợ",
             ),
         ] {
@@ -2618,6 +2618,12 @@ mod tests {
                 harness.query_by_label_contains(forbidden).is_none(),
                 "{locale:?}: must not show misleading unsupported-format text `{forbidden}`"
             );
+            if locale == Locale::Vi {
+                assert!(
+                    harness.query_by_label_contains("track").is_none(),
+                    "VI MKV picker must unify 'track' wording to 'rãnh'"
+                );
+            }
         }
     }
 }

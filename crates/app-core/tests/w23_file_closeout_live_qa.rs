@@ -584,3 +584,39 @@ fn d07_open_linked_files_prompt_and_errors_localize_sidecar_labels_in_vi() {
         "Open Linked Files dialog must show localized 'Tệp video:':\n{texts}"
     );
 }
+
+#[test]
+fn dirty_drop_binary_subtitle_uses_clean_user_message_without_document_prefix() {
+    let dir = tempdir().expect("tempdir");
+    let bad_ass = dir.path().join("binary_drop.ass");
+    fs::write(&bad_ass, b"\x00\x01\x02not-valid-ass-payload").expect("write bad ass");
+
+    for locale in [Locale::En, Locale::Vi] {
+        let mut app = EditorApp::new_without_demo_media(EditorApp::default_untitled_script());
+        app.shell.headless_no_rfd = true;
+        app.autosave_cfg = autosave::AutosaveConfig::from_base_dir(&dir.path().join("autosave"));
+        app.shell.settings.general.autoload_linked_files = settings::LinkedFilesMode::Ask;
+        app.shell.set_locale(locale);
+        app.shell
+            .doc
+            .amend_text(0, "edit", "UnsavedBeforeDrop")
+            .expect("amend");
+        app.shell.doc.flush_amend().expect("flush");
+        assert!(app.has_unsaved_changes());
+
+        app.shell.dropped_files.push(bad_ass.clone());
+        let _ = pump_frame_texts(&mut app, &egui::Context::default());
+
+        assert_eq!(
+            app.shell.dialogs.open, None,
+            "invalid binary drop must be rejected before UnsavedChangesPrompt"
+        );
+        let notice = app.notice.as_deref().expect("error notice on invalid drop");
+        for forbidden in ["document error:", "autosave error:", "I/O error:"] {
+            assert!(
+                !notice.contains(forbidden),
+                "{locale:?}: dirty drop error leaked `{forbidden}`: {notice}"
+            );
+        }
+    }
+}
