@@ -7301,6 +7301,32 @@ fn w23_ui04_kf_ln_snap_badge_meets_contrast_across_themes() {
     }
 }
 
+fn w23_find_snap_pill_rect(shapes: &[egui::epaint::Shape], label: &str) -> Rect {
+    let text_center = shapes
+        .iter()
+        .find_map(|s| match s {
+            egui::epaint::Shape::Text(t) if t.galley.text() == label => {
+                Some(Rect::from_min_size(t.pos, t.galley.size()).center())
+            }
+            _ => None,
+        })
+        .expect("snap pill text shape");
+    shapes
+        .iter()
+        .rev()
+        .find_map(|s| match s {
+            egui::epaint::Shape::Rect(r)
+                if r.fill != Color32::TRANSPARENT
+                    && r.fill.a() == 255
+                    && r.rect.contains(text_center) =>
+            {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .expect("snap pill background rect")
+}
+
 #[test]
 fn w23_fix1_snap_pill_and_hover_timestamp_do_not_overlap() {
     let cat = Catalog::for_locale(Locale::En);
@@ -7361,38 +7387,12 @@ fn w23_fix1_snap_pill_and_hover_timestamp_do_not_overlap() {
         shapes
     };
 
-    let find_pill_rect = |shapes: &[egui::epaint::Shape]| -> Rect {
-        let text_center = shapes
-            .iter()
-            .find_map(|s| match s {
-                egui::epaint::Shape::Text(t) if t.galley.text() == "KF #0" => {
-                    Some(Rect::from_min_size(t.pos, t.galley.size()).center())
-                }
-                _ => None,
-            })
-            .expect("snap pill text shape");
-        shapes
-            .iter()
-            .rev()
-            .find_map(|s| match s {
-                egui::epaint::Shape::Rect(r)
-                    if r.fill != Color32::TRANSPARENT
-                        && r.fill.a() == 255
-                        && r.rect.contains(text_center) =>
-                {
-                    Some(r.rect)
-                }
-                _ => None,
-            })
-            .expect("snap pill background rect")
-    };
-
     let shapes1 = run_panel(&mut state, Vec::new());
-    let pill_rect_1 = find_pill_rect(&shapes1);
+    let pill_rect_1 = w23_find_snap_pill_rect(&shapes1, "KF #0");
     let hover_pos = Pos2::new(pill_rect_1.left() - 4.0, pill_rect_1.center().y + 24.0);
     let shapes2 = run_panel(&mut state, vec![egui::Event::PointerMoved(hover_pos)]);
 
-    let pill_rect = find_pill_rect(&shapes2);
+    let pill_rect = w23_find_snap_pill_rect(&shapes2, "KF #0");
     let cursor_col = rgba(pal.audio_play_cursor);
     let wave_top = pill_rect.top() - 4.0;
     let wave_lim = pill_rect.bottom() + 60.0;

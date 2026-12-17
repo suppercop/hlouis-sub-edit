@@ -1561,6 +1561,10 @@ impl AppShell {
         }
         self.snap_index = if let Some(tc) = self.loaded_timecodes.as_ref() {
             SnapIndex::build_with_timecodes(self.doc.script(), &self.loaded_keyframes, tc)
+        } else if !self.loaded_keyframes.is_empty()
+            && let Ok(fallback_tc) = Timecodes::from_cfr(24_000, 1_001)
+        {
+            SnapIndex::build_with_timecodes(self.doc.script(), &self.loaded_keyframes, &fallback_tc)
         } else {
             SnapIndex::build(self.doc.script(), &[])
         };

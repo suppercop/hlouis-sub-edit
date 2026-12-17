@@ -163,7 +163,7 @@ fn is_recent_regular_file(path: &Path) -> bool {
 
 struct ProbeBatch {
     gen_id: u64,
-    paths: Vec<PathBuf>,
+    paths: Vec<(PathBuf, Option<bool>)>,
     ctx: Option<egui::Context>,
 }
 
@@ -241,7 +241,11 @@ impl RecentProbeState {
         }
     }
 
-    fn enqueue(&mut self, paths: Vec<PathBuf>, ctx: Option<egui::Context>) -> Option<u64> {
+    fn enqueue(
+        &mut self,
+        paths: Vec<(PathBuf, Option<bool>)>,
+        ctx: Option<egui::Context>,
+    ) -> Option<u64> {
         if !self.ensure_worker_started() {
             return None;
         }
@@ -298,9 +302,13 @@ fn run_recent_probe_worker(
             guard.shutdown || guard.latest_gen > batch.gen_id
         };
         if !superseded {
+            let mut changed = false;
             let mut entries = Vec::with_capacity(batch.paths.len());
-            for p in batch.paths {
+            for (p, prev) in batch.paths {
                 let ok = is_recent_regular_file(&p);
+                if prev.map_or(!ok, |was| was != ok) {
+                    changed = true;
+                }
                 entries.push((p, ok));
             }
             if tx
@@ -309,6 +317,7 @@ fn run_recent_probe_worker(
                     entries,
                 })
                 .is_ok()
+                && changed
                 && let Some(ref ctx) = batch.ctx
             {
                 ctx.request_repaint();
@@ -473,6 +482,20 @@ fn remove_mru_path(list: &mut Vec<PathBuf>, path: &Path) {
     list.retain(|p| p.as_path() != path);
 }
 
+#[inline]
+fn make_recent_entry(idx: usize, path: &Path, exists: bool) -> RecentMenuEntry {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map_or_else(|| path.to_string_lossy().into_owned(), str::to_owned);
+    let num = idx + 1;
+    RecentMenuEntry {
+        label: format!("{num}. {name}"),
+        path: path.to_path_buf(),
+        exists,
+    }
+}
+
 fn build_mru_entries_from_map(
     list: &[PathBuf],
     cache: &HashMap<PathBuf, bool>,
@@ -482,20 +505,11 @@ fn build_mru_entries_from_map(
     let cap = limit.clamp(1, 64);
     let mut out = Vec::with_capacity(list.len().min(cap));
     for (idx, path) in list.iter().take(cap).enumerate() {
-        let name = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .map_or_else(|| path.to_string_lossy().into_owned(), str::to_owned);
-        let num = idx + 1;
         let exists = cache
             .get(path.as_path())
             .copied()
             .unwrap_or(optimistic_pending);
-        out.push(RecentMenuEntry {
-            label: format!("{num}. {name}"),
-            path: path.clone(),
-            exists,
-        });
+        out.push(make_recent_entry(idx, path, exists));
     }
     out
 }
@@ -522,9 +536,10 @@ impl FileMenuState {
         h
     }
 
-    fn collect_all_mru_paths(&self) -> Vec<PathBuf> {
+    fn collect_all_mru_paths_with_known(&self) -> Vec<(PathBuf, Option<bool>)> {
         let cap = self.effective_limit();
-        let mut out = Vec::new();
+        let cache_ref = self.recent_exists_cache.borrow();
+        let mut out: Vec<(PathBuf, Option<bool>)> = Vec::new();
         for list in [
             &self.recent_files,
             &self.recent_videos,
@@ -533,8 +548,8 @@ impl FileMenuState {
             &self.recent_audios,
         ] {
             for p in list.iter().take(cap) {
-                if !out.contains(p) {
-                    out.push(p.clone());
+                if !out.iter().any(|(existing, _)| existing == p) {
+                    out.push((p.clone(), cache_ref.get(p.as_path()).copied()));
                 }
             }
         }
@@ -545,6 +560,9 @@ impl FileMenuState {
         let mut updated = false;
         {
             let mut probe = self.recent_probe.borrow_mut();
+            if probe.next_gen == probe.applied_gen {
+                return false;
+            }
             let mut cache_ref = self.recent_exists_cache.borrow_mut();
             while let Ok(batch) = probe.rx.try_recv() {
                 if batch.gen_id < probe.applied_gen {
@@ -577,7 +595,7 @@ impl FileMenuState {
             return;
         }
         self.recent_probe.borrow_mut().prefetch_sig = Some(sig);
-        let paths = self.collect_all_mru_paths();
+        let paths = self.collect_all_mru_paths_with_known();
         if !paths.is_empty() {
             let _ = self
                 .recent_probe
@@ -600,7 +618,7 @@ impl FileMenuState {
             first
         };
         if need_probe {
-            let paths = self.collect_all_mru_paths();
+            let paths = self.collect_all_mru_paths_with_known();
             if !paths.is_empty() {
                 let _ = self
                     .recent_probe
@@ -654,7 +672,8 @@ impl FileMenuState {
 
     #[cfg(test)]
     pub(crate) fn enqueue_recent_probe_for_tests(&self, paths: Vec<PathBuf>) -> Option<u64> {
-        self.recent_probe.borrow_mut().enqueue(paths, None)
+        let tagged = paths.into_iter().map(|p| (p, None)).collect();
+        self.recent_probe.borrow_mut().enqueue(tagged, None)
     }
 
     #[cfg(test)]
@@ -664,21 +683,30 @@ impl FileMenuState {
 
     fn build_mru_entries_via_worker(&self, list: &[PathBuf]) -> Vec<RecentMenuEntry> {
         let cap = self.effective_limit();
+        if list.is_empty() {
+            return Vec::new();
+        }
         self.poll_recent_probe_results();
-        let missing: Vec<PathBuf> = {
+        let mut out = Vec::with_capacity(list.len().min(cap));
+        let mut missing: Vec<(PathBuf, Option<bool>)> = Vec::new();
+        {
             let cache_ref = self.recent_exists_cache.borrow();
-            self.collect_all_mru_paths()
-                .into_iter()
-                .filter(|p| !cache_ref.contains_key(p.as_path()))
-                .collect()
-        };
-        if !missing.is_empty() {
-            let done = Arc::clone(&self.recent_probe.borrow().done);
-            let queued_gen = self.recent_probe.borrow_mut().enqueue(missing, None);
-            if let Some(gen_id) = queued_gen {
-                wait_for_probe_gen(&done, gen_id);
-                self.poll_recent_probe_results();
+            for (idx, path) in list.iter().take(cap).enumerate() {
+                if let Some(&exists) = cache_ref.get(path.as_path()) {
+                    out.push(make_recent_entry(idx, path, exists));
+                } else {
+                    missing.push((path.clone(), None));
+                }
             }
+        }
+        if missing.is_empty() {
+            return out;
+        }
+        let done = Arc::clone(&self.recent_probe.borrow().done);
+        let queued_gen = self.recent_probe.borrow_mut().enqueue(missing, None);
+        if let Some(gen_id) = queued_gen {
+            wait_for_probe_gen(&done, gen_id);
+            self.poll_recent_probe_results();
         }
         let cache_ref = self.recent_exists_cache.borrow();
         build_mru_entries_from_map(list, &cache_ref, cap, false)
