@@ -1851,10 +1851,7 @@ impl EditorApp {
             .as_deref()
             .and_then(Path::parent)
             .and_then(|p| p.to_str());
-        let origin_dir = self
-            .recovery_origin_dir
-            .as_deref()
-            .and_then(|p| p.to_str());
+        let origin_dir = self.recovery_origin_dir.as_deref().and_then(|p| p.to_str());
         if !self.shell.settings.general.save_ui_state_in_script {
             return match dest.and_then(Path::parent).and_then(|p| p.to_str()) {
                 Some(new_dir) => project::patch_rebased_project_links_for_save(
@@ -1941,7 +1938,9 @@ impl EditorApp {
             }
             Inserted { index, section } => {
                 if index <= script.sections.len() {
-                    script.sections.insert(index, Section::AegisubGarbage(section));
+                    script
+                        .sections
+                        .insert(index, Section::AegisubGarbage(section));
                     script.line_endings = None;
                 }
             }
@@ -1960,11 +1959,7 @@ impl EditorApp {
                 index,
                 section,
                 invalidate_line_endings,
-            } => doc.record_saved_project_garbage(
-                index,
-                Some(section),
-                invalidate_line_endings,
-            ),
+            } => doc.record_saved_project_garbage(index, Some(section), invalidate_line_endings),
             Inserted { index, section } => {
                 doc.record_saved_project_garbage(index, Some(section), true);
             }
@@ -3363,8 +3358,8 @@ impl EditorApp {
             .and_then(|p| p.file_stem())
             .and_then(|s| s.to_str())
             .map(|s| autosave::namespaced_second_sub_stem(None, s));
-        let sec_saved_mtime = sec_path
-            .and_then(|p| fs::metadata(p).and_then(|m| m.modified()).ok());
+        let sec_saved_mtime =
+            sec_path.and_then(|p| fs::metadata(p).and_then(|m| m.modified()).ok());
         let mut fallback_locks = primary_locks
             .is_none()
             .then(|| {
@@ -3377,7 +3372,10 @@ impl EditorApp {
         for entry in entries {
             let path = entry.autosave_path;
             let modified = entry.modified;
-            let name = path.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
             let is_sec = is_second_sub_autosave_filename(name);
             let own = if is_sec {
                 self.second_sub_session_lock.as_ref()
@@ -3421,8 +3419,7 @@ impl EditorApp {
             }
             let matches_second = self.second_sub.is_some()
                 && is_sec
-                && (raw == sec_ns_stem
-                    || sec_legacy_stem.as_deref().is_some_and(|ls| raw == ls));
+                && (raw == sec_ns_stem || sec_legacy_stem.as_deref().is_some_and(|ls| raw == ls));
             if matches_second {
                 if !buckets.seen.insert(path.clone()) {
                     continue;
@@ -3479,7 +3476,30 @@ impl EditorApp {
                 return Some(parent.to_path_buf());
             }
         }
-        for raw_path in &self.shell.settings.ui_state.sub_mru {
+        for raw_path in self
+            .shell
+            .settings
+            .ui_state
+            .recent_video_for_sub_mru
+            .iter()
+            .rev()
+            .chain(
+                self.shell
+                    .settings
+                    .ui_state
+                    .recent_line_filter_for_sub_mru
+                    .iter()
+                    .rev(),
+            )
+            .chain(
+                self.shell
+                    .settings
+                    .ui_state
+                    .second_sub_per_file_mru
+                    .iter()
+                    .rev(),
+            )
+        {
             let p = Path::new(raw_path);
             if matches_doc(p)
                 && let Some(parent) = p.parent()
@@ -3651,9 +3671,7 @@ impl EditorApp {
             self.shell.dialogs.recovery_status = Some(msg.clone());
             return Err(AppError::Autosave(msg));
         }
-        let lock_dir = path
-            .parent()
-            .unwrap_or(&self.autosave_cfg.autosave_dir);
+        let lock_dir = path.parent().unwrap_or(&self.autosave_cfg.autosave_dir);
         let mut locks = autosave::RecoveryLockIndex::scan(lock_dir)
             .map_err(|e| AppError::Autosave(e.to_string()))?;
         if !self
@@ -4174,18 +4192,15 @@ impl EditorApp {
 
     /// Imports currently selected tracks from `self.mkv_source_path` into the active script.
     pub fn import_selected_mkv_tracks(&mut self) -> Result<usize, AppError> {
-        let mkv_path = self
-            .mkv_source_path
-            .clone()
-            .ok_or_else(|| {
-                AppError::Mkv(
-                    self.shell
-                        .catalog
-                        .get("err-mkv-no-source")
-                        .unwrap_or("No MKV source path set.")
-                        .to_owned(),
-                )
-            })?;
+        let mkv_path = self.mkv_source_path.clone().ok_or_else(|| {
+            AppError::Mkv(
+                self.shell
+                    .catalog
+                    .get("err-mkv-no-source")
+                    .unwrap_or("No MKV source path set.")
+                    .to_owned(),
+            )
+        })?;
         let (selected, mode) =
             if let Some((pending_sel, pending_mode)) = self.shell.pending_mkv_import.take() {
                 (pending_sel, pending_mode)

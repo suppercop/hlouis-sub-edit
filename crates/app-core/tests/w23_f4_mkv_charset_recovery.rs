@@ -5,7 +5,9 @@ use app_core::dialogs_extra_bridge::{
     open_subtitle_with_charset_check, process_pending_extra_actions,
 };
 use app_core::media::{FileDialogs, PickKind};
-use app_core::mkv_host::{cancel_mkv_jobs, poll_mkv_jobs, start_mkv_import_job, start_mkv_scan_job};
+use app_core::mkv_host::{
+    cancel_mkv_jobs, poll_mkv_jobs, start_mkv_import_job, start_mkv_scan_job,
+};
 use ass_core::{AssEvent, AssTime, ScriptFile};
 use autosave::{RecoveryCandidate, write_autosave_now};
 use i18n_catalog::Locale;
@@ -204,7 +206,10 @@ fn core07_choose_encoding_rejects_directory_container_and_binary_without_modal()
     // 1. Directory path rejected cleanly.
     let mut app_dir = new_app_in(dir.path());
     trigger_choose_encoding(&mut app_dir, &ctx, dir.path());
-    assert_ne!(app_dir.shell.dialogs.open, Some(ActiveDialog::ChooseEncoding));
+    assert_ne!(
+        app_dir.shell.dialogs.open,
+        Some(ActiveDialog::ChooseEncoding)
+    );
     assert!(app_dir.shell.choose_encoding.raw_bytes.is_empty());
 
     // 2. MKV container rejected via bounded check without loading into ChooseEncoding.
@@ -283,7 +288,10 @@ fn core07_pending_encoding_open_rejects_stale_non_ass_file_change() {
             "{ext}: stale modified disk contents must not load after preview changed"
         );
         assert!(
-            matches!(app.shell.file_menu.modal, Some(FileModal::ErrorLoading { .. })),
+            matches!(
+                app.shell.file_menu.modal,
+                Some(FileModal::ErrorLoading { .. })
+            ),
             "{ext}: must show ErrorLoading modal on stale preview stamp"
         );
     }
@@ -490,10 +498,8 @@ fn mkv_host_wires_mixed_playres_grids_and_localized_errors() {
 
     // Localized empty-selection error (`err-mkv-no-tracks` exists in en.ftl and vi.ftl).
     app.shell.set_locale(Locale::Vi);
-    app.shell.pending_mkv_import = Some((
-        Vec::new(),
-        mkv_import::MultiTrackMode::MergeSeparateStyles,
-    ));
+    app.shell.pending_mkv_import =
+        Some((Vec::new(), mkv_import::MultiTrackMode::MergeSeparateStyles));
     let err = start_mkv_import_job(&mut app).expect_err("empty selection must fail");
     let expected_vi = app
         .shell

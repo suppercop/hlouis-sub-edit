@@ -717,7 +717,10 @@ pub fn open_subtitle_with_charset_check(
     app: &mut EditorApp,
     path: &Path,
 ) -> Result<bool, AppError> {
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default();
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default();
     let (bytes, stamp) = if is_text_subtitle_extension(ext) {
         match DiskStamp::read(path) {
             Ok(pair) => pair,
@@ -1080,8 +1083,8 @@ fn handle_pending_encoding_open(app: &mut EditorApp, path: PathBuf, decoded_text
     } else {
         normalize_encoding_label(&app.shell.choose_encoding.selected_encoding).to_owned()
     };
-    let has_bom = decoded_text.starts_with('\u{FEFF}')
-        || has_utf_bom(&app.shell.choose_encoding.raw_bytes);
+    let has_bom =
+        decoded_text.starts_with('\u{FEFF}') || has_utf_bom(&app.shell.choose_encoding.raw_bytes);
     let is_non_ass = path
         .extension()
         .and_then(|e| e.to_str())
@@ -1093,9 +1096,7 @@ fn handle_pending_encoding_open(app: &mut EditorApp, path: PathBuf, decoded_text
     if is_non_ass && app.pending_encoding_stamp.is_none() {
         let enc = (!app.shell.choose_encoding.selected_encoding.is_empty())
             .then(|| app.shell.choose_encoding.selected_encoding.clone());
-        if let Err(err) =
-            crate::file_menu::open_subtitle_interactive(app, &path, enc.as_deref())
-        {
+        if let Err(err) = crate::file_menu::open_subtitle_interactive(app, &path, enc.as_deref()) {
             crate::file_menu::show_error_loading_modal(app, &err.to_string());
         }
         return;
@@ -1115,11 +1116,7 @@ fn handle_pending_encoding_open(app: &mut EditorApp, path: PathBuf, decoded_text
                 Err(SubtitleFormatError::MicroDvdFpsRequired)
             )
         {
-            return crate::file_menu::open_subtitle_interactive(
-                app,
-                &path,
-                Some(&chosen_enc),
-            );
+            return crate::file_menu::open_subtitle_interactive(app, &path, Some(&chosen_enc));
         }
         load_with_stamp_meta(app, &path, &decoded_text, stamp, &chosen_enc, has_bom)
     });

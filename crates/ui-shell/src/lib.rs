@@ -5720,9 +5720,10 @@ impl AppShell {
                                     show_mismatch_prompt(ui, &self.ycbcr_mismatch, &self.catalog);
                             }
                             ActiveDialog::Export => {
-                                let export_timecodes = self.loaded_timecodes.as_ref().or_else(|| {
-                                    self.playback.as_ref().map(PlaybackController::timecodes)
-                                });
+                                let export_timecodes =
+                                    self.loaded_timecodes.as_ref().or_else(|| {
+                                        self.playback.as_ref().map(PlaybackController::timecodes)
+                                    });
                                 export_action = show_export_dialog_with_runners(
                                     ui,
                                     &mut self.export_dialog,
@@ -6427,7 +6428,9 @@ impl AppShell {
         self.had_modal_open = modal_open_end;
     }
 
-    const fn any_modal_open(&self) -> bool {
+    /// Returns `true` when any modal dialog, help sheet, prompt, or macro runner is open.
+    #[must_use]
+    pub const fn any_modal_open(&self) -> bool {
         self.dialogs.open.is_some()
             || self.dialogs.open_help.is_some()
             || self.file_menu.modal.is_some()

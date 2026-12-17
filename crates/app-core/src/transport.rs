@@ -177,7 +177,7 @@ pub(crate) type FrameBoundsPair = (std::sync::Arc<Vec<u32>>, std::sync::Arc<Vec<
 pub(crate) type CachedFrameBounds = (u32, u64, std::sync::Arc<Vec<u32>>, std::sync::Arc<Vec<u32>>);
 
 pub(crate) struct NewWindowLaunchOutcome {
-    pub(crate) saved_settings: Option<(PathBuf, settings::AppSettings)>,
+    pub(crate) saved_settings: Option<(std::path::PathBuf, settings::AppSettings)>,
     pub(crate) error: Option<String>,
 }
 

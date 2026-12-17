@@ -289,7 +289,12 @@ fn ass_10_accepts_zero_event_bomless_utf32_ass_and_ssa() {
         .expect("open zero-event BOM-less UTF-32LE ASS");
     assert_eq!(app_le.current_path.as_deref(), Some(le_ass.as_path()));
     assert_eq!(
-        app_le.shell.doc.script().script_info().and_then(|s| s.get("Title")),
+        app_le
+            .shell
+            .doc
+            .script()
+            .script_info()
+            .and_then(|s| s.get("Title")),
         Some("Utf32AssZero")
     );
 
@@ -297,7 +302,12 @@ fn ass_10_accepts_zero_event_bomless_utf32_ass_and_ssa() {
     open_subtitle_any_format(&mut app_be, &be_ssa, None)
         .expect("open zero-event BOM-less UTF-32BE SSA");
     assert_eq!(
-        app_be.shell.doc.script().script_info().and_then(|s| s.get("Title")),
+        app_be
+            .shell
+            .doc
+            .script()
+            .script_info()
+            .and_then(|s| s.get("Title")),
         Some("Utf32SsaZero")
     );
 }
@@ -544,8 +554,7 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Line\n";
         .expect("read out_b")
         .replace('\\', "/");
     assert!(
-        out_b.contains("../../ep_a/media/ep01.mkv")
-            && out_b.contains("../../ep_a/media/kf.txt"),
+        out_b.contains("../../ep_a/media/ep01.mkv") && out_b.contains("../../ep_a/media/kf.txt"),
         "Variant (b) Second ASS Save As must rebase sidecar links:\n{out_b}"
     );
 
@@ -570,8 +579,7 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Line\n";
         .expect("read out_c")
         .replace('\\', "/");
     assert!(
-        out_c.contains("../../ep_a/media/ep01.mkv")
-            && out_c.contains("../../ep_a/media/kf.txt"),
+        out_c.contains("../../ep_a/media/ep01.mkv") && out_c.contains("../../ep_a/media/kf.txt"),
         "Variant (c) Recovered.ass Save As must rebase sidecar links from origin dir:\n{out_c}"
     );
 }
@@ -713,7 +721,10 @@ fn item_d_startup_cleanup_removes_dead_pid_temps_and_preserves_live_pid_temps() 
 
     let _ = app.begin_session_sentinel();
 
-    assert!(!dead_tmp.exists(), "dead-PID .tmp-* must be removed on startup");
+    assert!(
+        !dead_tmp.exists(),
+        "dead-PID .tmp-* must be removed on startup"
+    );
     assert!(
         !dead_zip_tmp.exists(),
         "dead-PID .fonts_zip.*.tmp must be removed on startup"

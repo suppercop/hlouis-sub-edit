@@ -919,7 +919,10 @@ pub fn save_subtitle_any_format_for(
                     .map(|written| (written, bom))
             } else {
                 let mut patched_script = sec.doc.script().clone();
-                crate::apply_garbage_patch_to_script(&mut patched_script, rebased_garbage.clone());
+                crate::EditorApp::apply_garbage_patch_to_script(
+                    &mut patched_script,
+                    rebased_garbage.clone(),
+                );
                 subtitle_formats::write_subtitle_bytes_with_bom(&patched_script, fmt, &opts, bom)
                     .map(|written| (written, bom))
             }
@@ -944,15 +947,13 @@ pub fn save_subtitle_any_format_for(
             rebased_garbage = app.save_garbage_patch_for_dest(Some(dest));
         }
         let write_res = if matches!(rebased_garbage, project::GarbageSectionPatch::Unchanged) {
-            subtitle_formats::write_subtitle_bytes_with_bom(
-                app.shell.doc.script(),
-                fmt,
-                &opts,
-                bom,
-            )
+            subtitle_formats::write_subtitle_bytes_with_bom(app.shell.doc.script(), fmt, &opts, bom)
         } else {
             let mut patched_script = app.shell.doc.script().clone();
-            crate::apply_garbage_patch_to_script(&mut patched_script, rebased_garbage.clone());
+            crate::EditorApp::apply_garbage_patch_to_script(
+                &mut patched_script,
+                rebased_garbage.clone(),
+            );
             subtitle_formats::write_subtitle_bytes_with_bom(&patched_script, fmt, &opts, bom)
         };
         let written = write_res.map_err(|e| {
@@ -983,7 +984,7 @@ pub fn save_subtitle_any_format_for(
         if is_second {
             if let Some(ref mut sec) = app.second_sub {
                 if !matches!(rebased_garbage, project::GarbageSectionPatch::Unchanged) {
-                    crate::apply_garbage_patch_to_doc(&mut sec.doc, rebased_garbage);
+                    crate::EditorApp::apply_garbage_patch_to_doc(&mut sec.doc, rebased_garbage);
                 }
                 sec.mark_saved_at_path(dest, second_sub::SecondSubFormat::Ass, norm_enc, stamp);
                 sec.doc.set_encoding_metadata(norm_enc, has_bom);
@@ -992,7 +993,7 @@ pub fn save_subtitle_any_format_for(
             app.finish_second_sub_save(second_path_changed);
         } else {
             if !matches!(rebased_garbage, project::GarbageSectionPatch::Unchanged) {
-                crate::apply_garbage_patch_to_doc(&mut app.shell.doc, rebased_garbage);
+                crate::EditorApp::apply_garbage_patch_to_doc(&mut app.shell.doc, rebased_garbage);
             }
             app.shell
                 .doc

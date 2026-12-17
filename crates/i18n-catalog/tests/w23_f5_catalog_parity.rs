@@ -60,7 +60,10 @@ fn w23_f5_file_tab_and_host_ftl_keys_have_en_and_vi_parity() {
         ),
         ("err-recovery-scan-failed", &[("error", "denied")]),
         ("err-second-recovery-scan-failed", &[("error", "denied")]),
-        ("dlg-unsaved-both-names", &[("main", "a.ass"), ("second", "b.ass")]),
+        (
+            "dlg-unsaved-both-names",
+            &[("main", "a.ass"), ("second", "b.ass")],
+        ),
         ("err-open-failed", &[("error", "missing")]),
         ("err-open-second-sub-failed", &[("error", "missing")]),
         ("err-open-second-sub-mkv-failed", &[("error", "missing")]),
@@ -71,7 +74,10 @@ fn w23_f5_file_tab_and_host_ftl_keys_have_en_and_vi_parity() {
         ("err-persist-fold-state", &[("error", "denied")]),
         ("err-update-selection", &[("error", "denied")]),
         ("status-project-metadata-warning", &[("warning", "missing")]),
-        ("log-skipped-remote-linked-video", &[("path", "//host/v.mkv")]),
+        (
+            "log-skipped-remote-linked-video",
+            &[("path", "//host/v.mkv")],
+        ),
     ];
 
     let mut buf = String::new();

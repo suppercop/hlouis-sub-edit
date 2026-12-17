@@ -1137,15 +1137,8 @@ fn handle_mkv_import_result(
             let result = if from_video {
                 apply_file_video_output(app, path, out, warnings, merge_is_edit)
             } else {
-                apply_mkv_selection_output(
-                    app,
-                    &path,
-                    out,
-                    &warnings,
-                    record_recent,
-                    merge_is_edit,
-                )
-                .map(|_| ())
+                apply_mkv_selection_output(app, &path, out, &warnings, record_recent, merge_is_edit)
+                    .map(|_| ())
             };
             if let Err(err) = result {
                 let err_s = err.to_string();

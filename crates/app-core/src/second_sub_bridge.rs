@@ -1473,7 +1473,7 @@ impl EditorApp {
             };
             let stamp = document::DiskStamp::from_bytes(&meta, bytes);
             if let Some(ref mut sec) = self.second_sub {
-                crate::apply_garbage_patch_to_doc(&mut sec.doc, rebased_garbage);
+                crate::EditorApp::apply_garbage_patch_to_doc(&mut sec.doc, rebased_garbage);
                 sec.mark_saved_at_path_with_bom(
                     dest,
                     SecondSubFormat::Ass,
