@@ -367,3 +367,55 @@ fn core_16_vtt_header_token_and_missing_blank_line_recovery() {
     assert_eq!(recovered.len(), 1);
     assert_eq!(recovered[0].text(), "Recovered cue");
 }
+
+#[test]
+fn file_new_02_rejects_sparse_stray_nul_mixed_ascii_without_bogus_utf16_decode() {
+    let opts = OpenOptions::default();
+
+    // 82-byte ASCII WebVTT + 1 odd-offset stray NUL + non-UTF-8 tail (`fake-vtt-mixed.vtt`).
+    let mut fake_vtt_odd = Vec::from(&b"WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n"[..]);
+    fake_vtt_odd
+        .extend_from_slice(b"Hello\x00world\n\nTrailing mixed text \x80\x81\x82\x83 tail!\n");
+    assert_eq!(fake_vtt_odd.len(), 82);
+
+    // 82-byte ASCII WebVTT + 1 even-offset stray NUL + non-UTF-8 tail.
+    let mut fake_vtt_even = Vec::from(&b"WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n"[..]);
+    fake_vtt_even
+        .extend_from_slice(b"Hell\x00oworld\n\nTrailing mixed text \x80\x81\x82\x83 tail!\n");
+    assert_eq!(fake_vtt_even.len(), 82);
+
+    let fake_ass = b"[Script Info]\nTitle: Bad\x00\x80\x81\n[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Hi\n";
+    let fake_srt = b"1\n00:00:01,000 --> 00:00:02,000\nMixed \x00binary \x80\x81text\n";
+    let fake_txt = b"Normal line 1\nLine with stray\x00 NUL and \x80\x81tail\n";
+
+    for (label, ext, payload) in [
+        ("fake-vtt-mixed-odd", "vtt", &fake_vtt_odd[..]),
+        ("fake-vtt-mixed-even", "vtt", &fake_vtt_even[..]),
+        ("fake-ass-mixed", "ass", &fake_ass[..]),
+        ("fake-srt-mixed", "srt", &fake_srt[..]),
+        ("fake-txt-mixed", "txt", &fake_txt[..]),
+    ] {
+        let res = open_subtitle_bytes(payload, ext, &opts);
+        assert!(
+            res.is_err(),
+            "{label} (.{ext}) must be rejected instead of opening bogus UTF-16: {res:?}"
+        );
+    }
+
+    // Real BOM-less UTF-16LE/BE CJK/Japanese/emoji subtitle files (including > 4096 bytes) must still open cleanly.
+    let mut cjk_vtt =
+        String::from("WEBVTT\n\n00:00:01.000 --> 00:00:02.500\n\u{3000}\u{4E00}日本語テスト ");
+    cjk_vtt.push_str(&"A".repeat(2020));
+    cjk_vtt.push_str("\u{1F642}\n\n");
+    for le in [true, false] {
+        let wide = encode_utf16(&cjk_vtt, le, false);
+        let opened = open_subtitle_bytes(&wide, "vtt", &opts)
+            .unwrap_or_else(|e| panic!("BOM-less UTF-16 (le={le}) VTT failed: {e}"));
+        assert_eq!(
+            opened.detected_encoding,
+            if le { "UTF-16LE" } else { "UTF-16BE" }
+        );
+        assert!(!opened.script.has_bom);
+        assert_eq!(opened.script.events().count(), 1);
+    }
+}
