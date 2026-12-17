@@ -846,7 +846,13 @@ fn w18_ui_13_14_context_menu_seven_clusters_icons_width_and_gating() {
         assert_eq!(emitted, None, "disabled context menu row must not fire");
     }
 
-    // Re-open menu and hover/click "Folding" submenu -> open and click "Toggle Fold".
+    // Re-open menu on a row inside an active fold and hover/click "Folding" -> "Toggle Fold".
+    state.model.click(0);
+    state.model.shift_click(1);
+    assert!(
+        state.model.create_fold_from_selection(),
+        "test fixture must create fold on rows 0..=1 before clicking Toggle Fold"
+    );
     let _ = run_grid_frame(
         &ctx,
         screen,

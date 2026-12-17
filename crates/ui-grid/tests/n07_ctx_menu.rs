@@ -330,6 +330,10 @@ fn find_exact_galley_rect(out: &egui::FullOutput, exact: &str) -> Option<egui::R
 #[test]
 fn n07_folding_submenu_click_runs_command_outside_main_rect() {
     let (script, mut state) = setup_grid(20);
+    state.model.click(15);
+    state.model.shift_click(16);
+    assert!(state.model.create_fold_from_selection());
+    state.model.click(0);
     let pal = theme::palette(ThemeSpec::Dark);
     let cat = Catalog::for_locale(Locale::En);
     let ctx = egui::Context::default();
@@ -400,6 +404,10 @@ fn n07_folding_submenu_click_runs_command_outside_main_rect() {
 #[test]
 fn n07_folding_submenu_works_inside_scroll_area_in_low_window() {
     let (script, mut state) = setup_grid(20);
+    state.model.click(15);
+    state.model.shift_click(16);
+    assert!(state.model.create_fold_from_selection());
+    state.model.click(0);
     let pal = theme::palette(ThemeSpec::Dark);
     let cat = Catalog::for_locale(Locale::En);
     let ctx = egui::Context::default();

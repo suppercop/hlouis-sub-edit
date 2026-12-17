@@ -675,6 +675,187 @@ fn apply_row_primary_click(
     });
 }
 
+fn apply_row_secondary_click(
+    state: &mut SubtitleGridState,
+    row_idx: usize,
+    action: &mut Option<GridAction>,
+    ctx_menu_opened: &mut bool,
+    ctx_menu_opened_row: &mut Option<usize>,
+) {
+    // Audit #3: right-clicking an unselected row selects it and notifies the host so
+    // EditBox state syncs cleanly; already-selected multi-selections are preserved untouched.
+    if !state.model.is_selected(row_idx) {
+        state.model.click(row_idx);
+        *action = Some(GridAction::SelectionChanged {
+            active: state.model.active_row(),
+        });
+    }
+    *ctx_menu_opened = true;
+    *ctx_menu_opened_row = Some(row_idx);
+}
+
+#[derive(Clone, Copy)]
+struct GridViewportCfg {
+    row_height: f32,
+    total_rows: usize,
+    visible_full_rows: usize,
+    max_scroll_y: f32,
+    content_w: f32,
+    enable_horiz_scroll: bool,
+    drawn_scroll_x: f32,
+    empty_clicked: bool,
+    empty_secondary_clicked: bool,
+}
+
+#[inline]
+fn grid_content_width(active_cols: &[(GridColumn, usize, f32, f32)]) -> f32 {
+    active_cols.last().map_or(0.0, |c| c.2 + c.3)
+}
+
+struct GridHeaderDrawCtx<'a> {
+    ctx: &'a egui::Context,
+    header_rect: Rect,
+    scrolled_left: f32,
+    palette: &'a Palette,
+    catalog: &'a Catalog,
+    font_body: &'a FontId,
+    font_bits: u32,
+    generation: u64,
+    use_classic_light: bool,
+    ppp: f32,
+    border_stroke: Stroke,
+    divider_col_stroke: Stroke,
+}
+
+#[inline]
+fn resolve_header_galley(
+    slot: &mut Option<CachedHeaderGalley>,
+    col: GridColumn,
+    header_text_col: Color32,
+    cfg: &GridHeaderDrawCtx<'_>,
+) -> Arc<egui::Galley> {
+    let catalog_locale = cfg.catalog.locale();
+    match slot {
+        Some(c)
+            if c.generation == cfg.generation
+                && c.font_bits == cfg.font_bits
+                && c.color == header_text_col
+                && c.locale == catalog_locale =>
+        {
+            Arc::clone(&c.galley)
+        }
+        entry => {
+            let fallback = if col == GridColumn::Second {
+                "Second"
+            } else {
+                "?"
+            };
+            let label = cfg
+                .catalog
+                .get(SubtitleGridState::column_header_key(col))
+                .unwrap_or(fallback);
+            let built = cfg.ctx.fonts_mut(|f| {
+                f.layout_no_wrap(label.to_owned(), cfg.font_body.clone(), header_text_col)
+            });
+            *entry = Some(CachedHeaderGalley {
+                locale: catalog_locale,
+                font_bits: cfg.font_bits,
+                color: header_text_col,
+                generation: cfg.generation,
+                galley: Arc::clone(&built),
+            });
+            built
+        }
+    }
+}
+
+fn paint_grid_header(
+    ui: &Ui,
+    state: &mut SubtitleGridState,
+    active_cols: &[(GridColumn, usize, f32, f32)],
+    cfg: &GridHeaderDrawCtx<'_>,
+) {
+    let header_rect = cfg.header_rect;
+    let painter = ui.painter_at(header_rect);
+    let header_bg = state
+        .header_bg_override
+        .unwrap_or(if cfg.use_classic_light {
+            Color32::from_rgb(165, 207, 231)
+        } else {
+            rgba(cfg.palette.elevated_card_bg)
+        });
+    let header_text_col = if state.header_bg_override.is_some() {
+        crate::contrast_ink_for_fill(header_bg, cfg.palette)
+    } else if cfg.use_classic_light {
+        Color32::from_rgb(20, 24, 30)
+    } else {
+        rgba(cfg.palette.text_secondary)
+    };
+    let mut header_shapes = std::mem::take(&mut state.paint_scratch);
+    header_shapes.clear();
+    header_shapes.push(Shape::rect_filled(header_rect, 0.0, header_bg));
+    if !cfg.use_classic_light && state.header_bg_override.is_none() {
+        let hi_y = snap_px(header_rect.top() + cfg.border_stroke.width * 1.5, cfg.ppp);
+        if hi_y < header_rect.bottom() - cfg.border_stroke.width {
+            let stroke = Stroke::new(
+                cfg.border_stroke.width,
+                rgba(cfg.palette.elevated_top_highlight),
+            );
+            header_shapes.push(Shape::line_segment(
+                [
+                    Pos2::new(header_rect.left(), hi_y),
+                    Pos2::new(header_rect.right(), hi_y),
+                ],
+                stroke,
+            ));
+        }
+    }
+    let y_bot = snap_px(header_rect.bottom(), cfg.ppp);
+    header_shapes.push(Shape::line_segment(
+        [
+            Pos2::new(header_rect.left(), y_bot),
+            Pos2::new(header_rect.right(), y_bot),
+        ],
+        cfg.border_stroke,
+    ));
+
+    for (vis_pos, &(col, col_idx, x_rel, col_w)) in active_cols.iter().enumerate() {
+        let hx = cfg.scrolled_left + x_rel;
+        let header_slot = if col == GridColumn::Second {
+            &mut state.second_header_galley
+        } else {
+            &mut state.header_galleys[col_idx]
+        };
+        let hgalley = resolve_header_galley(header_slot, col, header_text_col, cfg);
+        let label_x = match col {
+            GridColumn::Start
+            | GridColumn::End
+            | GridColumn::MarginL
+            | GridColumn::MarginR
+            | GridColumn::MarginV => hx + ((col_w - hgalley.size().x) * 0.5).max(1.0),
+            _ => hx + CELL_LEFT_PAD,
+        };
+        let gh = hgalley.size().y;
+        header_shapes.push(Shape::galley(
+            Pos2::new(label_x, header_rect.center().y - gh * 0.5),
+            hgalley,
+            header_text_col,
+        ));
+        if vis_pos + 1 < active_cols.len() {
+            let sx = snap_px(hx + col_w, cfg.ppp);
+            header_shapes.push(Shape::line_segment(
+                [
+                    Pos2::new(sx, header_rect.top()),
+                    Pos2::new(sx, header_rect.bottom()),
+                ],
+                cfg.divider_col_stroke,
+            ));
+        }
+    }
+    painter.extend(header_shapes.drain(..));
+    state.paint_scratch = header_shapes;
+}
+
 /// Renders the virtualised subtitle grid into `ui`, returning any user-triggered [`GridAction`].
 pub fn show_subtitle_grid(
     ui: &mut Ui,
@@ -893,20 +1074,8 @@ pub fn show_subtitle_grid_with_second_sub(
         });
         (shift, ctrl, nav, wheel, i.pointer.any_down())
     });
-    if let Some(dir) = nav {
-        let row_stride = state.row_height;
-        let body_h = (ui.available_height() - state.row_height).max(row_stride);
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let visible_rows = ((body_h / row_stride).floor().max(1.0)) as usize;
-        let page = visible_rows.saturating_sub(1).max(1);
-        state.model.key_move(dir, shift_down, page);
-        state.scroll_to_active_requested = true;
-        action = Some(GridAction::SelectionChanged {
-            active: state.model.active_row(),
-        });
-    }
-
-    // Hoist visible column layout once per frame into a stack array.
+    // Hoist visible column layout once per frame into a stack array BEFORE nav so horizontal
+    // scrollbar reservation (when needed) accurately informs PageDown / PageUp page size.
     let avail_w = ui.available_width().max(100.0);
     let show_second_col = second_sub.is_some() && state.is_column_shown(GridColumn::Second);
     let second_sub_active = if show_second_col { second_sub } else { None };
@@ -917,6 +1086,35 @@ pub fn show_subtitle_grid_with_second_sub(
     }
     let mut vis_cols = [(GridColumn::LineNumber, 0usize, 0.0_f32, 0.0_f32); 13];
     let mut vis_col_count = compute_vis_cols(state, avail_w, show_second_col, &mut vis_cols);
+    let mut content_w = grid_content_width(&vis_cols[..vis_col_count]);
+    let mut enable_horiz_scroll = content_w > avail_w + 0.5;
+    let hscroll_reserved_h = if enable_horiz_scroll && !ui.spacing().scroll.floating {
+        ui.spacing().scroll.bar_inner_margin
+            + ui.spacing().scroll.bar_width
+            + ui.spacing().scroll.bar_outer_margin
+    } else {
+        0.0
+    };
+
+    let mut page_scroll_rows = 0isize;
+    if let Some(dir) = nav {
+        let row_stride = state.row_height;
+        let body_h =
+            (ui.available_height() - state.row_height - hscroll_reserved_h).max(row_stride);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let visible_rows = ((body_h / row_stride).floor().max(1.0)) as usize;
+        let page = visible_rows.saturating_sub(1).max(1);
+        page_scroll_rows = match dir {
+            KeyNav::PageDown => page.cast_signed(),
+            KeyNav::PageUp => -(page.cast_signed()),
+            _ => 0,
+        };
+        state.model.key_move(dir, shift_down, page);
+        state.scroll_to_active_requested = true;
+        action = Some(GridAction::SelectionChanged {
+            active: state.model.active_row(),
+        });
+    }
 
     // Zero vertical item spacing BEFORE allocating header_rect so row 1 meets the header divider
     // with 0.0 px gap.
@@ -928,6 +1126,12 @@ pub fn show_subtitle_grid_with_second_sub(
         ui.allocate_exact_size(Vec2::new(avail_w, header_h), Sense::click_and_drag());
 
     // Column edge drag-resize & double-click auto-fit (zero heap allocations on steady frames).
+    let header_hit_origin_x = header_rect.left()
+        - if enable_horiz_scroll {
+            state.scroll_x.clamp(0.0, (content_w - avail_w).max(0.0))
+        } else {
+            0.0
+        };
     let mut width_changed = false;
     if header_resp.drag_started_by(egui::PointerButton::Primary) {
         let press_x = ui
@@ -937,7 +1141,7 @@ pub fn show_subtitle_grid_with_second_sub(
         if let Some(px) = press_x
             && let Some((_, col_idx)) = hit_test_column_edge(
                 &vis_cols[..vis_col_count],
-                header_rect.left(),
+                header_hit_origin_x,
                 px,
                 RESIZE_HIT_HALF_PX,
             )
@@ -961,7 +1165,7 @@ pub fn show_subtitle_grid_with_second_sub(
         && let Some(pos) = header_resp.interact_pointer_pos()
         && let Some((col, col_idx)) = hit_test_column_edge(
             &vis_cols[..vis_col_count],
-            header_rect.left(),
+            header_hit_origin_x,
             pos.x,
             RESIZE_HIT_HALF_PX,
         )
@@ -974,7 +1178,7 @@ pub fn show_subtitle_grid_with_second_sub(
         || header_resp.hover_pos().is_some_and(|p| {
             hit_test_column_edge(
                 &vis_cols[..vis_col_count],
-                header_rect.left(),
+                header_hit_origin_x,
                 p.x,
                 RESIZE_HIT_HALF_PX,
             )
@@ -985,112 +1189,11 @@ pub fn show_subtitle_grid_with_second_sub(
     }
     if width_changed {
         vis_col_count = compute_vis_cols(state, avail_w, show_second_col, &mut vis_cols);
+        content_w = grid_content_width(&vis_cols[..vis_col_count]);
+        enable_horiz_scroll = content_w > avail_w + 0.5;
     }
     let active_cols = &vis_cols[..vis_col_count];
-    let painter = ui.painter_at(header_rect);
-    let header_bg = state.header_bg_override.unwrap_or(if use_classic_light {
-        Color32::from_rgb(165, 207, 231)
-    } else {
-        rgba(palette.elevated_card_bg)
-    });
-    let header_text_col = if state.header_bg_override.is_some() {
-        crate::contrast_ink_for_fill(header_bg, palette)
-    } else if use_classic_light {
-        Color32::from_rgb(20, 24, 30)
-    } else {
-        rgba(palette.text_secondary)
-    };
-    let mut header_shapes = std::mem::take(&mut state.paint_scratch);
-    header_shapes.clear();
-    header_shapes.push(Shape::rect_filled(header_rect, 0.0, header_bg));
-    if !use_classic_light && state.header_bg_override.is_none() {
-        let hi_y = snap_px(header_rect.top() + border_stroke.width * 1.5, ppp);
-        if hi_y < header_rect.bottom() - border_stroke.width {
-            header_shapes.push(Shape::line_segment(
-                [
-                    Pos2::new(header_rect.left(), hi_y),
-                    Pos2::new(header_rect.right(), hi_y),
-                ],
-                Stroke::new(border_stroke.width, rgba(palette.elevated_top_highlight)),
-            ));
-        }
-    }
-    let y_bot = snap_px(header_rect.bottom(), ppp);
-    header_shapes.push(Shape::line_segment(
-        [
-            Pos2::new(header_rect.left(), y_bot),
-            Pos2::new(header_rect.right(), y_bot),
-        ],
-        border_stroke,
-    ));
-
     let font_bits = font_body.size.to_bits();
-    let catalog_locale = catalog.locale();
-    for (vis_pos, &(col, col_idx, x_rel, col_w)) in active_cols.iter().enumerate() {
-        let hx = header_rect.left() + x_rel;
-        let header_slot = if col == GridColumn::Second {
-            &mut state.second_header_galley
-        } else {
-            &mut state.header_galleys[col_idx]
-        };
-        let hgalley = match header_slot {
-            Some(c)
-                if c.generation == generation
-                    && c.font_bits == font_bits
-                    && c.color == header_text_col
-                    && c.locale == catalog_locale =>
-            {
-                Arc::clone(&c.galley)
-            }
-            slot => {
-                let label = catalog
-                    .get(SubtitleGridState::column_header_key(col))
-                    .unwrap_or(if col == GridColumn::Second {
-                        "Second"
-                    } else {
-                        "?"
-                    });
-                let built = ctx.fonts_mut(|f| {
-                    f.layout_no_wrap(label.to_owned(), font_body.clone(), header_text_col)
-                });
-                *slot = Some(CachedHeaderGalley {
-                    locale: catalog_locale,
-                    font_bits,
-                    color: header_text_col,
-                    generation,
-                    galley: Arc::clone(&built),
-                });
-                built
-            }
-        };
-        let gw = hgalley.size().x;
-        let gh = hgalley.size().y;
-        let label_x = match col {
-            GridColumn::Start
-            | GridColumn::End
-            | GridColumn::MarginL
-            | GridColumn::MarginR
-            | GridColumn::MarginV => hx + ((col_w - gw) * 0.5).max(1.0),
-            _ => hx + CELL_LEFT_PAD,
-        };
-        header_shapes.push(Shape::galley(
-            Pos2::new(label_x, header_rect.center().y - gh * 0.5),
-            hgalley,
-            header_text_col,
-        ));
-        if vis_pos + 1 < active_cols.len() {
-            let sx = snap_px(hx + col_w, ppp);
-            header_shapes.push(Shape::line_segment(
-                [
-                    Pos2::new(sx, header_rect.top()),
-                    Pos2::new(sx, header_rect.bottom()),
-                ],
-                divider_col_stroke,
-            ));
-        }
-    }
-    painter.extend(header_shapes.drain(..));
-    state.paint_scratch = header_shapes;
 
     if header_resp.secondary_clicked()
         || Popup::is_id_open(&ctx, Popup::default_response_id(&header_resp))
@@ -1196,7 +1299,12 @@ pub fn show_subtitle_grid_with_second_sub(
     // 3. Virtualised scrollable row area (zero vertical row gap set above before header_rect).
     let row_height = state.row_height.max(1.0);
     let row_stride = row_height;
-    let body_h = ui.available_height().max(row_stride);
+    let body_h = (ui.available_height() - hscroll_reserved_h).max(row_stride);
+    let body_alloc_w = if enable_horiz_scroll {
+        content_w
+    } else {
+        avail_w
+    };
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let visible_full_rows = (body_h / row_height).floor().max(1.0) as usize;
     let max_top_row = total_rows.saturating_sub(visible_full_rows);
@@ -1215,16 +1323,35 @@ pub fn show_subtitle_grid_with_second_sub(
         }
     };
     let mut prev_scroll_y = snap_scroll_y(state.model.scroll_y);
-    let mut scroll_area = ScrollArea::vertical()
-        .id_salt("hlouis_subtitle_grid_scroll")
-        .animated(false)
-        .auto_shrink([false, false]);
+    let prev_scroll_x = if enable_horiz_scroll {
+        state.scroll_x.clamp(0.0, (content_w - avail_w).max(0.0))
+    } else {
+        0.0
+    };
+    let mut scroll_area = if enable_horiz_scroll {
+        ScrollArea::both()
+    } else {
+        ScrollArea::vertical()
+    }
+    .id_salt("hlouis_subtitle_grid_scroll")
+    .animated(false)
+    .auto_shrink([false, false]);
     if state.scroll_to_active_requested
         && let Some(active) = state.model.active_row()
         && let Some(vis_active) = state.model.visible_index_of(active)
     {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let cur_top_row = ((prev_scroll_y / row_height).round().max(0.0) as usize).min(max_top_row);
+        let base_top_row =
+            ((prev_scroll_y / row_height).round().max(0.0) as usize).min(max_top_row);
+        let cur_top_row = match page_scroll_rows.cmp(&0) {
+            std::cmp::Ordering::Greater => base_top_row
+                .saturating_add(page_scroll_rows.cast_unsigned())
+                .min(max_top_row),
+            std::cmp::Ordering::Less => {
+                base_top_row.saturating_sub(page_scroll_rows.unsigned_abs())
+            }
+            std::cmp::Ordering::Equal => base_top_row,
+        };
         let new_top_row = if vis_active < cur_top_row {
             vis_active
         } else if vis_active >= cur_top_row + visible_full_rows {
@@ -1237,8 +1364,13 @@ pub fn show_subtitle_grid_with_second_sub(
             prev_scroll_y = (new_top_row.min(max_top_row) as f32) * row_height;
         }
         state.scroll_to_active_requested = false;
+    } else {
+        state.scroll_to_active_requested = false;
     }
     scroll_area = scroll_area.vertical_scroll_offset(prev_scroll_y);
+    if enable_horiz_scroll {
+        scroll_area = scroll_area.horizontal_scroll_offset(prev_scroll_x);
+    }
 
     state
         .ascii_galleys
@@ -1266,6 +1398,7 @@ pub fn show_subtitle_grid_with_second_sub(
     let mut a11y_grid_id: Option<egui::Id> = None;
     let mut a11y_active_node: Option<egui::accesskit::NodeId> = None;
 
+    let mut ctx_menu_opened = false;
     let mut ctx_menu_opened_row: Option<usize> = None;
     let mut ctx_menu_close = false;
 
@@ -1273,11 +1406,24 @@ pub fn show_subtitle_grid_with_second_sub(
     fn show_snapped_rows<R>(
         scroll_area: ScrollArea,
         ui: &mut Ui,
-        cfg: (f32, usize, usize, f32),
+        vp: &mut GridViewportCfg,
         add_contents: impl FnOnce(&mut Ui, std::ops::Range<usize>) -> R,
     ) -> egui::scroll_area::ScrollAreaOutput<R> {
-        let (row_height, total_rows, visible_full_rows, max_scroll_y) = cfg;
+        let row_height = vp.row_height;
+        let total_rows = vp.total_rows;
+        let visible_full_rows = vp.visible_full_rows;
+        let max_scroll_y = vp.max_scroll_y;
+        let content_w = vp.content_w;
+        let enable_horiz_scroll = vp.enable_horiz_scroll;
         scroll_area.show_viewport(ui, |ui, viewport| {
+            vp.drawn_scroll_x = if enable_horiz_scroll {
+                viewport.min.x.max(0.0)
+            } else {
+                0.0
+            };
+            if enable_horiz_scroll {
+                ui.set_width(content_w);
+            }
             #[allow(clippy::cast_precision_loss)]
             let content_h = if total_rows == 0 {
                 0.0
@@ -1306,17 +1452,55 @@ pub fn show_subtitle_grid_with_second_sub(
             let y_min = ui.max_rect().top() + (min_row as f32) * row_height;
             #[allow(clippy::cast_precision_loss)]
             let y_max = ui.max_rect().top() + (max_row as f32) * row_height;
-            let rect = Rect::from_x_y_ranges(ui.max_rect().x_range(), y_min..=y_max);
-            ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |viewport_ui| {
-                viewport_ui.skip_ahead_auto_ids(min_row);
-                add_contents(viewport_ui, min_row..max_row)
-            })
-            .inner
+            let x_min = ui.max_rect().left();
+            let span_w = if enable_horiz_scroll {
+                content_w
+            } else {
+                ui.max_rect().width()
+            };
+            let rect = Rect::from_x_y_ranges(x_min..=(x_min + span_w), y_min..=y_max);
+            let inner = ui
+                .scope_builder(egui::UiBuilder::new().max_rect(rect), |viewport_ui| {
+                    viewport_ui.skip_ahead_auto_ids(min_row);
+                    add_contents(viewport_ui, min_row..max_row)
+                })
+                .inner;
+
+            // Audit #4: when rendered rows leave empty viewport space below (or 0 visible rows),
+            // expose an empty-space click target so secondary-click opens the grid context menu.
+            let viewport_top_screen = ui.max_rect().top() + viewport.min.y;
+            let viewport_bottom_screen = viewport_top_screen + viewport.height();
+            if viewport_bottom_screen - y_max >= 1.0 {
+                let empty_rect =
+                    Rect::from_x_y_ranges(ui.clip_rect().x_range(), y_max..=viewport_bottom_screen);
+                let empty_resp = ui.interact(
+                    empty_rect,
+                    ui.scope_id().with("hlouis_grid_empty_body"),
+                    Sense::click(),
+                );
+                if empty_resp.clicked() {
+                    vp.empty_clicked = true;
+                }
+                if empty_resp.secondary_clicked() {
+                    vp.empty_secondary_clicked = true;
+                }
+            }
+            inner
         })
     }
 
-    let snap_cfg = (row_height, total_rows, visible_full_rows, max_scroll_y);
-    let out_scroll = show_snapped_rows(scroll_area, ui, snap_cfg, |ui, vis_range| {
+    let mut vp = GridViewportCfg {
+        row_height,
+        total_rows,
+        visible_full_rows,
+        max_scroll_y,
+        content_w,
+        enable_horiz_scroll,
+        drawn_scroll_x: 0.0,
+        empty_clicked: false,
+        empty_secondary_clicked: false,
+    };
+    let out_scroll = show_snapped_rows(scroll_area, ui, &mut vp, |ui, vis_range| {
         let viewport_scrolled =
             state.last_vis_start != usize::MAX && vis_range.start != state.last_vis_start;
         state.last_vis_start = vis_range.start;
@@ -2075,7 +2259,7 @@ pub fn show_subtitle_grid_with_second_sub(
         let batch_body_resp = if !a11y_enabled && !vis_rows.is_empty() {
             #[allow(clippy::cast_precision_loss)]
             let total_h = (vis_rows.len() as f32) * row_height;
-            Some(ui.allocate_exact_size(Vec2::new(avail_w, total_h), Sense::click_and_drag()))
+            Some(ui.allocate_exact_size(Vec2::new(body_alloc_w, total_h), Sense::click_and_drag()))
         } else {
             None
         };
@@ -2117,8 +2301,10 @@ pub fn show_subtitle_grid_with_second_sub(
                     None,
                 )
             } else {
-                let (r, resp) =
-                    ui.allocate_exact_size(Vec2::new(avail_w, row_height), Sense::click_and_drag());
+                let (r, resp) = ui.allocate_exact_size(
+                    Vec2::new(body_alloc_w, row_height),
+                    Sense::click_and_drag(),
+                );
                 if a11y_enabled {
                     a11y::emit_grid_row(
                         &ctx,
@@ -2233,7 +2419,7 @@ pub fn show_subtitle_grid_with_second_sub(
                 if is_light_color32(bg) {
                     Color32::from_rgb(220, 12, 18)
                 } else {
-                    Color32::from_rgb(255, 96, 96)
+                    Color32::from_rgb(255, 114, 114)
                 }
             } else if collapsed_fold_count.is_some() {
                 crate::contrast_ink_for_fill(bg, palette)
@@ -2365,7 +2551,7 @@ pub fn show_subtitle_grid_with_second_sub(
                                     // Vivid Aegisub crimson meeting WCAG AA (>= 4.5:1) on light green gutters.
                                     Color32::from_rgb(192, 0, 0)
                                 } else {
-                                    Color32::from_rgb(255, 102, 102)
+                                    Color32::from_rgb(255, 114, 114)
                                 }
                             } else {
                                 crate::contrast_ink_for_fill(num_bg, palette)
@@ -2377,6 +2563,9 @@ pub fn show_subtitle_grid_with_second_sub(
                             } else {
                                 Color32::from_rgb(196, 236, 201)
                             };
+                            if collides_with_sel {
+                                cell_text_col = Color32::from_rgb(175, 0, 0);
+                            }
                             shapes.push(Shape::rect_filled(cell_rect, 0.0, num_bg));
                         }
                         if let Some((collapsed, _cnt)) = fold_hdr {
@@ -2861,7 +3050,13 @@ pub fn show_subtitle_grid_with_second_sub(
                     );
                 }
                 if resp.secondary_clicked() {
-                    ctx_menu_opened_row = Some(row_idx);
+                    apply_row_secondary_click(
+                        state,
+                        row_idx,
+                        &mut action,
+                        &mut ctx_menu_opened,
+                        &mut ctx_menu_opened_row,
+                    );
                 }
             }
         }
@@ -2930,7 +3125,13 @@ pub fn show_subtitle_grid_with_second_sub(
                     );
                 }
                 if resp.secondary_clicked() {
-                    ctx_menu_opened_row = Some(row_idx);
+                    apply_row_secondary_click(
+                        state,
+                        row_idx,
+                        &mut action,
+                        &mut ctx_menu_opened,
+                        &mut ctx_menu_opened_row,
+                    );
                 }
             }
         } else if !pointer_down {
@@ -3024,7 +3225,7 @@ pub fn show_subtitle_grid_with_second_sub(
         // white/light cells on row `i + 1` never overpaint row `i`'s horizontal border (`W17-06`),
         // and omit the trailing outer-right vertical divider.
         if !first_row_top.is_nan() {
-            let row_right = body_left + avail_w;
+            let row_right = body_left + body_alloc_w;
             for &y_div in &row_dividers {
                 shapes.push(Shape::line_segment(
                     [Pos2::new(body_left, y_div), Pos2::new(row_right, y_div)],
@@ -3261,6 +3462,41 @@ pub fn show_subtitle_grid_with_second_sub(
         next_y
     };
     state.model.scroll_y = snapped_y;
+    let next_scroll_x = if enable_horiz_scroll {
+        out_scroll.state.clamped_offset().x
+    } else {
+        0.0
+    };
+    if enable_horiz_scroll && (next_scroll_x - prev_scroll_x).abs() > 0.05 {
+        ctx.request_repaint();
+    }
+    state.scroll_x = next_scroll_x;
+    if vp.empty_clicked {
+        ctx_menu_close = true;
+    }
+    if vp.empty_secondary_clicked {
+        ctx_menu_opened = true;
+        ctx_menu_opened_row = None;
+    }
+    paint_grid_header(
+        ui,
+        state,
+        active_cols,
+        &GridHeaderDrawCtx {
+            ctx: &ctx,
+            header_rect,
+            scrolled_left: header_rect.left() - vp.drawn_scroll_x,
+            palette,
+            catalog,
+            font_body: &font_body,
+            font_bits,
+            generation,
+            use_classic_light,
+            ppp,
+            border_stroke,
+            divider_col_stroke,
+        },
+    );
     if a11y_enabled && let Some(gid) = a11y_grid_id {
         a11y::finish_grid_container(&ctx, gid, a11y_active_node, state.model.scroll_y);
     }
@@ -3268,8 +3504,8 @@ pub fn show_subtitle_grid_with_second_sub(
     // Single grid-level 7-cluster context menu popup (`W18-UI-13` & `W18-UI-14`), matching `File`
     // menu width, `MenuIcon` left gutter, right-aligned shortcuts/arrows, and popup open spring.
     let popup_id = ui.make_persistent_id("hlouis_subtitle_grid_ctx_menu");
-    let open_cmd = if let Some(r) = ctx_menu_opened_row {
-        state.context_menu_row = Some(r);
+    let open_cmd = if ctx_menu_opened {
+        state.context_menu_row = ctx_menu_opened_row;
         state.context_menu_anchor_pos = ctx
             .pointer_interact_pos()
             .or_else(|| ctx.pointer_latest_pos());
@@ -3285,7 +3521,6 @@ pub fn show_subtitle_grid_with_second_sub(
         open_cmd == Some(SetOpenCommand::Bool(true)) || Popup::is_id_open(&ctx, popup_id);
     if open_cmd.is_some() || Popup::is_id_open(&ctx, popup_id) {
         let open_t = ui_theme::eval_popup_open_spring(&ctx, popup_id, is_open_or_opening);
-        let sel_count = state.model.selected_count();
         let tex_id = state.menu_icon_atlas;
         let menu_w =
             if state.context_menu_inner_w.is_finite() && state.context_menu_inner_w >= 140.0 {
@@ -3349,6 +3584,32 @@ pub fn show_subtitle_grid_with_second_sub(
                 ui.set_max_width(menu_w);
                 ui.spacing_mut().item_spacing.y = 0.0;
 
+                let sel_count = state.model.selected_count();
+                let vis_count = total_rows;
+                let active_valid = state
+                    .model
+                    .active_row()
+                    .is_some_and(|r| r < state.model.row_count());
+                let has_row_ctx = state.context_menu_row.is_some()
+                    && sel_count >= 1
+                    && vis_count > 0
+                    && active_valid;
+                let can_insert = if state.model.row_count() == 0 {
+                    !state.model.is_filtered()
+                } else {
+                    has_row_ctx
+                };
+                let clipboard_available = state.has_clipboard.unwrap_or(true);
+                let can_paste =
+                    clipboard_available && !(vis_count == 0 && state.model.is_filtered());
+                let has_folds = !state.model.folds().is_empty();
+                let can_create_fold = has_row_ctx && state.model.can_create_fold_from_selection();
+                let active_in_fold = has_row_ctx
+                    && state
+                        .model
+                        .active_row()
+                        .is_some_and(|r| state.model.has_fold_at(r));
+
                 let mut render_clusters = |ui: &mut Ui| {
                     ui.set_min_width(menu_w);
                     ui.set_max_width(menu_w);
@@ -3363,7 +3624,7 @@ pub fn show_subtitle_grid_with_second_sub(
                             .get("grid-ctx-insert-before")
                             .unwrap_or("Insert (before)"),
                         "",
-                        true,
+                        can_insert,
                         false,
                         false,
                         menu_w,
@@ -3381,7 +3642,7 @@ pub fn show_subtitle_grid_with_second_sub(
                             .get("grid-ctx-insert-after")
                             .unwrap_or("Insert (after)"),
                         "",
-                        true,
+                        can_insert,
                         false,
                         false,
                         menu_w,
@@ -3399,7 +3660,7 @@ pub fn show_subtitle_grid_with_second_sub(
                             .get("grid-ctx-insert-smart")
                             .unwrap_or("Insert (smart-timing)"),
                         "",
-                        true,
+                        can_insert,
                         false,
                         false,
                         menu_w,
@@ -3420,8 +3681,8 @@ pub fn show_subtitle_grid_with_second_sub(
                         catalog
                             .get("grid-ctx-duplicate")
                             .unwrap_or("Duplicate Lines"),
-                        "",
-                        true,
+                        &state.ctx_shortcuts.duplicate,
+                        has_row_ctx,
                         false,
                         false,
                         menu_w,
@@ -3438,8 +3699,8 @@ pub fn show_subtitle_grid_with_second_sub(
                         catalog
                             .get("grid-ctx-split-before")
                             .unwrap_or("Split lines before current frame"),
-                        "Ctrl+D",
-                        state.has_video,
+                        &state.ctx_shortcuts.split_before,
+                        state.has_video && has_row_ctx,
                         false,
                         false,
                         menu_w,
@@ -3456,8 +3717,8 @@ pub fn show_subtitle_grid_with_second_sub(
                         catalog
                             .get("grid-ctx-split-after")
                             .unwrap_or("Split lines after current frame"),
-                        "Ctrl+Shift+D",
-                        state.has_video,
+                        &state.ctx_shortcuts.split_after,
+                        state.has_video && has_row_ctx,
                         false,
                         false,
                         menu_w,
@@ -3477,7 +3738,7 @@ pub fn show_subtitle_grid_with_second_sub(
                         Some(MenuIcon::SwapLines),
                         catalog.get("grid-ctx-swap").unwrap_or("Swap Lines"),
                         "",
-                        sel_count == 2,
+                        has_row_ctx && sel_count == 2,
                         false,
                         false,
                         menu_w,
@@ -3495,7 +3756,7 @@ pub fn show_subtitle_grid_with_second_sub(
                             .get("grid-ctx-join-concat")
                             .unwrap_or("Join (concatenate)"),
                         "",
-                        sel_count >= 2,
+                        has_row_ctx && sel_count >= 2,
                         false,
                         false,
                         menu_w,
@@ -3513,7 +3774,7 @@ pub fn show_subtitle_grid_with_second_sub(
                             .get("grid-ctx-join-first")
                             .unwrap_or("Join (keep first)"),
                         "",
-                        sel_count >= 2,
+                        has_row_ctx && sel_count >= 2,
                         false,
                         false,
                         menu_w,
@@ -3531,7 +3792,7 @@ pub fn show_subtitle_grid_with_second_sub(
                             .get("grid-ctx-join-kara")
                             .unwrap_or("Join (as Karaoke)"),
                         "",
-                        sel_count >= 2,
+                        has_row_ctx && sel_count >= 2,
                         false,
                         false,
                         menu_w,
@@ -3553,7 +3814,7 @@ pub fn show_subtitle_grid_with_second_sub(
                             .get("grid-ctx-cont-start")
                             .unwrap_or("Make times continuous (change start)"),
                         "",
-                        sel_count >= 2,
+                        has_row_ctx && sel_count >= 2,
                         false,
                         false,
                         menu_w,
@@ -3571,7 +3832,7 @@ pub fn show_subtitle_grid_with_second_sub(
                             .get("grid-ctx-cont-end")
                             .unwrap_or("Make times continuous (change end)"),
                         "",
-                        sel_count >= 2,
+                        has_row_ctx && sel_count >= 2,
                         false,
                         false,
                         menu_w,
@@ -3589,7 +3850,7 @@ pub fn show_subtitle_grid_with_second_sub(
                             .get("grid-ctx-recombine")
                             .unwrap_or("Recombine Lines"),
                         "",
-                        sel_count >= 2,
+                        has_row_ctx && sel_count >= 2,
                         false,
                         false,
                         menu_w,
@@ -3656,7 +3917,7 @@ pub fn show_subtitle_grid_with_second_sub(
                                 None,
                                 fold_create_lbl,
                                 "",
-                                sel_count >= 2,
+                                can_create_fold,
                                 false,
                                 false,
                                 fold_sub_w,
@@ -3673,7 +3934,7 @@ pub fn show_subtitle_grid_with_second_sub(
                                 None,
                                 fold_toggle_lbl,
                                 "",
-                                true,
+                                active_in_fold,
                                 false,
                                 false,
                                 fold_sub_w,
@@ -3690,7 +3951,7 @@ pub fn show_subtitle_grid_with_second_sub(
                                 None,
                                 fold_remove_lbl,
                                 "",
-                                true,
+                                active_in_fold,
                                 false,
                                 false,
                                 fold_sub_w,
@@ -3708,7 +3969,7 @@ pub fn show_subtitle_grid_with_second_sub(
                                 None,
                                 fold_expand_lbl,
                                 "",
-                                true,
+                                has_folds,
                                 false,
                                 false,
                                 fold_sub_w,
@@ -3725,7 +3986,7 @@ pub fn show_subtitle_grid_with_second_sub(
                                 None,
                                 fold_collapse_lbl,
                                 "",
-                                true,
+                                has_folds,
                                 false,
                                 false,
                                 fold_sub_w,
@@ -3767,7 +4028,7 @@ pub fn show_subtitle_grid_with_second_sub(
                             .get("grid-ctx-create-audio-clip")
                             .unwrap_or("Create audio clip"),
                         "",
-                        state.has_audio && sel_count >= 1 && !state.is_second_sub,
+                        state.has_audio && has_row_ctx && !state.is_second_sub,
                         false,
                         false,
                         menu_w,
@@ -3786,8 +4047,8 @@ pub fn show_subtitle_grid_with_second_sub(
                         tex_id,
                         Some(MenuIcon::CutLines),
                         catalog.get("grid-ctx-cut").unwrap_or("Cut Lines"),
-                        "Ctrl+X",
-                        true,
+                        &state.ctx_shortcuts.cut,
+                        has_row_ctx,
                         false,
                         false,
                         menu_w,
@@ -3802,8 +4063,8 @@ pub fn show_subtitle_grid_with_second_sub(
                         tex_id,
                         Some(MenuIcon::CopyLines),
                         catalog.get("grid-ctx-copy").unwrap_or("Copy Lines"),
-                        "Ctrl+C",
-                        true,
+                        &state.ctx_shortcuts.copy,
+                        has_row_ctx,
                         false,
                         false,
                         menu_w,
@@ -3818,8 +4079,8 @@ pub fn show_subtitle_grid_with_second_sub(
                         tex_id,
                         Some(MenuIcon::PasteLines),
                         catalog.get("grid-ctx-paste").unwrap_or("Paste Lines"),
-                        "Ctrl+V",
-                        true,
+                        &state.ctx_shortcuts.paste,
+                        can_paste,
                         false,
                         false,
                         menu_w,
@@ -3836,8 +4097,8 @@ pub fn show_subtitle_grid_with_second_sub(
                         catalog
                             .get("grid-ctx-paste-over")
                             .unwrap_or("Paste Lines Over..."),
-                        "Ctrl+Shift+V",
-                        true,
+                        &state.ctx_shortcuts.paste_over,
+                        has_row_ctx && clipboard_available,
                         false,
                         false,
                         menu_w,
@@ -3856,8 +4117,8 @@ pub fn show_subtitle_grid_with_second_sub(
                         tex_id,
                         Some(MenuIcon::DeleteLines),
                         catalog.get("grid-ctx-delete").unwrap_or("Delete Lines"),
-                        "Ctrl+Delete",
-                        sel_count >= 1,
+                        &state.ctx_shortcuts.delete,
+                        has_row_ctx,
                         false,
                         false,
                         menu_w,
@@ -3882,7 +4143,7 @@ pub fn show_subtitle_grid_with_second_sub(
                 let menu_rect = snap_rect_px(ui.min_rect(), ppp);
                 ui_theme::paint_cyber_elevation_edges(ui.painter(), menu_rect, palette, 3, 4.0);
             });
-        if ctx_menu_opened_row.is_none()
+        if !ctx_menu_opened
             && let Some(inner) = &popup_resp
             && let Some(press_pos) = ctx.input(|i| {
                 if i.pointer.any_pressed() {
@@ -3901,7 +4162,7 @@ pub fn show_subtitle_grid_with_second_sub(
                 state.context_menu_anchor_pos = None;
             }
         }
-    } else if state.context_menu_row.is_some() {
+    } else if state.context_menu_row.is_some() || state.context_menu_anchor_pos.is_some() {
         state.context_menu_row = None;
         state.context_menu_anchor_pos = None;
     }
@@ -3927,7 +4188,7 @@ fn compute_vis_cols(
             let col_idx = SubtitleGridState::column_index(col);
             fixed_w += state.column_widths[col_idx];
         }
-        let second_w = (avail_w - fixed_w).max(120.0);
+        let second_w = (avail_w - fixed_w).max(220.0);
         for &col in &state.column_order {
             if !state.is_column_shown(col) {
                 continue;
@@ -3954,7 +4215,16 @@ fn compute_vis_cols(
         }
         if vis_col_count > 0 {
             let last = &mut vis_cols[vis_col_count - 1];
-            last.3 = (avail_w - last.2).max(state.column_widths[last.1].min(120.0));
+            let min_w = if avail_w - last.2 < 120.0 {
+                // Keep trailing Text/column readable when fixed columns compress the viewport,
+                // triggering synchronized horizontal scrolling.
+                state.column_widths[last.1].clamp(120.0, 280.0)
+            } else if state.column_widths[last.1] > 480.0 {
+                state.column_widths[last.1]
+            } else {
+                state.column_widths[last.1].min(120.0)
+            };
+            last.3 = (avail_w - last.2).max(min_w);
         }
     }
     vis_col_count

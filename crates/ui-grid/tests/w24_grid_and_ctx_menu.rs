@@ -928,3 +928,84 @@ fn w24_l5_pagedown_pageup_advances_viewport_and_shift_range() {
     );
     assert!(state.model.scroll_y > 0.0);
 }
+
+#[test]
+fn w24_11_has_clipboard_ctx_shortcuts_and_fold_helpers() {
+    let (script, mut state) = setup_grid(6);
+    state.has_video = true;
+    state.has_clipboard = Some(false);
+    state.ctx_shortcuts.split_before = "Alt+B".to_owned();
+    state.ctx_shortcuts.duplicate = "Ctrl+Shift+Y".to_owned();
+
+    // Fold helper methods directly check filtered vs contiguous states and membership.
+    state.model.set_filter_mask(Some(vec![1, 1, 0, 1, 1, 1]));
+    state.model.click(1);
+    state.model.shift_click(3);
+    assert!(!state.model.can_create_fold_from_selection());
+    state.model.set_filter_mask(None);
+    state.model.click(1);
+    state.model.shift_click(3);
+    assert!(state.model.can_create_fold_from_selection());
+    assert!(state.model.create_fold_from_selection());
+    assert!(state.model.has_fold_at(1));
+    assert!(state.model.has_fold_at(2));
+    assert!(!state.model.has_fold_at(0));
+
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Vec2::new(900.0, 700.0);
+    let (out0, _) = run_frame(&ctx, &script, &mut state, &pal, &cat, screen, vec![]);
+    let row1_rect = find_exact_galley_rect(&out0, "Row 1").expect("Row 1 visible");
+    let _ = run_frame(
+        &ctx,
+        &script,
+        &mut state,
+        &pal,
+        &cat,
+        screen,
+        right_click_events(row1_rect.center()),
+    );
+    let (out_menu, _) = run_frame(&ctx, &script, &mut state, &pal, &cat, screen, vec![]);
+    assert!(has_galley_text(&out_menu, "Alt+B"));
+    assert!(has_galley_text(&out_menu, "Ctrl+Shift+Y"));
+
+    // Clipboard disabled (has_clipboard = Some(false)) disables Paste Lines & Paste Lines Over...
+    let paste_rect = find_exact_galley_rect(&out_menu, "Paste Lines").expect("Paste row");
+    let (_, act_paste) = run_frame(
+        &ctx,
+        &script,
+        &mut state,
+        &pal,
+        &cat,
+        screen,
+        left_click_events(paste_rect.center()),
+    );
+    assert_eq!(act_paste, None);
+
+    state.has_clipboard = Some(true);
+    let _ = run_frame(
+        &ctx,
+        &script,
+        &mut state,
+        &pal,
+        &cat,
+        screen,
+        right_click_events(row1_rect.center()),
+    );
+    let (out_menu2, _) = run_frame(&ctx, &script, &mut state, &pal, &cat, screen, vec![]);
+    let paste_rect2 = find_exact_galley_rect(&out_menu2, "Paste Lines").expect("Paste row 2");
+    let (_, act_paste2) = run_frame(
+        &ctx,
+        &script,
+        &mut state,
+        &pal,
+        &cat,
+        screen,
+        left_click_events(paste_rect2.center()),
+    );
+    assert_eq!(act_paste2, Some(GridAction::Command("edit/line/paste")));
+}
