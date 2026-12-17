@@ -237,10 +237,24 @@ pub(crate) fn cyber_card_compact<R>(
     title: &str,
     add_contents: impl FnOnce(&mut Ui, Option<egui::Id>) -> R,
 ) -> R {
+    cyber_card_compact_min_h(ui, palette, title, 0.0, add_contents).0
+}
+
+/// Variant of [`cyber_card_compact`] enforcing a minimum inner height and returning the outer card rect.
+pub(crate) fn cyber_card_compact_min_h<R>(
+    ui: &mut Ui,
+    palette: &Palette,
+    title: &str,
+    min_inner_h: f32,
+    add_contents: impl FnOnce(&mut Ui, Option<egui::Id>) -> R,
+) -> (R, Rect) {
     let mut frame = cyber_card_frame(palette);
     frame.inner_margin = Margin::symmetric(8, 3);
     let resp = frame.show(ui, |ui| {
         ui.set_min_width(ui.available_width());
+        if min_inner_h > 0.0 {
+            ui.set_min_height(min_inner_h);
+        }
         let hdr_id = if title.is_empty() {
             None
         } else {
@@ -258,7 +272,7 @@ pub(crate) fn cyber_card_compact<R>(
         2,
         4.0,
     );
-    resp.inner
+    (resp.inner, resp.response.rect)
 }
 
 /// Visuals-based Tier 2 Cyber-HUD card for `Styles Manager` (no extra `&Palette` parameter).

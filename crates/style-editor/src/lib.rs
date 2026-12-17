@@ -123,7 +123,8 @@ fn strip_star(s: &str) -> &str {
 }
 
 #[inline]
-fn cmp_ascii_ci(a: &str, b: &str) -> Ordering {
+#[must_use]
+pub fn cmp_style_names(a: &str, b: &str) -> Ordering {
     for (ba, bb) in a.bytes().zip(b.bytes()) {
         let ord = ba.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
         if ord != Ordering::Equal {
@@ -131,6 +132,22 @@ fn cmp_ascii_ci(a: &str, b: &str) -> Ordering {
         }
     }
     a.len().cmp(&b.len())
+}
+
+/// Finds a style in `script` by exact name or `*`-stripped ASCII case-insensitive match.
+#[must_use]
+pub fn find_style<'a>(script: &'a ScriptFile, name: &str) -> Option<&'a AssStyle> {
+    let trimmed = strip_star(name);
+    let mut ci_match = None;
+    for s in script.styles() {
+        if s.name() == name {
+            return Some(s);
+        }
+        if ci_match.is_none() && strip_star(s.name()).eq_ignore_ascii_case(trimmed) {
+            ci_match = Some(s);
+        }
+    }
+    ci_match
 }
 
 /// Editable draft of an [`AssStyle`] inside the Style Editor dialog.
@@ -377,6 +394,55 @@ pub fn apply_style_edit(
     Ok(EditCommand::Batch(cmds))
 }
 
+/// Inserts a brand-new style from `draft` into `script` (creating `[V4+ Styles]` if missing),
+/// optionally propagating any rename from an undefined `original_name` referenced by events.
+///
+/// # Errors
+/// Returns [`StyleEditorError::EmptyName`] or [`StyleEditorError::DuplicateName`] on invalid or
+/// colliding names.
+pub fn insert_new_style(
+    script: &ScriptFile,
+    original_name: &str,
+    draft: &mut StyleDraft,
+    propagate_rename: bool,
+) -> Result<EditCommand, StyleEditorError> {
+    draft.validate_and_clamp()?;
+    let draft_trimmed = strip_star(&draft.name);
+    let insert_idx = if let Some(sec) = script.styles_section() {
+        if sec
+            .styles()
+            .any(|s| strip_star(s.name()).eq_ignore_ascii_case(draft_trimmed))
+        {
+            return Err(StyleEditorError::DuplicateName(draft.name.clone()));
+        }
+        sec.style_count()
+    } else {
+        0
+    };
+
+    let mut new_style = AssStyle::default();
+    draft.write_into(&mut new_style);
+    let insert_cmd = EditCommand::InsertStyle {
+        index: insert_idx,
+        style: Box::new(new_style),
+    };
+
+    if propagate_rename && !strip_star(original_name).is_empty() && draft.name != original_name {
+        let mut cmds = Vec::with_capacity(16);
+        styles_catalog::propagate_style_rename_events(
+            script,
+            original_name,
+            &draft.name,
+            &mut cmds,
+        );
+        if !cmds.is_empty() {
+            cmds.insert(0, insert_cmd);
+            return Ok(EditCommand::Batch(cmds));
+        }
+    }
+    Ok(insert_cmd)
+}
+
 /// Duplicates `style_name` with a unique suffix (`Copy of ...`) as an [`EditCommand::InsertStyle`].
 ///
 /// # Errors
@@ -384,6 +450,18 @@ pub fn apply_style_edit(
 pub fn duplicate_style(
     script: &ScriptFile,
     style_name: &str,
+) -> Result<EditCommand, StyleEditorError> {
+    duplicate_style_with_prefix(script, style_name, "Copy of")
+}
+
+/// Duplicates `style_name` using a localized prefix (e.g. `"Copy of"` or `"Bản sao của"`).
+///
+/// # Errors
+/// Returns [`StyleEditorError`] if `[V4+ Styles]` or `style_name` is missing.
+pub fn duplicate_style_with_prefix(
+    script: &ScriptFile,
+    style_name: &str,
+    copy_prefix: &str,
 ) -> Result<EditCommand, StyleEditorError> {
     let sec = script
         .styles_section()
@@ -401,15 +479,17 @@ pub fn duplicate_style(
     }
     let src = src.ok_or_else(|| StyleEditorError::StyleNotFound(style_name.to_owned()))?;
 
+    let prefix = copy_prefix.trim();
+    let prefix = if prefix.is_empty() { "Copy of" } else { prefix };
     let name_exists = |cand: &str| {
         let cand_trimmed = strip_star(cand);
         sec.styles()
             .any(|s| strip_star(s.name()).eq_ignore_ascii_case(cand_trimmed))
     };
-    let mut candidate = format!("Copy of {}", src.name());
+    let mut candidate = format!("{prefix} {}", src.name());
     let mut n = 2usize;
     while name_exists(&candidate) {
-        candidate = format!("Copy of {} ({n})", src.name());
+        candidate = format!("{prefix} {} ({n})", src.name());
         n += 1;
     }
 
@@ -474,7 +554,7 @@ pub fn sort_styles(script: &ScriptFile) -> Result<EditCommand, StyleEditorError>
         .ok_or(StyleEditorError::MissingStylesSection)?;
     let styles: Vec<&AssStyle> = sec.styles().collect();
     let mut order: Vec<usize> = (0..styles.len()).collect();
-    order.sort_by(|&a, &b| cmp_ascii_ci(styles[a].name(), styles[b].name()));
+    order.sort_by(|&a, &b| cmp_style_names(styles[a].name(), styles[b].name()));
     let mut cmds = Vec::new();
     for (dst, &src) in order.iter().enumerate() {
         if dst != src {
@@ -634,5 +714,64 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\rnd5\\t(\\clip(0,0,10,10)\\
             draft.write_into(&mut toggled);
             assert_eq!(toggled.bold(), if draft.bold { -1 } else { 0 });
         }
+    }
+
+    #[test]
+    fn w24_insert_new_style_find_style_and_localized_duplicate_prefix() {
+        let mut srt_script = ass_core::parse_ass(
+            "[Script Info]\nScriptType: v4.00+\n\n\
+             [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+             Dialogue: 0,0:00:01.00,0:00:03.00,Ghost,,0,0,0,,{\\rGhost}Hi\n",
+        )
+        .value;
+        assert!(srt_script.styles_section().is_none());
+
+        let mut draft = StyleDraft::from_style(&AssStyle::default());
+        draft.name = "GhostFixed".to_owned();
+        draft.fontsize = 44.0;
+        let cmd = insert_new_style(&srt_script, "Ghost", &mut draft, true).expect("insert");
+        let mut history = ass_core::UndoHistory::default();
+        history.execute(&mut srt_script, cmd).expect("exec");
+        assert!(srt_script.styles().any(|s| s.name() == "GhostFixed"));
+        assert_eq!(
+            srt_script.events().next().expect("ev").style(),
+            "GhostFixed"
+        );
+        assert_eq!(
+            srt_script.events().next().expect("ev").text(),
+            r"{\rGhostFixed}Hi"
+        );
+
+        // Duplicate check against existing style.
+        let mut dup_draft = draft.clone();
+        assert_eq!(
+            insert_new_style(&srt_script, "Other", &mut dup_draft, true),
+            Err(StyleEditorError::DuplicateName("GhostFixed".to_owned()))
+        );
+
+        assert!(history.undo(&mut srt_script).expect("undo"));
+        assert_eq!(srt_script.styles().count(), 0);
+        assert_eq!(srt_script.events().next().expect("ev").style(), "Ghost");
+
+        // find_style matches *Default / case-insensitively and cmp_style_names orders consistently.
+        let mut sc = ScriptFile::new_default();
+        let dup1 = duplicate_style_with_prefix(&sc, "*default", "Bản sao của").expect("dup vi");
+        dup1.apply(&mut sc).expect("apply dup1");
+        let dup2 = duplicate_style_with_prefix(&sc, "Default", "Bản sao của").expect("dup2 vi");
+        dup2.apply(&mut sc).expect("apply dup2");
+        let names: Vec<&str> = sc.styles().map(AssStyle::name).collect();
+        assert_eq!(
+            names,
+            vec!["Default", "Bản sao của Default", "Bản sao của Default (2)"]
+        );
+        assert_eq!(
+            find_style(&sc, "*default").map(AssStyle::name),
+            Some("Default")
+        );
+        assert_eq!(
+            cmp_style_names("zeta", "ßeta"),
+            Ordering::Less,
+            "cmp_style_names uses consistent ASCII CI ordering"
+        );
     }
 }
