@@ -1272,7 +1272,8 @@ impl EditorApp {
             }
         }
         self.close_confirmed = false;
-        self.cancel_pending_autosaves();
+        // A failed read or an unconfirmed encoding preview leaves both documents open.
+        // Their autosaves are cancelled by the installer, only after a replacement is ready.
         if dialogs_extra_bridge::open_subtitle_with_charset_check(self, path)?
             && self.pending_post_open.is_none()
         {
@@ -1537,7 +1538,7 @@ impl EditorApp {
         has_bom: bool,
     ) -> Result<(), AppError> {
         self.flush_pending_post_open();
-        self.commit_pending_editbox_time_if_needed();
+        file_menu::commit_pending_time_before_save(self, false);
         let _ = self.commit_pending_karaoke_if_dirty()?;
         let mut save_lock = self.lock_save_destination(dest, false)?;
         self.shell
@@ -2146,14 +2147,42 @@ impl EditorApp {
     }
 
     pub(crate) fn on_new_subtitle_doc_loaded(&mut self) {
-        self.mkv_picker_records_recent = false;
-        self.clear_pending_project_video();
+        self.prepare_main_document_view();
         self.cancel_pending_autosaves();
         self.shell.last_autosave_ns = 0;
         self.second_sub_last_autosave_ns = 0;
         self.autosave_consecutive_errors = 0;
         self.autosave_backoff_until_ns = 0;
         self.last_autosave_error_notice = None;
+        self.reset_main_document_view_jobs();
+        // Clear previous document's QuickFilter and LineFilter before any per-path restore hook (B32).
+        self.shell.grid.filter.clear();
+        self.shell.grid.model.clear_filter();
+        self.shell
+            .grid
+            .model
+            .set_line_filter(ui_grid::LineFilter::All);
+        if let Some(ref mut sec) = self.second_sub {
+            sec.set_active_line_filter(ui_grid::LineFilter::All);
+        }
+    }
+
+    fn prepare_main_document_view(&mut self) {
+        self.mkv_picker_records_recent = false;
+        self.clear_pending_project_video();
+    }
+
+    /// Rebinds an edit to the new Main script side without cancelling Second's recovery.
+    pub(crate) fn on_main_mkv_history_side_changed(&mut self) {
+        self.prepare_main_document_view();
+        // The outgoing title, path, and session lock are still intact here.
+        self.cancel_pending_main_autosaves();
+        self.shell.last_autosave_ns = 0;
+        self.reset_main_document_view_jobs();
+        // Keep the shared line filter and autosave backoff/notice: Second still uses them.
+    }
+
+    fn reset_main_document_view_jobs(&mut self) {
         self.pending_lossy_continuation = None;
         self.pending_lossy_microdvd_fps = None;
         self.pending_lossy_non_ass_opt_out = false;
@@ -2179,16 +2208,6 @@ impl EditorApp {
         self.shell.dialogs.frame_check.checking = false;
         if self.shell.dialogs.open != Some(ActiveDialog::ChooseAudioTrack) {
             self.shell.dialogs.open = None;
-        }
-        // Clear previous document's QuickFilter and LineFilter before any per-path restore hook (B32).
-        self.shell.grid.filter.clear();
-        self.shell.grid.model.clear_filter();
-        self.shell
-            .grid
-            .model
-            .set_line_filter(ui_grid::LineFilter::All);
-        if let Some(ref mut sec) = self.second_sub {
-            sec.set_active_line_filter(ui_grid::LineFilter::All);
         }
     }
 
@@ -3080,7 +3099,16 @@ impl EditorApp {
     /// Recovers raw `.ass` bytes into memory as an untitled dirty document (`current_path = None`,
     /// session lock released, and never recorded into `recent_files`).
     pub(crate) fn recover_from_path_bytes(&mut self, path: &Path, bytes: &[u8], is_second: bool) {
-        self.rollback_active_editbox_dialogs();
+        if is_second {
+            self.rollback_active_editbox_dialogs();
+        } else {
+            self.shell
+                .editbox
+                .rollback_color_dialog_on(&mut self.shell.doc);
+            self.shell
+                .editbox
+                .rollback_font_dialog_on(&mut self.shell.doc);
+        }
         let parsed = ass_core::parse_ass_bytes(bytes).0.value;
         if is_second {
             let was_video_second = second_sub_bridge::video_target_is_second(self);
@@ -3126,12 +3154,14 @@ impl EditorApp {
         } else {
             let mut doc = DocumentController::new(parsed);
             doc.mark_recovered_dirty();
+            // A Main recovery does not replace its companion. Cancel the outgoing Main
+            // before dropping the path/lock used to identify its pending autosave.
+            self.cancel_pending_main_autosaves();
+            self.shell.last_autosave_ns = 0;
             self.shell.install_doc(doc);
             self.current_path = None;
             self.untitled_seq = self.untitled_seq.saturating_add(1);
             self.clear_pending_project_video();
-            self.cancel_pending_autosaves();
-            self.clear_second_subtitle_state();
             if self.shell.script_name.is_empty()
                 || path.file_name().and_then(|s| s.to_str()).is_some_and(|n| {
                     is_autosave_filename(n) || recovery::is_crash_recovery_dump_filename(n)
@@ -3148,7 +3178,9 @@ impl EditorApp {
             self.pending_reconcile = None;
             self.pending_post_open = None;
             self.release_session_lock();
-            self.sync_ui_from_doc();
+            // The focused Second edit box still owns its in-progress fields.
+            let refresh_editbox = !second_sub_bridge::edit_target_is_second(self);
+            self.sync_ui_from_doc_refreshing_editbox(refresh_editbox);
         }
     }
 
@@ -3182,12 +3214,21 @@ impl EditorApp {
             .file_name()
             .and_then(|s| s.to_str())
             .is_some_and(is_second_sub_autosave_filename);
+        let editing_second = second_sub_bridge::edit_target_is_second(self);
+        let pending_time = self.shell.editbox.has_pending_time_edit();
         let would_clobber = if is_second {
             self.second_sub
                 .as_ref()
                 .is_some_and(second_sub_bridge::second_sub_has_unsaved_changes)
+                || (editing_second && pending_time)
         } else {
-            self.has_unsaved_changes()
+            self.shell.doc.is_dirty()
+                || (!editing_second && pending_time)
+                || self
+                    .shell
+                    .karaoke
+                    .as_ref()
+                    .is_some_and(ui_audio::KaraokeTimingController::is_dirty)
         };
         if would_clobber {
             let msg = self
@@ -3498,6 +3539,7 @@ impl EditorApp {
         {
             self.pending_drop_batch = None;
         }
+        mkv_host::clear_cancelled_video_replacement(self);
     }
 
     /// Crash-recovery snapshots `(main, second)` for the panic path. If including unsaved drafts
@@ -3659,6 +3701,7 @@ impl EditorApp {
         // A new picker can replace a previous import even if the document has not changed.
         mkv_host::cancel_mkv_jobs(self);
         self.mkv_picker_records_recent = false;
+        self.transport.mkv_picker_from_video = false;
         self.shell.mkv_dialog = MkvImportDialogState::from_picker(picker);
         self.mkv_source_path = Some(mkv_path.to_path_buf());
         self.shell.dialogs.open = Some(ActiveDialog::MkvImport);
@@ -3681,6 +3724,7 @@ impl EditorApp {
                 )
             };
         mkv_host::validate_mkv_separate_selection(self, &selected, mode)?;
+        let merge_is_edit = mkv_host::merge_selection_is_edit(&selected, mode);
         let file = File::open(&mkv_path)?;
         let (out, warnings) = match import_tracks_with_warnings_cancellable(
             BufReader::new(file),
@@ -3703,7 +3747,14 @@ impl EditorApp {
             }
         };
         let record_recent = self.mkv_picker_records_recent;
-        mkv_host::apply_imported_mkv_output(self, &mkv_path, out, &warnings, record_recent)
+        mkv_host::apply_mkv_selection_output(
+            self,
+            &mkv_path,
+            out,
+            &warnings,
+            record_recent,
+            merge_is_edit,
+        )
     }
 
     /// Loads a `.wav` file via `hound` and attaches it to the audio panel.
@@ -4144,6 +4195,10 @@ impl EditorApp {
 
     /// Re-synchronizes grid, edit box, and style manager lists from `shell.doc`.
     pub fn sync_ui_from_doc(&mut self) {
+        self.sync_ui_from_doc_refreshing_editbox(true);
+    }
+
+    fn sync_ui_from_doc_refreshing_editbox(&mut self, refresh_editbox: bool) {
         self.cancel_active_visual_drag();
         self.pending_post_open = None;
         self.invalidate_audio_inactive_cache();
@@ -4166,7 +4221,9 @@ impl EditorApp {
             );
         }
         self.shell.prune_and_sync_selection_to_visible();
-        self.shell.editbox.invalidate_cache();
+        if refresh_editbox {
+            self.shell.editbox.invalidate_cache();
+        }
         let styles: Vec<String> = self
             .shell
             .doc
@@ -4514,12 +4571,15 @@ impl EditorApp {
                     }
                     return Ok(());
                 }
-                if let Some(desc) = self
+                if let Some((desc, backing_changed)) = self
                     .shell
                     .doc
-                    .undo()
+                    .undo_with_backing_change()
                     .map_err(|e| AppError::Document(e.to_string()))?
                 {
+                    if backing_changed {
+                        mkv_host::activate_mkv_history_side(self);
+                    }
                     let _ = self
                         .shell
                         .editbox
@@ -4566,12 +4626,15 @@ impl EditorApp {
                     }
                     return Ok(());
                 }
-                if let Some(desc) = self
+                if let Some((desc, backing_changed)) = self
                     .shell
                     .doc
-                    .redo()
+                    .redo_with_backing_change()
                     .map_err(|e| AppError::Document(e.to_string()))?
                 {
+                    if backing_changed {
+                        mkv_host::activate_mkv_history_side(self);
+                    }
                     let _ = self
                         .shell
                         .editbox

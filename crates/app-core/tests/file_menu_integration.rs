@@ -34,6 +34,18 @@ impl FileDialogs for MockSaveDialog {
     }
 }
 
+struct MockOpenDialog(Option<PathBuf>);
+
+impl FileDialogs for MockOpenDialog {
+    fn pick_file(&mut self, _kind: PickKind) -> Option<PathBuf> {
+        self.0.take()
+    }
+
+    fn pick_save(&mut self, _default_name: &str) -> Option<PathBuf> {
+        None
+    }
+}
+
 #[test]
 fn open_and_save_all_seven_subtitle_formats_through_app_core() {
     let dir = tempdir().expect("tempdir");
@@ -287,7 +299,6 @@ fn w7_unsaved_prompt_guards_all_replacing_paths_and_second_sub_dirty() {
         "subtitle/open",
         "subtitle/open/charset",
         "subtitle/open/autosave",
-        "subtitle/open/video",
         "subtitle/open/recent",
     ] {
         app.shell.dialogs.open = None;
@@ -299,6 +310,54 @@ fn w7_unsaved_prompt_guards_all_replacing_paths_and_second_sub_dirty() {
             "command `{cmd}` must open UnsavedChangesPrompt when dirty"
         );
     }
+
+    // `subtitle/open/video` defers prompting until scan/track choice reveals an actual replacement.
+    app.shell.dialogs.open = None;
+    app.shell.pending_commands.clear();
+    app.shell.execute_command("subtitle/open/video");
+    assert_eq!(app.shell.dialogs.open, None);
+    assert_eq!(
+        app.shell.pending_commands,
+        vec!["subtitle/open/video".to_owned()]
+    );
+
+    let dir = tempdir().expect("tempdir");
+    let mkv_path = dir.path().join("single_replace.mkv");
+    std::fs::write(&mkv_path, synthetic_single_sub_mka()).expect("write mkv");
+    app.file_dialogs = Some(Box::new(MockOpenDialog(Some(mkv_path))));
+    let ctx = egui::Context::default();
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::Vec2::new(1280.0, 800.0),
+        )),
+        ..Default::default()
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let mut out = ctx.run_ui(raw.clone(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                app.show(ui, &TestZeroClock);
+            });
+        });
+        out.textures_delta.clear();
+        if !app.shell.mkv_dialog.in_progress {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "MKV scan did not finish"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(
+        app.shell.dialogs.open,
+        Some(ActiveDialog::UnsavedChangesPrompt),
+        "MKV Main replacement onto dirty document must open UnsavedChangesPrompt"
+    );
+    assert!(app.shell.doc.is_dirty());
+    assert_eq!(app.shell.doc.effective_event_text(0), Some("Unsaved line"));
+    assert_eq!(app.shell.doc.amended_text_line(), Some((0, "Unsaved line")));
 
     // Clean main doc, dirty second sub -> title shows `*` and guard triggers.
     let mut app2 = EditorApp::new_without_demo_media(ScriptFile::new_default());
@@ -662,10 +721,7 @@ fn w7_binary_garbage_ass_shows_error_modal_directly_without_choose_encoding() {
     );
 }
 
-#[test]
-fn w7_single_sub_track_mka_with_audio_track_auto_imports_without_picker() {
-    use app_core::file_menu::open_mkv_subtitles_or_auto_import;
-
+fn synthetic_single_sub_mka() -> Vec<u8> {
     let mut tracks_payload = Vec::new();
     // Track 1: Audio (TrackType = 2)
     let mut audio_te = Vec::new();
@@ -701,6 +757,14 @@ fn w7_single_sub_track_mka_with_audio_track_auto_imports_without_picker() {
     let mut mka = Vec::new();
     mka.extend_from_slice(&ebml_hdr);
     mka.extend_from_slice(&seg);
+    mka
+}
+
+#[test]
+fn w7_single_sub_track_mka_with_audio_track_auto_imports_without_picker() {
+    use app_core::file_menu::open_mkv_subtitles_or_auto_import;
+
+    let mka = synthetic_single_sub_mka();
 
     let dir = tempdir().expect("tempdir");
     let mka_path = dir.path().join("audio_plus_1_sub.mka");

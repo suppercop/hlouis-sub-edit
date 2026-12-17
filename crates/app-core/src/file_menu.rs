@@ -726,6 +726,16 @@ fn map_write_subtitle_error(
     }
 }
 
+/// A confirmed MKV replacement must save only its addressed side. Ordinary save routes retain
+/// their existing handling of the active edit target.
+pub(crate) fn commit_pending_time_before_save(app: &mut EditorApp, is_second: bool) {
+    if app.transport.pending_mkv_replacement.is_none()
+        || crate::second_sub_bridge::edit_target_is_second(app) == is_second
+    {
+        app.commit_pending_editbox_time_if_needed();
+    }
+}
+
 /// Saves or exports either the main script (`is_second == false`) or the second subtitle
 /// (`is_second == true`) in any supported format, preserving ASS in memory and dirty state when
 /// writing a non-ASS format.
@@ -737,9 +747,12 @@ pub fn save_subtitle_any_format_for(
     is_second: bool,
     microdvd_fps: Option<f64>,
 ) -> Result<(), AppError> {
-    app.commit_pending_editbox_time_if_needed();
+    commit_pending_time_before_save(app, is_second);
     if !is_second {
-        let _ = app.commit_pending_karaoke_if_dirty();
+        let draft_result = app.commit_pending_karaoke_if_dirty();
+        if app.transport.pending_mkv_replacement.is_some() {
+            let _ = draft_result?;
+        }
     }
     let norm_enc = crate::dialogs_extra_bridge::normalize_encoding_label(encoding);
     let fmt = SubtitleFormat::from_path(dest).unwrap_or(SubtitleFormat::Ass);
@@ -2010,10 +2023,19 @@ pub(crate) fn run_unsaved_save_and_continue(
     skip_main_save: bool,
     skip_second_save: bool,
 ) -> Result<(), AppError> {
-    app.commit_pending_editbox_time_if_needed();
-    let _ = app.commit_pending_karaoke_if_dirty()?;
+    let mkv_targets = match app.shell.file_menu.pending_unsaved_action.as_ref() {
+        Some(UnsavedPendingAction::ApplyMkvReplacement { main, second }) => Some((*main, *second)),
+        _ => None,
+    };
+    if mkv_targets.is_some() {
+        crate::mkv_host::validate_pending_video_replacement(app)?;
+    } else {
+        app.commit_pending_editbox_time_if_needed();
+        let _ = app.commit_pending_karaoke_if_dirty()?;
+    }
     let pending_action = app.shell.file_menu.pending_unsaved_action.take();
-    if !skip_main_save && app.shell.doc.is_dirty() {
+    let save_main = mkv_targets.map_or_else(|| app.shell.doc.is_dirty(), |(main, _)| main);
+    if !skip_main_save && save_main {
         match app.save_or_save_as() {
             Ok(true) => {}
             Ok(false) => {
@@ -2033,12 +2055,15 @@ pub(crate) fn run_unsaved_save_and_continue(
             Err(e) => return Err(e),
         }
     }
-    if !skip_second_save
-        && app
-            .second_sub
-            .as_ref()
-            .is_some_and(crate::second_sub_bridge::second_sub_has_unsaved_changes)
-    {
+    let save_second = mkv_targets.map_or_else(
+        || {
+            app.second_sub
+                .as_ref()
+                .is_some_and(crate::second_sub_bridge::second_sub_has_unsaved_changes)
+        },
+        |(_, second)| second,
+    );
+    if !skip_second_save && save_second {
         match app.save_second_subtitle_or_save_as() {
             Ok(true) => {}
             Ok(false) => {
@@ -2093,26 +2118,8 @@ fn run_pending_unsaved_action(
             }
             app.shell.dialogs.open = Some(ActiveDialog::OpenAutosave);
         }
-        UnsavedPendingAction::OpenFromVideo => {
-            let src = app
-                .video_path
-                .clone()
-                .filter(|p| {
-                    p.extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(SubtitleFormat::is_matroska_extension)
-                })
-                .or_else(|| {
-                    pick_file_localized_filtered(
-                        app,
-                        PickKind::Mkv,
-                        "dlg-pick-open-mkv",
-                        "Open subtitles from video",
-                    )
-                });
-            if let Some(p) = src {
-                crate::mkv_host::start_mkv_scan_job(app, &p);
-            }
+        UnsavedPendingAction::ApplyMkvReplacement { .. } => {
+            crate::mkv_host::apply_confirmed_video_replacement(app)?;
         }
         UnsavedPendingAction::OpenRecent(path) => {
             open_recent_or_drop_batch(app, &path, ctx)?;

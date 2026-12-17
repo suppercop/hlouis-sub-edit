@@ -1258,7 +1258,7 @@ impl EditorApp {
         dest: &Path,
         encoding_override: Option<(&str, bool)>,
     ) -> Result<(), AppError> {
-        self.commit_pending_editbox_time_if_needed();
+        crate::file_menu::commit_pending_time_before_save(self, true);
         let mut save_lock = self.lock_save_destination(dest, true)?;
         let mut autobackup_err: Option<String> = None;
         if self.shell.applied_settings().autosave.backup_enabled

@@ -2,7 +2,10 @@
 //! and a bounded memory budget.
 
 use crate::AssError;
-use crate::model::{AssEvent, AssStyle, EventEntry, RawSection, ScriptFile, Section};
+use crate::model::{
+    AssEvent, AssStyle, EventEntry, KeyValueEntry, LineEnding, RawSection, ScriptFile, Section,
+    StyleEntry,
+};
 use crate::time::AssTime;
 use std::collections::VecDeque;
 
@@ -1110,6 +1113,89 @@ fn style_heap_bytes(st: &AssStyle) -> usize {
         + st.raw_line.as_ref().map_or(0, String::capacity)
 }
 
+/// Approximates retained heap storage for an undoable complete-script edit.
+#[must_use]
+pub fn script_storage_bytes(script: &ScriptFile) -> usize {
+    fn strings(values: &[String]) -> usize {
+        std::mem::size_of_val(values) + values.iter().map(String::capacity).sum::<usize>()
+    }
+    fn styles(entries: &[StyleEntry]) -> usize {
+        std::mem::size_of_val(entries)
+            + entries
+                .iter()
+                .map(|entry| match entry {
+                    StyleEntry::Style(style) => {
+                        std::mem::size_of::<AssStyle>() + style_heap_bytes(style)
+                    }
+                    StyleEntry::Comment(line) | StyleEntry::Raw(line) => line.capacity(),
+                    StyleEntry::Blank => 0,
+                })
+                .sum::<usize>()
+    }
+    fn events(entries: &[EventEntry]) -> usize {
+        std::mem::size_of_val(entries)
+            + entries
+                .iter()
+                .map(|entry| match entry {
+                    EventEntry::Event(event) => event_heap_bytes(event),
+                    EventEntry::Comment(line) | EventEntry::Raw(line) => line.capacity(),
+                    EventEntry::Blank => 0,
+                })
+                .sum::<usize>()
+    }
+    // The snapshot is held in memory, not serialized. Count raw attachment lines and the
+    // retained style/event allocations as well as text, otherwise the undo cap undercharges it.
+    std::mem::size_of::<ScriptFile>()
+        + script.sections.capacity() * std::mem::size_of::<Section>()
+        + script.line_endings.as_ref().map_or(0, |terms| {
+            terms.capacity() * std::mem::size_of::<LineEnding>()
+        })
+        + script
+            .sections
+            .iter()
+            .map(|section| match section {
+                Section::Preamble(lines) => strings(lines),
+                Section::ScriptInfo(sec) | Section::AegisubGarbage(sec) => {
+                    sec.header.capacity()
+                        + sec.entries.capacity() * std::mem::size_of::<KeyValueEntry>()
+                        + sec
+                            .entries
+                            .iter()
+                            .map(|entry| match entry {
+                                KeyValueEntry::KeyValue {
+                                    key,
+                                    separator,
+                                    value,
+                                } => key.capacity() + separator.capacity() + value.capacity(),
+                                KeyValueEntry::Comment(line) | KeyValueEntry::Raw(line) => {
+                                    line.capacity()
+                                }
+                                KeyValueEntry::Blank => 0,
+                            })
+                            .sum::<usize>()
+                }
+                Section::Styles(sec) => {
+                    sec.header.capacity()
+                        + strings(&sec.format)
+                        + sec.raw_format_line.as_ref().map_or(0, String::capacity)
+                        + styles(&sec.pre_format_entries)
+                        + styles(&sec.entries)
+                }
+                Section::Events(sec) => {
+                    sec.header.capacity()
+                        + strings(&sec.format)
+                        + sec.raw_format_line.as_ref().map_or(0, String::capacity)
+                        + events(sec.pre_format_entries())
+                        + events(sec.entries())
+                        + sec.event_count() * std::mem::size_of::<u32>()
+                }
+                Section::Fonts(sec) | Section::Graphics(sec) | Section::Unknown(sec) => {
+                    raw_section_heap_bytes(Some(sec))
+                }
+            })
+            .sum::<usize>()
+}
+
 const ENTRY_BEFORE_EXTRADATA: u8 = 1 << 0;
 const ENTRY_AFTER_EXTRADATA: u8 = 1 << 1;
 
@@ -1402,6 +1488,27 @@ impl UndoHistory {
         Ok(false)
     }
 
+    /// Records an external, already accounted edit without changing the script itself.
+    ///
+    /// The document owns the inactive script and swaps it only when crossing this step.
+    #[cold]
+    #[inline(never)]
+    pub fn push_accounted_noop(&mut self, bytes: usize) {
+        self.coalescing_open = false;
+        self.clear_redo();
+        let bytes = Self::accounted_noop_charge(bytes);
+        self.entries.push_back(HistoryEntry {
+            cmd: EditCommand::Batch(Vec::new()),
+            bytes,
+            text_prefix_flags: 0,
+        });
+        self.cursor = self.entries.len();
+        self.used_bytes = self.used_bytes.saturating_add(bytes);
+        if self.used_bytes > self.max_bytes {
+            self.evict_oldest_if_over_budget();
+        }
+    }
+
     /// Undoes the most recent command, returning `true` if a step was undone.
     ///
     /// # Errors
@@ -1460,6 +1567,58 @@ impl UndoHistory {
         Ok(true)
     }
 
+    /// Byte charge for the document-owned payload of an accounted empty batch.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn accounted_noop_charge(script_bytes: usize) -> usize {
+        script_bytes.saturating_add(std::mem::size_of::<HistoryEntry>())
+    }
+
+    /// Crosses only the accounted empty-batch marker for an external script swap.
+    ///
+    /// The caller must first prove the inactive backing exists. A mismatched cursor, entry, or
+    /// byte reservation leaves the history and its accounting untouched.
+    #[doc(hidden)]
+    #[must_use]
+    #[cold]
+    #[inline(never)]
+    pub fn step_accounted_noop(
+        &mut self,
+        expected_cursor: usize,
+        redo: bool,
+        script_bytes: usize,
+    ) -> bool {
+        if self.cursor != expected_cursor {
+            return false;
+        }
+        let index = if redo {
+            self.cursor
+        } else if let Some(index) = self.cursor.checked_sub(1) {
+            index
+        } else {
+            return false;
+        };
+        let expected_bytes = Self::accounted_noop_charge(script_bytes);
+        let Some(HistoryEntry {
+            cmd: EditCommand::Batch(commands),
+            bytes,
+            text_prefix_flags: 0,
+        }) = self.entries.get(index)
+        else {
+            return false;
+        };
+        if !commands.is_empty()
+            || commands.capacity() != 0
+            || *bytes != expected_bytes
+            || self.used_bytes < expected_bytes
+        {
+            return false;
+        }
+        self.coalescing_open = false;
+        self.cursor = index + usize::from(redo);
+        true
+    }
+
     #[inline]
     fn clear_redo(&mut self) {
         while self.entries.len() > self.cursor {
@@ -1488,6 +1647,80 @@ mod tests {
     use crate::model::{AssEvent, AssStyle, EventEntry};
     use crate::time::AssTime;
     use std::time::Instant;
+
+    #[test]
+    fn accounted_noop_step_rejects_wrong_cursor_reservation_and_command() {
+        let mut history = UndoHistory::default();
+        let mut script = ScriptFile::new_default();
+        let bytes = script_storage_bytes(&script);
+        history.push_accounted_noop(bytes);
+        let used = history.used_bytes();
+        history.coalescing_open = true;
+        assert!(!history.step_accounted_noop(0, false, bytes));
+        assert!(!history.step_accounted_noop(1, true, bytes));
+        assert!(!history.step_accounted_noop(1, false, bytes + 1));
+        assert!(history.coalescing_open);
+        assert_eq!(
+            (history.undo_len(), history.redo_len(), history.used_bytes()),
+            (1, 0, used)
+        );
+
+        let saved_used = history.used_bytes;
+        history.used_bytes = saved_used.saturating_sub(1);
+        assert!(!history.step_accounted_noop(1, false, bytes));
+        assert!(history.coalescing_open);
+        assert_eq!(history.undo_len(), 1);
+        history.used_bytes = saved_used;
+
+        assert!(history.step_accounted_noop(1, false, bytes));
+        assert!(!history.coalescing_open);
+        assert_eq!(
+            (history.undo_len(), history.redo_len(), history.used_bytes()),
+            (0, 1, used)
+        );
+        assert!(!history.step_accounted_noop(0, false, bytes));
+        assert!(!history.step_accounted_noop(0, true, bytes + 1));
+        assert!(history.step_accounted_noop(0, true, bytes));
+        assert_eq!(
+            (history.undo_len(), history.redo_len(), history.used_bytes()),
+            (1, 0, used)
+        );
+
+        for command in [
+            EditCommand::Batch(Vec::new()),
+            EditCommand::Batch(Vec::with_capacity(1)),
+        ] {
+            history
+                .execute(&mut script, command)
+                .expect("ordinary empty batch");
+            let allocated = history.used_bytes();
+            assert!(!history.step_accounted_noop(2, false, 0));
+            assert_eq!(
+                (history.undo_len(), history.redo_len(), history.used_bytes()),
+                (2, 0, allocated)
+            );
+            assert!(history.undo(&mut script).expect("ordinary undo"));
+            assert!(!history.step_accounted_noop(1, true, 0));
+            assert_eq!(
+                (history.undo_len(), history.redo_len(), history.used_bytes()),
+                (1, 1, allocated)
+            );
+            assert!(history.redo(&mut script).expect("ordinary redo"));
+            assert!(history.undo(&mut script).expect("reuse cursor"));
+        }
+
+        history
+            .execute(
+                &mut script,
+                EditCommand::InsertEvent {
+                    index: 0,
+                    event: AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(100), "row"),
+                },
+            )
+            .expect("insert event");
+        assert!(!history.step_accounted_noop(2, false, 0));
+        assert_eq!(history.undo_len(), 2);
+    }
 
     #[test]
     fn coalesces_consecutive_text_edits_and_supports_undo_redo() {

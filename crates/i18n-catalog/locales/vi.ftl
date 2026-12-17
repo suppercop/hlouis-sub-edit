@@ -757,6 +757,7 @@ status-doctor-none = Kiểm tra mẫu: không có lỗi nào tự sửa an toàn
 status-audio-track-switched = Luồng âm thanh: { $track }
 err-unable-load-subtitle = Không thể tải tệp phụ đề.
 err-mkv-no-tracks-imported = không có rãnh phụ đề nào được nhập
+err-mkv-replacement-stale = Tài liệu phụ đề đã thay đổi trong lúc chờ nhập. Không có tài liệu nào bị thay thế.
 err-invalid-srt = Không phải tệp SubRip (.srt) hợp lệ: không tìm thấy mốc thời gian phụ đề.
 err-invalid-ass = Không phải tệp phụ đề ASS hợp lệ.
 err-encoding-preview-changed = Tệp đã thay đổi trong khi bạn chọn bảng mã. Hãy mở lại tệp để tải bản mới nhất.

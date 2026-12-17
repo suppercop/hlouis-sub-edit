@@ -868,7 +868,12 @@ impl AppShell {
                 self.forward_dialog_command("dialog/translation/play_video", false);
             }
             DialogAction::UnsavedSave => {
-                self.flush_editbox_before_dialog();
+                if !matches!(
+                    self.file_menu.pending_unsaved_action,
+                    Some(UnsavedPendingAction::ApplyMkvReplacement { .. })
+                ) {
+                    self.flush_editbox_before_dialog();
+                }
                 self.dialogs.open = None;
                 self.pending_commands
                     .push("file/unsaved/save_and_continue".to_owned());
@@ -893,8 +898,11 @@ impl AppShell {
                         }
                         self.dialogs.open = Some(ActiveDialog::OpenAutosave);
                     }
-                    Some(UnsavedPendingAction::OpenFromVideo) => {
-                        self.pending_commands.push("subtitle/open/video".to_owned());
+                    Some(action @ UnsavedPendingAction::ApplyMkvReplacement { .. }) => {
+                        // Keep the exact intent alive until the host consumes it this frame.
+                        self.file_menu.pending_unsaved_action = Some(action);
+                        self.pending_commands
+                            .push("mkv/replace_confirmed".to_owned());
                     }
                     Some(UnsavedPendingAction::OpenRecent(path)) => {
                         self.file_menu.pending_recent_open = Some(path);
