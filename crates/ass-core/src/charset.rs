@@ -88,40 +88,122 @@ fn bomless_utf32_is_le(bytes: &[u8], sample: &[u8]) -> Option<bool> {
     (le != be).then_some(le)
 }
 
-fn detect_bomless_utf16_endianness(bytes: &[u8], sample: &[u8]) -> Option<bool> {
-    let sample_pairs = sample.as_chunks::<2>().0;
-    let pairs = sample_pairs.len();
-    let mut even_nul = 0usize;
-    let mut odd_nul = 0usize;
-    for &pair in sample_pairs {
-        if pair[0] == 0 && pair[1] != 0 {
-            even_nul += 1;
-        } else if pair[1] == 0 && pair[0] != 0 {
-            odd_nul += 1;
+#[derive(Clone, Copy)]
+struct BomlessPairStats {
+    even_nul: usize,
+    odd_nul: usize,
+    both_ascii: usize,
+    high_non_nul: usize,
+    all_lt_80: bool,
+}
+
+fn is_valid_bomless_utf16_sample(even_bytes: &[u8], sample_pairs: &[[u8; 2]], is_be: bool) -> bool {
+    let check_pairs = if sample_pairs.len() * 2 < even_bytes.len() && !sample_pairs.is_empty() {
+        let last = sample_pairs[sample_pairs.len() - 1];
+        let unit = if is_be {
+            u16::from_be_bytes(last)
+        } else {
+            u16::from_le_bytes(last)
+        };
+        if (0xD800..=0xDBFF).contains(&unit) {
+            &sample_pairs[..sample_pairs.len() - 1]
+        } else {
+            sample_pairs
         }
+    } else {
+        sample_pairs
+    };
+    let units = check_pairs.iter().map(|&pair| {
+        if is_be {
+            u16::from_be_bytes(pair)
+        } else {
+            u16::from_le_bytes(pair)
+        }
+    });
+    char::decode_utf16(units).all(|res| {
+        res.is_ok_and(|ch| {
+            (!ch.is_control() || matches!(ch, '\t' | '\n' | '\r'))
+                && !matches!(ch, '\u{FFFE}' | '\u{FFFF}')
+        })
+    })
+}
+
+fn matches_bomless_utf16_direction(
+    bytes: &[u8],
+    even_bytes: &[u8],
+    sample_pairs: &[[u8; 2]],
+    stats: BomlessPairStats,
+    is_be: bool,
+) -> bool {
+    let pairs = sample_pairs.len();
+    let (expected_nul, other_nul) = if is_be {
+        (stats.even_nul, stats.odd_nul)
+    } else {
+        (stats.odd_nul, stats.even_nul)
+    };
+    let min_nuls = if pairs >= 4 { 2 } else { 1 };
+    if expected_nul < min_nuls || other_nul * 10 > expected_nul {
+        return false;
     }
-    let even_len = bytes.len().is_multiple_of(2);
-    if even_len && odd_nul * 3 >= pairs && even_nul * 10 <= pairs {
-        return Some(false);
+    let strong_nul_density = if stats.all_lt_80 {
+        (pairs >= 4 && expected_nul * 4 >= pairs * 3) || expected_nul == pairs
+    } else {
+        expected_nul * 4 >= pairs
+    };
+    let cjk_heavy_density = !stats.all_lt_80
+        && expected_nul >= 2
+        && expected_nul * 16 >= pairs
+        && stats.high_non_nul > stats.both_ascii.saturating_mul(2)
+        && std::str::from_utf8(bytes).is_err();
+    if !strong_nul_density && !cjk_heavy_density {
+        return false;
     }
-    if even_len && even_nul * 3 >= pairs && odd_nul * 10 <= pairs {
-        return Some(true);
-    }
-    if std::str::from_utf8(bytes).is_ok() {
+    is_valid_bomless_utf16_sample(even_bytes, sample_pairs, is_be)
+}
+
+fn detect_bomless_utf16_endianness(bytes: &[u8], sample: &[u8]) -> Option<bool> {
+    let even_len = bytes.len() & !1;
+    if even_len < 4 {
         return None;
     }
-    let even_prefix = &bytes[..bytes.len() & !1];
-    if ((odd_nul >= 2 && even_nul * 10 <= odd_nul) || (odd_nul == 1 && even_nul == 0))
-        && (even_len || !UTF_16LE.decode_without_bom_handling(even_prefix).1)
-    {
-        return Some(false);
+    let even_bytes = &bytes[..even_len];
+    let sample_pairs = sample.as_chunks::<2>().0;
+    let pairs = sample_pairs.len();
+    if pairs < 2 {
+        return None;
     }
-    if ((even_nul >= 2 && odd_nul * 10 <= even_nul) || (even_nul == 1 && odd_nul == 0))
-        && (even_len || !UTF_16BE.decode_without_bom_handling(even_prefix).1)
-    {
-        return Some(true);
+    let mut stats = BomlessPairStats {
+        even_nul: 0,
+        odd_nul: 0,
+        both_ascii: 0,
+        high_non_nul: 0,
+        all_lt_80: true,
+    };
+    for &pair in sample_pairs {
+        if pair[0] == 0 && pair[1] == 0 {
+            return None;
+        }
+        if pair[0] >= 0x80 || pair[1] >= 0x80 {
+            stats.all_lt_80 = false;
+        }
+        if pair[0] == 0 {
+            stats.even_nul += 1;
+        } else if pair[1] == 0 {
+            stats.odd_nul += 1;
+        } else if pair[0] < 0x80 && pair[1] < 0x80 {
+            stats.both_ascii += 1;
+        } else {
+            stats.high_non_nul += 1;
+        }
     }
-    None
+
+    let little = matches_bomless_utf16_direction(bytes, even_bytes, sample_pairs, stats, false);
+    let big = matches_bomless_utf16_direction(bytes, even_bytes, sample_pairs, stats, true);
+    match (little, big) {
+        (true, false) => Some(false),
+        (false, true) => Some(true),
+        _ => None,
+    }
 }
 
 /// Decodes BOM-less UTF-32 or UTF-16 with characteristic NUL padding.
