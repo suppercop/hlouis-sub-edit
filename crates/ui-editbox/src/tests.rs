@@ -1759,13 +1759,13 @@ fn actor_effect_suggestion_cache_hits_on_unchanged_non_text_revision() {
         sec.push_event(ev);
     }
     let mut cache = ComboSuggestionCache::default();
-    let s1 = cache.suggestions(&script, 1, true, "al", 8).to_vec();
+    let s1 = cache.suggestions(&script, 1, 1, true, "al", 8).to_vec();
     assert_eq!(s1, vec!["Alice".to_owned()]);
     assert!(cache.valid && cache.last_query_valid);
     let ptr_before = cache.filtered.as_ptr();
     let cap_before = cache.filtered.capacity();
 
-    let s2 = cache.suggestions(&script, 1, true, "al", 8).to_vec();
+    let s2 = cache.suggestions(&script, 1, 1, true, "al", 8).to_vec();
     assert_eq!(s2, vec!["Alice".to_owned()]);
     assert_eq!(cache.filtered.as_ptr(), ptr_before);
     assert_eq!(cache.filtered.capacity(), cap_before);
@@ -3394,7 +3394,10 @@ fn w16_editbox_line_switch_reuses_single_scroll_area_and_resets_offset() {
             "switching editbox to line {target} should reuse ScrollArea ID and settle in <=2 steps (took {steps})"
         );
         assert_eq!(
-            state.borrow().scroll_line_key.map(|(s, idx, _)| (s, idx)),
+            state
+                .borrow()
+                .scroll_line_key
+                .map(|(_, s, idx, _)| (s, idx)),
             Some((0, target))
         );
     }
@@ -4561,4 +4564,206 @@ fn w18_ui_editbox_cyber_hud_tiers_and_dialogs_unclipped() {
             && help_btn.right() <= color_rect.right() + 0.5,
         "Select Color dialog footer Help button clipped: help={help_btn:?}, dlg={color_rect:?}"
     );
+}
+
+fn w23_make_doc_for_ui03_cache_test(
+    bold: i32,
+    primary_colour: &str,
+    line0_text: &str,
+    actor: &str,
+    effect: &str,
+) -> DocumentController {
+    let mut script = ScriptFile::new_default();
+    let st = script
+        .ensure_styles_section_mut()
+        .get_style_mut(0)
+        .expect("default style");
+    st.set_bold(bold);
+    st.set_primary_colour(primary_colour);
+
+    let sec = script.ensure_events_section_mut();
+    sec.push_event(AssEvent::dialogue(
+        AssTime::ZERO,
+        AssTime::from_cs(200),
+        line0_text,
+    ));
+    let mut ev1 = AssEvent::dialogue(AssTime::from_cs(200), AssTime::from_cs(400), "Aux");
+    ev1.set_name(actor.to_owned());
+    ev1.set_effect(effect.to_owned());
+    sec.push_event(ev1);
+    DocumentController::new(script)
+}
+
+fn w23_shape_has_rect_fill(s: &egui::epaint::Shape, target: Rect, fill: Color32) -> bool {
+    match s {
+        egui::epaint::Shape::Rect(r) => r.fill == fill && r.rect.contains(target.center()),
+        egui::epaint::Shape::Vec(v) => v.iter().any(|c| w23_shape_has_rect_fill(c, target, fill)),
+        _ => false,
+    }
+}
+
+#[test]
+fn w23_ui03_editbox_styles_vis_cps_biu_and_swatches_follow_doc_instance() {
+    use egui_kittest::kittest::Queryable as _;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let doc_a = w23_make_doc_for_ui03_cache_test(
+        0,
+        "&H000000FF",
+        "Four",
+        "ActorFromDocA",
+        "EffectFromDocA",
+    );
+    let doc_b = w23_make_doc_for_ui03_cache_test(
+        -1,
+        "&H00FF0000",
+        "NineChars",
+        "ActorFromDocB",
+        "EffectFromDocB",
+    );
+    assert_ne!(doc_a.instance_id(), doc_b.instance_id());
+    assert_eq!(doc_a.revision(), doc_b.revision());
+    assert_eq!(doc_a.non_text_revision(), doc_b.non_text_revision());
+
+    let shared = Rc::new(RefCell::new((doc_a, EditBoxState::default())));
+    let pal = theme::palette(ThemeSpec::Dark);
+    let pal_ui = pal.clone();
+    let cat = Catalog::for_locale(Locale::En);
+    let shared_ui = Rc::clone(&shared);
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(760.0, 280.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut g = shared_ui.borrow_mut();
+            let (ref mut doc, ref mut st) = *g;
+            let _ = show_edit_box(ui, doc, st, None, &pal_ui, &cat);
+        });
+    harness.run();
+    assert_eq!(shared.borrow().1.max_len_buf, "4");
+    assert_eq!(
+        shared.borrow().1.colour_swatches[0],
+        Color32::from_rgb(255, 0, 0)
+    );
+
+    // Replace DocumentController in place (reusing &doc.script() address with same rev=0).
+    shared.borrow_mut().0 = doc_b;
+    harness.run();
+
+    assert_eq!(
+        shared.borrow().1.max_len_buf,
+        "9",
+        "VisCpsCache must invalidate when doc instance changes at matching rev/line/dur"
+    );
+
+    let bold_rect = harness.get_by_label("Bold").rect();
+    let sel_fill = rgba(pal.selection_bg);
+    let bold_highlighted = harness
+        .output()
+        .shapes
+        .iter()
+        .any(|cs| w23_shape_has_rect_fill(&cs.shape, bold_rect, sel_fill));
+    assert!(
+        bold_highlighted,
+        "BIU cache must refresh for Doc B's bold Default style instead of reusing Doc A's cache"
+    );
+
+    // CachedStyles must reflect Doc B (bold = -1), so clicking Bold inserts \b0 (not \b1).
+    harness.get_by_label("Bold").click();
+    harness.run();
+    assert!(
+        shared.borrow().1.text_buf.contains(r"\b0"),
+        "CachedStyles must serve Doc B's bold style; got {:?}",
+        shared.borrow().1.text_buf
+    );
+
+    // Replacing with a 0-style document must reset colour swatches instead of leaking Doc B's blue.
+    let mut script_c = ScriptFile::new_default();
+    let style_count = script_c.ensure_styles_section_mut().style_count();
+    for _ in 0..style_count {
+        let _ = script_c.ensure_styles_section_mut().remove_style(0);
+    }
+    script_c
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(200),
+            "No styles",
+        ));
+    shared.borrow_mut().0 = DocumentController::new(script_c);
+    harness.run();
+    assert_eq!(
+        shared.borrow().1.colour_swatches,
+        DEFAULT_COLOUR_SWATCHES,
+        "colour swatches must reset to defaults when new doc has no styles"
+    );
+}
+
+#[test]
+fn w23_ui03_editbox_actor_effect_suggestions_follow_doc_instance() {
+    use egui_kittest::kittest::Queryable as _;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let doc_a = w23_make_doc_for_ui03_cache_test(
+        0,
+        "&H000000FF",
+        "LineA",
+        "ActorFromDocA",
+        "EffectFromDocA",
+    );
+    let doc_b = w23_make_doc_for_ui03_cache_test(
+        0,
+        "&H00FF0000",
+        "LineB",
+        "ActorFromDocB",
+        "EffectFromDocB",
+    );
+    let shared = Rc::new(RefCell::new((doc_a, EditBoxState::default())));
+    let pal = theme::palette(ThemeSpec::Dark);
+    let pal_ui = pal.clone();
+    let cat = Catalog::for_locale(Locale::En);
+    let shared_ui = Rc::clone(&shared);
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(760.0, 280.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut g = shared_ui.borrow_mut();
+            let (ref mut doc, ref mut st) = *g;
+            let _ = show_edit_box(ui, doc, st, None, &pal_ui, &cat);
+        });
+    harness.run();
+
+    for (idx, expected) in [(1, "ActorFromDocA"), (2, "EffectFromDocA")] {
+        harness
+            .query_all_by_role(egui::accesskit::Role::ComboBox)
+            .nth(idx)
+            .expect("combo box")
+            .click();
+        harness.run();
+        assert!(harness.query_by_label(expected).is_some());
+        harness.key_press(egui::Key::Escape);
+        harness.run();
+    }
+
+    shared.borrow_mut().0 = doc_b;
+    harness.run();
+
+    for (idx, expected, stale) in [
+        (1, "ActorFromDocB", "ActorFromDocA"),
+        (2, "EffectFromDocB", "EffectFromDocA"),
+    ] {
+        harness
+            .query_all_by_role(egui::accesskit::Role::ComboBox)
+            .nth(idx)
+            .expect("combo box")
+            .click();
+        harness.run();
+        assert!(
+            harness.query_by_label(expected).is_some() && harness.query_by_label(stale).is_none(),
+            "suggestion combo {idx} must key on doc instance ID, not script pointer address"
+        );
+        harness.key_press(egui::Key::Escape);
+        harness.run();
+    }
 }

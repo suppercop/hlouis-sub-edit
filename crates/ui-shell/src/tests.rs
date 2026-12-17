@@ -7370,6 +7370,7 @@ fn recent_renamed_file_retains_row_and_explains_saved_path() {
         h.get_by_label(recent).hover();
         h.run();
         let row_label = format!("1. {filename}");
+        h.state().file_menu.wait_for_recent_probe();
         h.get_by_role_and_label(egui::accesskit::Role::Button, &row_label)
             .hover();
         h.run_steps(6);
@@ -8587,4 +8588,480 @@ fn w23_core01_toolbar_save_matches_file_menu_when_clean_and_dirty() {
             .iter()
             .any(|id| id == "subtitle/save")
     );
+}
+
+type RecentDirFilePair<'a> = (
+    &'a str,
+    Vec<file_menu_state::RecentMenuEntry>,
+    &'a std::path::PathBuf,
+    &'a std::path::PathBuf,
+);
+
+fn w23_assert_all_recent_lists_flag_dir_unavailable(pairs: &[RecentDirFilePair<'_>]) {
+    for (kind, entries, dir_path, file_path) in pairs {
+        let dir_entry = entries
+            .iter()
+            .find(|e| e.path == **dir_path)
+            .expect("directory entry present");
+        let file_entry = entries
+            .iter()
+            .find(|e| e.path == **file_path)
+            .expect("regular file entry present");
+        assert!(
+            !dir_entry.exists,
+            "{kind} directory entry must be marked unavailable (exists = false)"
+        );
+        assert!(
+            file_entry.exists,
+            "{kind} regular file entry must remain available (exists = true)"
+        );
+    }
+}
+
+#[test]
+fn w23_ui13_recent_directory_marked_unavailable_across_all_lists() {
+    let (mut shell, dir) = build_w8_w9_menu_test_shell();
+    let base = dir.path();
+    let sub_file = base.join("real_sub.ass");
+    let sub_dir = base.join("folder_sub.ass");
+    let vid_file = base.join("real_vid.mkv");
+    let vid_dir = base.join("folder_vid.mkv");
+    let tc_file = base.join("real_tc.txt");
+    let tc_dir = base.join("folder_tc.txt");
+    let kf_file = base.join("real_kf.txt");
+    let kf_dir = base.join("folder_kf.txt");
+    let aud_file = base.join("real_aud.wav");
+    let aud_dir = base.join("folder_aud.wav");
+
+    for f in [&sub_file, &vid_file, &tc_file, &kf_file, &aud_file] {
+        std::fs::write(f, b"fixture").expect("write fixture file");
+    }
+    for d in [&sub_dir, &vid_dir, &tc_dir, &kf_dir, &aud_dir] {
+        std::fs::create_dir_all(d).expect("create fixture directory");
+    }
+
+    shell.record_recent_file(sub_file.clone());
+    shell.record_recent_file(sub_dir.clone());
+    shell.record_recent_video(vid_file.clone());
+    shell.record_recent_video(vid_dir.clone());
+    shell.record_recent_timecodes(tc_file.clone());
+    shell.record_recent_timecodes(tc_dir.clone());
+    shell.record_recent_keyframes(kf_file.clone());
+    shell.record_recent_keyframes(kf_dir.clone());
+    shell.record_recent_audio(aud_file.clone());
+    shell.record_recent_audio(aud_dir.clone());
+
+    let pairs = [
+        (
+            "subtitle",
+            shell.file_menu.build_recent_entries(),
+            &sub_dir,
+            &sub_file,
+        ),
+        (
+            "video",
+            shell.file_menu.build_recent_video_entries(),
+            &vid_dir,
+            &vid_file,
+        ),
+        (
+            "timecodes",
+            shell.file_menu.build_recent_timecodes_entries(),
+            &tc_dir,
+            &tc_file,
+        ),
+        (
+            "keyframes",
+            shell.file_menu.build_recent_keyframes_entries(),
+            &kf_dir,
+            &kf_file,
+        ),
+        (
+            "audio",
+            shell.file_menu.build_recent_audio_entries(),
+            &aud_dir,
+            &aud_file,
+        ),
+    ];
+    w23_assert_all_recent_lists_flag_dir_unavailable(&pairs);
+    w23_assert_file_recent_dir_disabled_in_ui(shell);
+}
+
+fn w23_assert_file_recent_dir_disabled_in_ui(shell: AppShell) {
+    let commit = shell.doc.commit_id();
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .with_accessibility_check(false)
+        .build_ui_state(
+            |ui, shell: &mut AppShell| {
+                ui.ctx()
+                    .global_style_mut(|style| style.interaction.tooltip_delay = 0.0);
+                shell.show(ui, None, None, &ZeroClock);
+            },
+            shell,
+        );
+    h.run();
+    h.get_by_label("File").click();
+    h.run();
+    h.get_by_label("Recent").hover();
+    h.run();
+
+    let dir_row = "1. folder_sub.ass";
+    let hint = "Not available at the saved path. Use Open to choose the new location.";
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    let mut saw_hint = false;
+    loop {
+        h.get_by_role_and_label(egui::accesskit::Role::Button, dir_row)
+            .hover();
+        h.run_steps(6);
+        let galleys = ui_theme::galley_check::text_galleys(&h.output().shapes);
+        if galleys.iter().any(|g| g.job.text == hint) {
+            saw_hint = true;
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    assert!(
+        saw_hint,
+        "File -> Recent must disable directory entries and show the unavailable hint"
+    );
+
+    h.get_by_role_and_label(egui::accesskit::Role::Button, dir_row)
+        .click();
+    h.run();
+    let shell = h.state();
+    assert_eq!(shell.pending_commands, [] as [String; 0]);
+    assert_eq!(shell.doc.commit_id(), commit);
+}
+
+#[test]
+fn w23_ui03_shell_caches_invalidate_across_doc_replacement() {
+    let mut script_a = ScriptFile::new_default();
+    let sec_a = script_a.ensure_events_section_mut();
+    sec_a.push_event(AssEvent::dialogue(
+        AssTime::ZERO,
+        AssTime::from_cs(200),
+        "Wait..",
+    ));
+    let mut tpl = AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(100), r#"!retime("syl")!"#);
+    tpl.set_kind(ass_core::EventKind::Comment);
+    tpl.set_effect("template line");
+    sec_a.push_event(tpl);
+
+    let mut sec_script = ScriptFile::new_default();
+    sec_script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(200),
+            "Second Match Line",
+        ));
+    let sec_ctrl = second_sub::SecondSubController::from_script(
+        sec_script,
+        None,
+        second_sub::SecondSubFormat::Ass,
+    );
+
+    let mut shell = AppShell::new(script_a);
+    assert!(shell.has_karaoke_templates());
+    shell.doc.set_selection(Some(0), &[0]);
+    shell.execute_command("hlouis/clean_whitespace");
+
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .with_accessibility_check(false)
+        .build_ui_state(
+            |ui, state: &mut (AppShell, second_sub::SecondSubController)| {
+                state.0.show_with_providers_and_second_sub(
+                    ui,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(&mut state.1),
+                    &ZeroClock,
+                );
+            },
+            (shell, sec_ctrl),
+        );
+    h.run();
+    assert_eq!(
+        h.state()
+            .0
+            .dialogs
+            .hlouis_clean_preview
+            .as_ref()
+            .map(|p| p.changed_count),
+        Some(1)
+    );
+    assert!(h.state().0.second_sub_ui.panel_state.has_match());
+
+    let mut script_b = ScriptFile::new_default();
+    script_b
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::from_cs(1000),
+            AssTime::from_cs(1200),
+            "Clean line",
+        ));
+    let doc_b = document::DocumentController::new(script_b);
+    assert_eq!(doc_b.revision(), 0);
+    assert_eq!(doc_b.non_text_revision(), 0);
+
+    {
+        let s = &mut h.state_mut().0;
+        s.install_doc(doc_b);
+        assert!(
+            !s.has_karaoke_templates(),
+            "kara_tpl_cache must invalidate on doc replacement"
+        );
+        s.execute_command("hlouis/clean_whitespace");
+    }
+    h.run();
+
+    assert_eq!(
+        h.state()
+            .0
+            .dialogs
+            .hlouis_clean_preview
+            .as_ref()
+            .map(|p| p.changed_count),
+        Some(0),
+        "hlouis_clean_preview_key must invalidate across install_doc"
+    );
+    assert!(
+        !h.state().0.second_sub_ui.panel_state.has_match(),
+        "second_sub_ui.panel_state must clear across install_doc"
+    );
+}
+
+#[test]
+fn w23_ui03_karaoke_sync_cache_invalidates_across_doc_replacement() {
+    let mut s1 = ScriptFile::new_default();
+    s1.ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(100),
+            r"{\k50}Alpha{\k50}Beta",
+        ));
+    let mut shell = AppShell::new(s1);
+    shell.attach_audio(10_000, TimelineMarkerIndex::default());
+    shell.audio.karaoke_mode = true;
+    let audio = DummyAudio(10_000);
+    let ctx = egui::Context::default();
+    shell.theme.install_fonts(&ctx);
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+
+    let mut out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ui| {
+            shell.show_with_providers(ui, None, Some(&audio), None, None, &ZeroClock);
+        },
+    );
+    out.textures_delta.clear();
+    let kara = shell.karaoke.as_mut().expect("karaoke initialized");
+    kara.split_at(0, 1).expect("split syllable marks dirty");
+    assert!(
+        shell
+            .karaoke
+            .as_ref()
+            .is_some_and(ui_audio::KaraokeTimingController::is_dirty)
+    );
+
+    let mut s2 = ScriptFile::new_default();
+    s2.ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(100),
+            r"{\k50}Alpha{\k50}Beta",
+        ));
+    shell.install_doc(document::DocumentController::new(s2));
+    let mut out2 = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ui| {
+            shell.show_with_providers(ui, None, Some(&audio), None, None, &ZeroClock);
+        },
+    );
+    out2.textures_delta.clear();
+    assert!(
+        !shell
+            .karaoke
+            .as_ref()
+            .is_some_and(ui_audio::KaraokeTimingController::is_dirty),
+        "dirty karaoke state must not survive replacing the document with an identical line"
+    );
+}
+
+#[test]
+fn w23_ui13_background_probe_does_not_block_ui_and_coalesces_generations() {
+    use std::sync::{Arc, Barrier, Mutex};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let valid_file = dir.path().join("valid.ass");
+    let missing_file = dir.path().join("missing.ass");
+    let folder_entry = dir.path().join("folder.ass");
+    std::fs::write(&valid_file, b"[Script Info]\n").expect("write valid");
+    std::fs::create_dir_all(&folder_entry).expect("create dir");
+
+    let mut state = file_menu_state::FileMenuState::default();
+    state.record_recent(valid_file.clone());
+    state.record_recent(missing_file.clone());
+    state.record_recent(folder_entry.clone());
+
+    let seen_gens: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+    let gen1_entered = Arc::new(Barrier::new(2));
+    let release_gen1 = Arc::new(Barrier::new(2));
+    let seen_c = Arc::clone(&seen_gens);
+    let entered_c = Arc::clone(&gen1_entered);
+    let release_c = Arc::clone(&release_gen1);
+
+    state.set_recent_probe_hook_for_tests(Some(Arc::new(move |gen_id| {
+        seen_c.lock().expect("lock").push(gen_id);
+        if gen_id == 1 {
+            entered_c.wait();
+            release_c.wait();
+        }
+    })));
+
+    let g1 = state
+        .enqueue_recent_probe_for_tests(vec![valid_file.clone()])
+        .expect("spawn g1");
+    assert_eq!(g1, 1);
+    gen1_entered.wait();
+
+    // Queue generation 2 and supersede it with generation 3 before gen 1 finishes.
+    let g2 = state
+        .enqueue_recent_probe_for_tests(vec![missing_file.clone()])
+        .expect("enqueue g2");
+    let g3 = state
+        .enqueue_recent_probe_for_tests(vec![
+            valid_file.clone(),
+            missing_file.clone(),
+            folder_entry.clone(),
+        ])
+        .expect("enqueue g3");
+    assert_eq!((g2, g3), (2, 3));
+
+    // UI-thread lookup MUST remain completely non-blocking while the background worker is paused.
+    let start = std::time::Instant::now();
+    let count = state.with_recent_kind(0, <[file_menu_state::RecentMenuEntry]>::len);
+    assert_eq!(count, 3);
+    assert!(
+        start.elapsed() < std::time::Duration::from_millis(50),
+        "UI-thread Recent query must not wait on in-flight background probe"
+    );
+
+    // Release gen 1 -> worker runs gen 3 cleanly and skips coalesced gen 2.
+    release_gen1.wait();
+    state.wait_for_recent_probe();
+    let _ = state.poll_recent_probe_results_for_tests();
+
+    let gens = seen_gens.lock().expect("lock").clone();
+    assert_eq!(
+        gens,
+        vec![1, 3],
+        "pending generation 2 must coalesce into generation 3 without blocking"
+    );
+
+    let entries = state.with_recent_kind(0, <[file_menu_state::RecentMenuEntry]>::to_vec);
+    let find_exists = |p: &std::path::PathBuf| {
+        entries
+            .iter()
+            .find(|e| &e.path == p)
+            .expect("entry present")
+            .exists
+    };
+    assert!(find_exists(&valid_file));
+    assert!(!find_exists(&missing_file));
+    assert!(!find_exists(&folder_entry));
+}
+
+#[test]
+fn w23_fix1_warm_recent_menu_build_skips_unrelated_mru_probe() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sub_file = dir.path().join("ep01.ass");
+    let vid_file = dir.path().join("ep01.mkv");
+    std::fs::write(&sub_file, b"[Script Info]\n").expect("write sub");
+    std::fs::write(&vid_file, b"video").expect("write vid");
+
+    let mut state = file_menu_state::FileMenuState::default();
+    let probe_calls = Arc::new(AtomicUsize::new(0));
+    let probe_calls_c = Arc::clone(&probe_calls);
+    state.set_recent_probe_hook_for_tests(Some(Arc::new(move |_| {
+        probe_calls_c.fetch_add(1, Ordering::SeqCst);
+    })));
+    state.record_recent(sub_file);
+    let initial = state.build_recent_entries();
+    assert_eq!(initial.len(), 1);
+    assert!(initial[0].exists);
+    assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+
+    // Mutate another MRU list without invalidating the file probe cache: building cached Recent
+    // subtitles must not re-scan unrelated MRU lists or wake the background worker.
+    probe_calls.store(0, Ordering::SeqCst);
+    state.recent_videos.push(vid_file);
+    let cached = state.build_recent_entries();
+    assert_eq!(cached.len(), 1);
+    assert!(cached[0].exists);
+    assert_eq!(
+        probe_calls.load(Ordering::SeqCst),
+        0,
+        "warm recent_files build must not probe unrelated uncached MRU lists"
+    );
+}
+
+#[test]
+fn w23_fix1_keyframes_snap_without_video_timecodes() {
+    let mut script = ScriptFile::new_default();
+    let events = script.ensure_events_section_mut();
+    events.insert_event(
+        0,
+        AssEvent::dialogue(AssTime::from_cs(0), AssTime::from_cs(50), "Active"),
+    );
+    let mut shell = AppShell::new(script);
+    let aud = DummyAudio(10_000);
+    shell.attach_audio(aud.duration_ms(), TimelineMarkerIndex::default());
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let kf_path = dir.path().join("scene_kf.txt");
+    // Frame 48 under the 24000/1001 CFR fallback used when no video/timecodes are loaded (~2002 ms).
+    std::fs::write(&kf_path, "# keyframe format v1\nfps 23.976\n48\n").expect("write kf");
+
+    let count = shell
+        .open_keyframes_from_path(&kf_path)
+        .expect("open keyframes without video");
+    assert_eq!(count, 1);
+    assert!(shell.loaded_timecodes.is_none());
+    assert_eq!(shell.audio_markers.keyframes_ms.len(), 1);
+    let kf_ms = shell.audio_markers.keyframes_ms[0];
+
+    shell.ensure_snap_index();
+    let res = shell.snap_index.snap_excluding(
+        kf_ms + 5,
+        25,
+        None,
+        &TimingControllerConfig::default(),
+        false,
+        Some(0),
+    );
+    assert_eq!(
+        res.source,
+        Some(timing_controller::SnapSource::Keyframe),
+        "audio + keyframes without video/timecodes must snap to rendered keyframe at {kf_ms} ms"
+    );
+    assert_eq!(res.snapped_ms, kf_ms);
 }

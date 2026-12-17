@@ -569,6 +569,7 @@ pub enum EditBoxChangeKind {
 
 #[derive(Debug, Clone, Copy)]
 struct VisCpsCache {
+    doc_instance_id: u64,
     target_doc_slot: u8,
     line_idx: usize,
     doc_rev: u64,
@@ -581,7 +582,7 @@ struct VisCpsCache {
 
 #[derive(Debug, Clone, Default)]
 struct CachedStyles {
-    script_addr: usize,
+    doc_instance_id: u64,
     non_text_rev: u64,
     initialized: bool,
     styles: Vec<ass_core::AssStyle>,
@@ -589,12 +590,19 @@ struct CachedStyles {
 
 impl CachedStyles {
     #[inline]
-    fn as_slice(&mut self, script: &ScriptFile, non_text_rev: u64) -> &[ass_core::AssStyle] {
-        let addr = std::ptr::from_ref(script).addr();
-        if !self.initialized || self.script_addr != addr || self.non_text_rev != non_text_rev {
+    fn as_slice(
+        &mut self,
+        script: &ScriptFile,
+        doc_instance_id: u64,
+        non_text_rev: u64,
+    ) -> &[ass_core::AssStyle] {
+        if !self.initialized
+            || self.doc_instance_id != doc_instance_id
+            || self.non_text_rev != non_text_rev
+        {
             self.styles.clear();
             self.styles.extend(script.styles().cloned());
-            self.script_addr = addr;
+            self.doc_instance_id = doc_instance_id;
             self.non_text_rev = non_text_rev;
             self.initialized = true;
         }
@@ -730,7 +738,7 @@ pub struct EditBoxState {
     font_dialog: font_dialog::FontDialogState,
     color_dialog: color_dialog::ColorDialogState,
     advance_focus_next_frame: bool,
-    scroll_line_key: Option<(u8, usize, u64)>,
+    scroll_line_key: Option<(u64, u8, usize, u64)>,
     dirty_time_field: Option<TimeFieldKind>,
     focus_baseline_times: Option<(AssTime, AssTime)>,
     secondary_click_byte: Option<(usize, usize)>,
@@ -776,12 +784,12 @@ struct EditBoxRenderCaches {
     effect_suggestions: ComboSuggestionCache,
 }
 
-type BiuCacheEntry = ((u8, u64, usize, usize), [bool; 4]);
+type BiuCacheEntry = ((u64, u8, u64, usize, usize), [bool; 4]);
 
 #[derive(Debug, Clone, Default)]
 struct ComboSuggestionCache {
+    doc_instance_id: u64,
     non_text_rev: u64,
-    script_addr: usize,
     valid: bool,
     /// Distinct non-empty values sorted by descending frequency then lexicographically:
     /// `(original, lowercased, freq)`.
@@ -1008,9 +1016,10 @@ impl EditBoxState {
         };
         self.color_dialog.eyedropper_active = false;
         self.color_dialog.set_from_rgb_u8(rgb, 0);
+        let doc_id = doc.instance_id();
         let mut cache = std::mem::take(&mut self.styles_cache);
         let preview = {
-            let styles = cache.as_slice(doc.script(), doc.non_text_revision());
+            let styles = cache.as_slice(doc.script(), doc_id, doc.non_text_revision());
             self.color_dialog.build_preview_text(styles)
         };
         self.styles_cache = cache;
@@ -1180,7 +1189,7 @@ impl EditBoxState {
         let commit_id = doc.commit_id();
         let non_text_rev = doc.non_text_revision();
         let mut cache = std::mem::take(&mut self.styles_cache);
-        let styles = cache.as_slice(doc.script(), non_text_rev);
+        let styles = cache.as_slice(doc.script(), doc_id, non_text_rev);
         self.font_dialog.open_for_line(
             styles,
             doc_id,
@@ -1219,7 +1228,7 @@ impl EditBoxState {
         let commit_id = doc.commit_id();
         let non_text_rev = doc.non_text_revision();
         let mut cache = std::mem::take(&mut self.styles_cache);
-        let styles = cache.as_slice(doc.script(), non_text_rev);
+        let styles = cache.as_slice(doc.script(), doc_id, non_text_rev);
         self.color_dialog.open_for_line(
             styles,
             (doc_id, commit_id, line_idx, self.target_doc_slot, channel),
@@ -1518,6 +1527,7 @@ impl EditBoxState {
             self.cached_doc_instance_id = Some(doc_instance_id);
             self.cached_tc_sig = Some(tc_sig);
             self.pending_external_cursor_sync = false;
+            self.colour_swatches = DEFAULT_COLOUR_SWATCHES;
             self.clear_line_buffers();
             return;
         };
@@ -1587,6 +1597,7 @@ impl EditBoxState {
             self.cached_event_key = Some((non_text_rev, idx));
             self.event_cache_refreshes = self.event_cache_refreshes.saturating_add(1);
         } else {
+            self.colour_swatches = DEFAULT_COLOUR_SWATCHES;
             self.cached_event = None;
             self.cached_event_key = None;
         }
@@ -1604,6 +1615,8 @@ impl EditBoxState {
                 parse_ass_colour_rgb(st.outline_colour()).unwrap_or(Color32::BLACK),
                 parse_ass_colour_rgb(st.back_colour()).unwrap_or(Color32::BLACK),
             ];
+        } else {
+            self.colour_swatches = DEFAULT_COLOUR_SWATCHES;
         }
     }
 
@@ -2544,6 +2557,7 @@ fn commit_time_field_live(
             if state.active_line == Some(line_idx) {
                 state.cached_event_key = Some((doc.non_text_revision(), line_idx));
                 state.cached_doc_rev = Some(doc.revision());
+                state.cached_doc_instance_id = Some(doc.instance_id());
             }
             sync_time_buffers_except(state, new_start, new_end, timecodes, Some(field));
             return true;
@@ -2893,6 +2907,7 @@ fn commit_time_field_inner(
         if state.active_line == Some(line_idx) {
             state.cached_event_key = Some((doc.non_text_revision(), line_idx));
             state.cached_doc_rev = Some(doc.revision());
+            state.cached_doc_instance_id = Some(doc.instance_id());
         }
         sync_time_buffers(state, new_start, new_end, timecodes);
         true
@@ -4071,13 +4086,16 @@ impl ComboSuggestionCache {
     fn suggestions<'a>(
         &'a mut self,
         script: &ScriptFile,
+        doc_instance_id: u64,
         non_text_rev: u64,
         is_actor: bool,
         query: &str,
         limit: usize,
     ) -> &'a [String] {
-        let script_addr = std::ptr::from_ref(script).addr();
-        if !self.valid || self.non_text_rev != non_text_rev || self.script_addr != script_addr {
+        if !self.valid
+            || self.doc_instance_id != doc_instance_id
+            || self.non_text_rev != non_text_rev
+        {
             use std::collections::HashMap;
             let mut counts: HashMap<&str, usize> = HashMap::new();
             for ev in script.events() {
@@ -4094,8 +4112,8 @@ impl ComboSuggestionCache {
             }
             self.entries
                 .sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+            self.doc_instance_id = doc_instance_id;
             self.non_text_rev = non_text_rev;
-            self.script_addr = script_addr;
             self.valid = true;
             self.last_query_valid = false;
         }
@@ -4158,6 +4176,7 @@ fn editable_combo(
     width: f32,
     bar_h: f32,
     script: &ScriptFile,
+    doc_instance_id: u64,
     non_text_rev: u64,
     is_actor: bool,
     cache: &mut ComboSuggestionCache,
@@ -4191,7 +4210,8 @@ fn editable_combo(
             .width(14.0)
             .selected_text("")
             .show_ui(ui, |ui| {
-                let suggestions = cache.suggestions(script, non_text_rev, is_actor, buf, 8);
+                let suggestions =
+                    cache.suggestions(script, doc_instance_id, non_text_rev, is_actor, buf, 8);
                 if suggestions.is_empty() {
                     ui.weak(none_label);
                 } else {
@@ -4314,6 +4334,7 @@ fn commit_field_and_refresh_state(
         if state.cached_event.is_some() {
             state.cached_event_key = Some((doc.non_text_revision(), line_idx));
             state.cached_doc_rev = Some(doc.revision());
+            state.cached_doc_instance_id = Some(doc.instance_id());
         }
     }
 }
@@ -4335,6 +4356,7 @@ fn commit_field_coalesced_and_refresh_state(
         if state.cached_event.is_some() {
             state.cached_event_key = Some((doc.non_text_revision(), line_idx));
             state.cached_doc_rev = Some(doc.revision());
+            state.cached_doc_instance_id = Some(doc.instance_id());
         }
     }
 }
@@ -4583,12 +4605,14 @@ pub fn show_edit_box(
     let mut non_text_or_multi_changed = pre_switch_time_committed || rolled_back_color;
     let mut text_only_changed = false;
     let mut pending_cursor_sync: Option<(usize, usize)> = None;
+    let doc_id = doc.instance_id();
     let doc_rev = doc.revision();
     let ignore_ws = state.ignore_whitespace;
     let ignore_punct = state.ignore_punctuation;
     let (max_line_len, _cps) = match state.render_caches.vis_cps {
         Some(c)
-            if c.target_doc_slot == state.target_doc_slot
+            if c.doc_instance_id == doc_id
+                && c.target_doc_slot == state.target_doc_slot
                 && c.line_idx == line_idx
                 && c.doc_rev == doc_rev
                 && c.dur_cs == dur_cs
@@ -4605,6 +4629,7 @@ pub fn show_edit_box(
                 ignore_punct,
             );
             state.render_caches.vis_cps = Some(VisCpsCache {
+                doc_instance_id: doc_id,
                 target_doc_slot: state.target_doc_slot,
                 line_idx,
                 doc_rev,
@@ -4629,7 +4654,7 @@ pub fn show_edit_box(
     );
 
     let edit_id = ui.make_persistent_id(("edit_box", state.target_doc_slot));
-    let scroll_key = (state.target_doc_slot, line_idx, ev_stable_id);
+    let scroll_key = (doc_id, state.target_doc_slot, line_idx, ev_stable_id);
     let prev_scroll_key = state.scroll_line_key;
     let line_switched = prev_scroll_key != Some(scroll_key);
     state.scroll_line_key = Some(scroll_key);
@@ -4874,6 +4899,7 @@ pub fn show_edit_box(
                                 actor_w,
                                 bar_h,
                                 doc.script(),
+                                doc_id,
                                 non_text_rev,
                                 true,
                                 &mut state.render_caches.actor_suggestions,
@@ -4918,6 +4944,7 @@ pub fn show_edit_box(
                                 effect_w,
                                 bar_h,
                                 doc.script(),
+                                doc_id,
                                 non_text_rev,
                                 false,
                                 &mut state.render_caches.effect_suggestions,
@@ -5325,8 +5352,13 @@ pub fn show_edit_box(
                             ui.spacing_mut().item_spacing = Vec2::new(3.0, EDITBOX_ROW_GAP_Y);
                             ui.spacing_mut().interact_size.y = bar_h;
                             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                            let biu_key =
-                                (state.target_doc_slot, doc.revision(), line_idx, sel.start);
+                            let biu_key = (
+                                doc_id,
+                                state.target_doc_slot,
+                                doc.revision(),
+                                line_idx,
+                                sel.start,
+                            );
                             let eff_flags = if let Some((k, cached)) = state.render_caches.biu
                                 && k == biu_key
                             {
@@ -5357,7 +5389,7 @@ pub fn show_edit_box(
                                     &state.text_buf,
                                     sel,
                                     &state.style_buf,
-                                    cache.as_slice(doc.script(), non_text_rev),
+                                    cache.as_slice(doc.script(), doc_id, non_text_rev),
                                 );
                                 state.styles_cache = cache;
                                 pending_cursor_sync =
@@ -5381,7 +5413,7 @@ pub fn show_edit_box(
                                     &state.text_buf,
                                     sel,
                                     &state.style_buf,
-                                    cache.as_slice(doc.script(), non_text_rev),
+                                    cache.as_slice(doc.script(), doc_id, non_text_rev),
                                 );
                                 state.styles_cache = cache;
                                 pending_cursor_sync =
@@ -5407,7 +5439,7 @@ pub fn show_edit_box(
                                     &state.text_buf,
                                     sel,
                                     &state.style_buf,
-                                    cache.as_slice(doc.script(), non_text_rev),
+                                    cache.as_slice(doc.script(), doc_id, non_text_rev),
                                 );
                                 state.styles_cache = cache;
                                 pending_cursor_sync =
@@ -5433,7 +5465,7 @@ pub fn show_edit_box(
                                     &state.text_buf,
                                     sel,
                                     &state.style_buf,
-                                    cache.as_slice(doc.script(), non_text_rev),
+                                    cache.as_slice(doc.script(), doc_id, non_text_rev),
                                 );
                                 state.styles_cache = cache;
                                 pending_cursor_sync =
@@ -5513,7 +5545,7 @@ pub fn show_edit_box(
                                             sw.r(),
                                             sw.g(),
                                             sw.b(),
-                                            cache.as_slice(doc.script(), non_text_rev),
+                                            cache.as_slice(doc.script(), doc_id, non_text_rev),
                                         );
                                         state.styles_cache = cache;
                                         if let Ok(res) = res_opt {
@@ -6310,7 +6342,7 @@ pub fn show_edit_box(
         let non_text_rev = doc.non_text_revision();
         let mut cache = std::mem::take(&mut state.styles_cache);
         let font_out = {
-            let styles = cache.as_slice(doc.script(), non_text_rev);
+            let styles = cache.as_slice(doc.script(), doc_id, non_text_rev);
             state.font_dialog.show(
                 ui.ctx(),
                 doc,
@@ -6355,7 +6387,7 @@ pub fn show_edit_box(
         let non_text_rev = doc.non_text_revision();
         let mut cache = std::mem::take(&mut state.styles_cache);
         let color_out = {
-            let styles = cache.as_slice(doc.script(), non_text_rev);
+            let styles = cache.as_slice(doc.script(), doc_id, non_text_rev);
             state.color_dialog.show(
                 ui.ctx(),
                 doc,

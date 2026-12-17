@@ -1775,8 +1775,63 @@ fn role_color(role: ColorRole, pal: &Palette) -> Color32 {
             rgba(pal.audio_karaoke_label)
         }
         ColorRole::WaveformPeak | ColorRole::WaveformRms => rgba(pal.audio_waveform),
-        ColorRole::SecondSubMarker | ColorRole::SecondSubHandle => rgba(pal.warning),
+        ColorRole::SecondSubMarker | ColorRole::SecondSubHandle => {
+            if theme::contrast(pal.audio_bg, pal.warning) >= 4.5 {
+                rgba(pal.warning)
+            } else {
+                rgba(pal.audio_waveform_selected)
+            }
+        }
     }
+}
+
+#[inline]
+fn snap_badge_text_color(bg: Rgba8, pal: &Palette) -> Color32 {
+    let mut best = pal.audio_bg;
+    let mut best_c = theme::contrast(bg, best);
+    for cand in [pal.text_inverse, pal.text_primary] {
+        let c = theme::contrast(bg, cand);
+        if c > best_c {
+            best_c = c;
+            best = cand;
+        }
+    }
+    rgba(best)
+}
+
+#[inline]
+fn resolve_hover_time_origin(
+    rect: Rect,
+    line_x: f32,
+    lbl_w: f32,
+    lbl_h: f32,
+    snap_pill_rect: Option<Rect>,
+    ppp: f32,
+) -> (f32, f32) {
+    let min_tx = rect.left() + 2.0;
+    let max_tx = (rect.right() - lbl_w - 2.0).max(min_tx);
+    let preferred_tx = if line_x + 4.0 + lbl_w <= rect.right() - 2.0 {
+        line_x + 4.0
+    } else {
+        line_x - 4.0 - lbl_w
+    };
+    let mut tx = snap_px(preferred_tx.clamp(min_tx, max_tx), ppp);
+    let mut ty = snap_px(rect.top() + 2.0, ppp);
+    if let Some(pill_r) = snap_pill_rect {
+        let lbl_h = lbl_h.max(12.0);
+        let candidate = Rect::from_min_size(Pos2::new(tx, ty), Vec2::new(lbl_w + 1.0, lbl_h + 1.0));
+        if candidate.expand(2.0).intersects(pill_r) {
+            let below_y = snap_px(pill_r.bottom() + 3.0, ppp);
+            if below_y + lbl_h + 1.0 <= rect.bottom() - 1.0 {
+                ty = below_y;
+            } else if pill_r.right() + 4.0 + lbl_w <= rect.right() - 2.0 {
+                tx = snap_px(pill_r.right() + 4.0, ppp);
+            } else {
+                tx = snap_px((pill_r.left() - 4.0 - lbl_w).max(min_tx), ppp);
+            }
+        }
+    }
+    (tx, ty)
 }
 
 fn push_dashed_vertical_line(
@@ -1809,11 +1864,14 @@ fn push_second_sub_overlay(
 ) {
     let line_col = role_color(ColorRole::SecondSubMarker, palette);
     let handle_col = role_color(ColorRole::SecondSubHandle, palette);
+    let halo_col = with_alpha(rgba(palette.audio_bg), 220);
     let line_w = (1.5 / ppp.max(0.5)).max(1.0);
+    let halo_stroke = Stroke::new((line_w + 2.0).max(3.0), halo_col);
     let stroke = Stroke::new(line_w, line_col);
     for local_x in [overlay.start_x, overlay.end_x] {
         let sx = snap_px(rect.left() + local_x, ppp);
         if sx >= rect.left() && sx <= rect.right() {
+            push_dashed_vertical_line(shapes, sx, rect.top(), rect.bottom(), halo_stroke);
             push_dashed_vertical_line(shapes, sx, rect.top(), rect.bottom(), stroke);
         }
     }
@@ -1823,6 +1881,12 @@ fn push_second_sub_overlay(
             Pos2::new(rect.left() + h.x1, rect.top() + h.y1),
         );
         if hr.right() >= rect.left() && hr.left() <= rect.right() {
+            shapes.push(Shape::rect_stroke(
+                hr,
+                2.0,
+                Stroke::new(1.0, halo_col),
+                egui::StrokeKind::Outside,
+            ));
             shapes.push(Shape::rect_filled(hr, 2.0, handle_col));
         }
     }
@@ -3200,98 +3264,6 @@ pub fn show_audio_panel_with_snap(
                 }
             }
 
-            // Aegisub-style hover vertical white hairline + `H:MM:SS.CC` readout (keep default arrow cursor,
-            // zero per-frame heap allocations or HarfRust calls via cached 12-glyph galleys).
-            if let Some(hover_pos) = resp.hover_pos()
-                && rect.contains(hover_pos)
-            {
-                let dkey = (ppp.to_bits(), generation);
-                if state.hover_digit_key != dkey || state.hover_digit_galleys[0].is_none() {
-                    let font = FontId::proportional(11.5);
-                    ui.fonts_mut(|f| {
-                        for (idx, ch) in (b'0'..=b'9').chain(*b":.").enumerate() {
-                            let mut s = String::with_capacity(1);
-                            s.push(char::from(ch));
-                            let g = f.layout_no_wrap(s, font.clone(), Color32::PLACEHOLDER);
-                            let adv = g.size().x;
-                            state.hover_digit_galleys[idx] = Some((g, adv));
-                        }
-                    });
-                    state.hover_digit_key = dkey;
-                }
-                let line_x = snap_px(hover_pos.x, ppp);
-                let hx_local = (line_x - rect.left()).clamp(0.0, rect.width().max(1.0));
-                let hover_ms = state.viewport.x_to_ms(hx_local).max(0);
-                let total_cs = (hover_ms + 5) / 10;
-                let cs = total_cs % 100;
-                let secs_all = total_cs / 100;
-                let sec_part = secs_all % 60;
-                let mins_all = secs_all / 60;
-                let min_part = mins_all % 60;
-                let hrs = mins_all / 60;
-                state.hover_time_buf.clear();
-                let _ = write!(
-                    state.hover_time_buf,
-                    "{hrs}:{min_part:02}:{sec_part:02}.{cs:02}"
-                );
-                let mut lbl_w = 0.0_f32;
-                for &b in state.hover_time_buf.as_bytes() {
-                    let idx = match b {
-                        b'0'..=b'9' => usize::from(b - b'0'),
-                        b':' => 10,
-                        _ => 11,
-                    };
-                    if let Some((_, adv)) = state.hover_digit_galleys[idx] {
-                        lbl_w += adv;
-                    }
-                }
-                let cursor_col = rgba(palette.audio_play_cursor);
-                let line_stroke = Stroke::new(1.0 / ppp.max(0.5), cursor_col);
-                let min_tx = rect.left() + 2.0;
-                let max_tx = (rect.right() - lbl_w - 2.0).max(min_tx);
-                let preferred_tx = if line_x + 4.0 + lbl_w <= rect.right() - 2.0 {
-                    line_x + 4.0
-                } else {
-                    line_x - 4.0 - lbl_w
-                };
-                let tx = snap_px(preferred_tx.clamp(min_tx, max_tx), ppp);
-                let ty = snap_px(rect.top() + 2.0, ppp);
-                let shadow_col = with_alpha(rgba(palette.audio_bg), 200);
-
-                state.shapes_buf.clear();
-                state.shapes_buf.push(Shape::line_segment(
-                    [
-                        Pos2::new(line_x, rect.top()),
-                        Pos2::new(line_x, rect.bottom()),
-                    ],
-                    line_stroke,
-                ));
-                if state.draw_cursor_time {
-                    for (pass_col, dx, dy) in
-                        [(shadow_col, 1.0_f32, 1.0_f32), (cursor_col, 0.0, 0.0)]
-                    {
-                        let mut cx = tx + dx;
-                        let cy = ty + dy;
-                        for &b in state.hover_time_buf.as_bytes() {
-                            let idx = match b {
-                                b'0'..=b'9' => usize::from(b - b'0'),
-                                b':' => 10,
-                                _ => 11,
-                            };
-                            if let Some((ref g, adv)) = state.hover_digit_galleys[idx] {
-                                state.shapes_buf.push(Shape::galley(
-                                    Pos2::new(cx, cy),
-                                    Arc::clone(g),
-                                    pass_col,
-                                ));
-                                cx += adv;
-                            }
-                        }
-                    }
-                }
-                painter.extend(state.shapes_buf.drain(..));
-            }
-
             // This is a raw key read, not a widget event filtered by the modal.
             let can_escape = ui.is_enabled()
                 && (state.dragging.is_some()
@@ -4077,19 +4049,22 @@ pub fn show_audio_panel_with_snap(
             canvas_has_focus = resp.has_focus() || canvas_clicked;
 
             // Magnetic snap accent glow + "KF #<idx>" pill ONLY while actively dragging.
+            let mut snap_pill_rect: Option<Rect> = None;
             if (state.dragging.is_some() || state.karaoke_dragging_boundary.is_some())
                 && let Some(hint) = state.active_snap_hint
             {
                 let hx = snap_px(rect.left() + state.viewport.ms_to_x(hint.time_ms), ppp);
                 if hx >= rect.left() && hx <= rect.right() {
-                    let badge_bg = if hint.is_keyframe {
-                        rgba(palette.audio_keyframe)
+                    let badge_bg_rgba = if hint.is_keyframe {
+                        palette.audio_keyframe
                     } else {
-                        rgba(palette.focus_ring)
+                        palette.audio_line_boundary
                     };
+                    let badge_bg = rgba(badge_bg_rgba);
                     let outer_halo = with_alpha(badge_bg, 45);
                     let inner_halo = with_alpha(badge_bg, 120);
-                    let badge_text_col = rgba(palette.text_inverse);
+                    let line_backing = with_alpha(rgba(palette.audio_bg), 220);
+                    let badge_text_col = snap_badge_text_color(badge_bg_rgba, palette);
                     if state.snap_badge_galley_key != (badge_text_col, generation) {
                         state.snap_badge_galleys = [None, None];
                         state.snap_badge_galley_key = (badge_text_col, generation);
@@ -4143,6 +4118,7 @@ pub fn show_audio_panel_with_snap(
                         Pos2::new(pill_x, rect.top() + 3.0),
                         Vec2::new(pill_w, pill_h),
                     );
+                    snap_pill_rect = Some(badge_rect);
                     let gpos = Align2::CENTER_CENTER
                         .anchor_size(badge_rect.center(), galley.size())
                         .min;
@@ -4165,12 +4141,109 @@ pub fn show_audio_panel_with_snap(
                         ),
                         Shape::line_segment(
                             [Pos2::new(hx, rect.top()), Pos2::new(hx, rect.bottom())],
+                            Stroke::new(3.5 * (1.0 / ppp.max(0.5)), line_backing),
+                        ),
+                        Shape::line_segment(
+                            [Pos2::new(hx, rect.top()), Pos2::new(hx, rect.bottom())],
                             Stroke::new(2.0 * (1.0 / ppp.max(0.5)), badge_bg),
+                        ),
+                        Shape::rect_stroke(
+                            badge_rect,
+                            pill_h * 0.5,
+                            Stroke::new(1.0, line_backing),
+                            egui::StrokeKind::Outside,
                         ),
                         Shape::rect_filled(badge_rect, pill_h * 0.5, badge_bg),
                         Shape::galley(gpos, galley, badge_text_col),
                     ]);
                 }
+            }
+
+            // Aegisub-style hover vertical white hairline + `H:MM:SS.CC` readout (keep default arrow cursor,
+            // zero per-frame heap allocations or HarfRust calls via cached 12-glyph galleys).
+            if let Some(hover_pos) = resp.hover_pos()
+                && rect.contains(hover_pos)
+            {
+                let dkey = (ppp.to_bits(), generation);
+                if state.hover_digit_key != dkey || state.hover_digit_galleys[0].is_none() {
+                    let font = FontId::proportional(11.5);
+                    ui.fonts_mut(|f| {
+                        for (idx, ch) in (b'0'..=b'9').chain(*b":.").enumerate() {
+                            let mut s = String::with_capacity(1);
+                            s.push(char::from(ch));
+                            let g = f.layout_no_wrap(s, font.clone(), Color32::PLACEHOLDER);
+                            let adv = g.size().x;
+                            state.hover_digit_galleys[idx] = Some((g, adv));
+                        }
+                    });
+                    state.hover_digit_key = dkey;
+                }
+                let line_x = snap_px(hover_pos.x, ppp);
+                let hx_local = (line_x - rect.left()).clamp(0.0, rect.width().max(1.0));
+                let hover_ms = state.viewport.x_to_ms(hx_local).max(0);
+                let total_cs = (hover_ms + 5) / 10;
+                let cs = total_cs % 100;
+                let secs_all = total_cs / 100;
+                let sec_part = secs_all % 60;
+                let mins_all = secs_all / 60;
+                let min_part = mins_all % 60;
+                let hrs = mins_all / 60;
+                state.hover_time_buf.clear();
+                let _ = write!(
+                    state.hover_time_buf,
+                    "{hrs}:{min_part:02}:{sec_part:02}.{cs:02}"
+                );
+                let mut lbl_w = 0.0_f32;
+                let mut lbl_h = 0.0_f32;
+                for &b in state.hover_time_buf.as_bytes() {
+                    let idx = match b {
+                        b'0'..=b'9' => usize::from(b - b'0'),
+                        b':' => 10,
+                        _ => 11,
+                    };
+                    if let Some((ref g, adv)) = state.hover_digit_galleys[idx] {
+                        lbl_w += adv;
+                        lbl_h = lbl_h.max(g.size().y);
+                    }
+                }
+                let cursor_col = rgba(palette.audio_play_cursor);
+                let line_stroke = Stroke::new(1.0 / ppp.max(0.5), cursor_col);
+                let (tx, ty) =
+                    resolve_hover_time_origin(rect, line_x, lbl_w, lbl_h, snap_pill_rect, ppp);
+                let shadow_col = with_alpha(rgba(palette.audio_bg), 200);
+
+                state.shapes_buf.clear();
+                state.shapes_buf.push(Shape::line_segment(
+                    [
+                        Pos2::new(line_x, rect.top()),
+                        Pos2::new(line_x, rect.bottom()),
+                    ],
+                    line_stroke,
+                ));
+                if state.draw_cursor_time {
+                    for (pass_col, dx, dy) in
+                        [(shadow_col, 1.0_f32, 1.0_f32), (cursor_col, 0.0, 0.0)]
+                    {
+                        let mut cx = tx + dx;
+                        let cy = ty + dy;
+                        for &b in state.hover_time_buf.as_bytes() {
+                            let idx = match b {
+                                b'0'..=b'9' => usize::from(b - b'0'),
+                                b':' => 10,
+                                _ => 11,
+                            };
+                            if let Some((ref g, adv)) = state.hover_digit_galleys[idx] {
+                                state.shapes_buf.push(Shape::galley(
+                                    Pos2::new(cx, cy),
+                                    Arc::clone(g),
+                                    pass_col,
+                                ));
+                                cx += adv;
+                            }
+                        }
+                    }
+                }
+                painter.extend(state.shapes_buf.drain(..));
             }
 
             // 3. Horizontal scrollbar under waveform/spectrum (recessed slate-blue track + steel-blue separator + thumb rim).
