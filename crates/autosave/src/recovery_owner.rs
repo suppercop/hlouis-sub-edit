@@ -399,3 +399,31 @@ pub fn discard_snapshot(
         Err(e) => Err(classify_io_err(path.clone(), e)),
     }
 }
+
+fn is_in_allowed_dirs(path: &Path, allowed_dirs: &[&Path]) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let norm_parent = super::canonical_destination(parent);
+    allowed_dirs.iter().any(|dir| {
+        if dir.as_os_str().is_empty() {
+            return false;
+        }
+        let norm_dir = super::canonical_destination(dir);
+        norm_parent == norm_dir || super::same_save_destination(&norm_parent, &norm_dir)
+    })
+}
+
+/// Discards `candidate` only when its parent directory matches one of `allowed_dirs`
+/// (e.g., primary `autosave_dir` or fallback `hlouis-sub-edit-recovery`), preventing accidental
+/// unlinking outside owned recovery directories such as bare `%TEMP%`.
+pub fn discard_snapshot_in_allowed_dirs(
+    candidate: &RecoveryCandidate,
+    own: Option<&SessionLock>,
+    allowed_dirs: &[&Path],
+) -> Result<DiscardOutcome, AutosaveError> {
+    if !is_in_allowed_dirs(&candidate.path, allowed_dirs) {
+        return Ok(DiscardOutcome::Protected);
+    }
+    discard_snapshot(candidate, own)
+}

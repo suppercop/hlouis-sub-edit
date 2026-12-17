@@ -89,6 +89,37 @@ pub(crate) fn live_start_time(pid: u32) -> io::Result<Option<u64>> {
         .then_some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime)))
 }
 
+/// Returns `true` only when Windows confirms `pid` no longer exists (`ERROR_INVALID_PARAMETER`)
+/// or has terminated (`GetExitCodeProcess` != `STILL_ACTIVE`).
+///
+/// Any `ERROR_ACCESS_DENIED` (5) or ambiguous failure returns `false` so live or elevated
+/// processes' temporary files are never deleted. `OwnedHandle` guarantees `CloseHandle` runs.
+pub(crate) fn is_pid_confirmed_dead(pid: u32) -> bool {
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    // SAFETY: `OpenProcess` requests query-only inspection for `pid` without handle inheritance.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        let err = io::Error::last_os_error();
+        // Only `ERROR_INVALID_PARAMETER` (87) proves the PID does not exist;
+        // `ERROR_ACCESS_DENIED` (5) indicates an elevated/protected live process.
+        return matches!(
+            err.raw_os_error().map(i32::cast_unsigned),
+            Some(ERROR_INVALID_PARAMETER)
+        );
+    }
+    // SAFETY: `handle` is a newly owned handle from `OpenProcess`; `OwnedHandle` calls
+    // `CloseHandle` deterministically on drop.
+    let process = unsafe { OwnedHandle::from_raw_handle(handle) };
+    let mut exit_code: u32 = 0;
+    // SAFETY: `process` holds `PROCESS_QUERY_LIMITED_INFORMATION` and `exit_code` is writable.
+    if unsafe { GetExitCodeProcess(process.as_raw_handle(), &raw mut exit_code) } == 0 {
+        return false;
+    }
+    exit_code != STILL_ACTIVE.cast_unsigned()
+}
+
 /// Returns `true` when an OS error code is `ERROR_ACCESS_DENIED` (5), indicating a protected or
 /// higher-privilege live process exists at that PID even though this process cannot inspect it.
 #[inline]

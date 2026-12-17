@@ -59,6 +59,15 @@ pub enum ExportPublishError {
     Io(#[from] AutosaveError),
 }
 
+impl ExportPublishError {
+    /// Returns `true` when the underlying failure is a Windows sharing or lock violation
+    /// (`ERROR_SHARING_VIOLATION` / `ERROR_LOCK_VIOLATION`).
+    #[must_use]
+    pub const fn is_sharing_violation(&self) -> bool {
+        matches!(self, Self::Io(err) if err.is_sharing_violation())
+    }
+}
+
 impl ExportDestination {
     /// Observes the destination once; call this before asking permission to replace it.
     ///
