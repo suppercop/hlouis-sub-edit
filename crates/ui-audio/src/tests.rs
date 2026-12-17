@@ -7300,3 +7300,126 @@ fn w23_ui04_kf_ln_snap_badge_meets_contrast_across_themes() {
         }
     }
 }
+
+#[test]
+fn w23_fix1_snap_pill_and_hover_timestamp_do_not_overlap() {
+    let cat = Catalog::for_locale(Locale::En);
+    let pal = theme::palette(ThemeSpec::Light);
+    let markers = TimelineMarkerIndex::new(vec![1_000], vec![1_200]);
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 220.0));
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+
+    let mut state = AudioPanelState::new(30_000);
+    state.spectrum_mode = false;
+    state.draw_cursor_time = true;
+    state.viewport.ms_per_px = 10.0;
+    state.active_selection = TimeRangeMs {
+        start_ms: 500,
+        end_ms: 2_500,
+    };
+    let hint = SnapHint {
+        time_ms: 1_000,
+        is_keyframe: true,
+    };
+
+    let run_panel = |state: &mut AudioPanelState, events: Vec<egui::Event>| {
+        state.dragging = Some(DragTarget::End);
+        state.active_snap_hint = Some(hint);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| {
+                        let _ = show_audio_panel_with_snap(
+                            ui,
+                            state,
+                            &SineProvider,
+                            &markers,
+                            None,
+                            None,
+                            None,
+                            &pal,
+                            1,
+                            &cat,
+                        );
+                    });
+            },
+        );
+        out.textures_delta.clear();
+        let mut shapes = Vec::new();
+        for cs in &out.shapes {
+            flatten(&cs.shape, &mut shapes);
+        }
+        shapes
+    };
+
+    let find_pill_rect = |shapes: &[egui::epaint::Shape]| -> Rect {
+        let text_center = shapes
+            .iter()
+            .find_map(|s| match s {
+                egui::epaint::Shape::Text(t) if t.galley.text() == "KF #0" => {
+                    Some(Rect::from_min_size(t.pos, t.galley.size()).center())
+                }
+                _ => None,
+            })
+            .expect("snap pill text shape");
+        shapes
+            .iter()
+            .rev()
+            .find_map(|s| match s {
+                egui::epaint::Shape::Rect(r)
+                    if r.fill != Color32::TRANSPARENT
+                        && r.fill.a() == 255
+                        && r.rect.contains(text_center) =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .expect("snap pill background rect")
+    };
+
+    let shapes1 = run_panel(&mut state, Vec::new());
+    let pill_rect_1 = find_pill_rect(&shapes1);
+    let hover_pos = Pos2::new(pill_rect_1.left() - 4.0, pill_rect_1.center().y + 24.0);
+    let shapes2 = run_panel(&mut state, vec![egui::Event::PointerMoved(hover_pos)]);
+
+    let pill_rect = find_pill_rect(&shapes2);
+    let cursor_col = rgba(pal.audio_play_cursor);
+    let wave_top = pill_rect.top() - 4.0;
+    let wave_lim = pill_rect.bottom() + 60.0;
+    let mut hover_rect: Option<Rect> = None;
+    let mut hover_glyphs = 0usize;
+    for s in &shapes2 {
+        if let egui::epaint::Shape::Text(t) = s
+            && t.pos.y >= wave_top
+            && t.pos.y <= wave_lim
+            && t.fallback_color == cursor_col
+            && t.galley.text().len() == 1
+        {
+            let r = Rect::from_min_size(t.pos, t.galley.size());
+            hover_rect = Some(match hover_rect {
+                Some(prev) => prev.union(r),
+                None => r,
+            });
+            hover_glyphs += 1;
+        }
+    }
+    assert!(
+        hover_glyphs >= 7,
+        "expected hover H:MM:SS.CC glyph shapes, got {hover_glyphs}"
+    );
+    let hover_rect = hover_rect.expect("hover timestamp rect");
+    assert!(
+        !pill_rect.intersects(hover_rect),
+        "snap pill {pill_rect:?} and hover timestamp {hover_rect:?} must never overlap"
+    );
+}

@@ -8984,3 +8984,84 @@ fn w23_ui13_background_probe_does_not_block_ui_and_coalesces_generations() {
     assert!(!find_exists(&missing_file));
     assert!(!find_exists(&folder_entry));
 }
+
+#[test]
+fn w23_fix1_warm_recent_menu_build_skips_unrelated_mru_probe() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sub_file = dir.path().join("ep01.ass");
+    let vid_file = dir.path().join("ep01.mkv");
+    std::fs::write(&sub_file, b"[Script Info]\n").expect("write sub");
+    std::fs::write(&vid_file, b"video").expect("write vid");
+
+    let mut state = file_menu_state::FileMenuState::default();
+    let probe_calls = Arc::new(AtomicUsize::new(0));
+    let probe_calls_c = Arc::clone(&probe_calls);
+    state.set_recent_probe_hook_for_tests(Some(Arc::new(move |_| {
+        probe_calls_c.fetch_add(1, Ordering::SeqCst);
+    })));
+    state.record_recent(sub_file);
+    let initial = state.build_recent_entries();
+    assert_eq!(initial.len(), 1);
+    assert!(initial[0].exists);
+    assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+
+    // Mutate another MRU list without invalidating the file probe cache: building cached Recent
+    // subtitles must not re-scan unrelated MRU lists or wake the background worker.
+    probe_calls.store(0, Ordering::SeqCst);
+    state.recent_videos.push(vid_file);
+    let cached = state.build_recent_entries();
+    assert_eq!(cached.len(), 1);
+    assert!(cached[0].exists);
+    assert_eq!(
+        probe_calls.load(Ordering::SeqCst),
+        0,
+        "warm recent_files build must not probe unrelated uncached MRU lists"
+    );
+}
+
+#[test]
+fn w23_fix1_keyframes_snap_without_video_timecodes() {
+    let mut script = ScriptFile::new_default();
+    let events = script.ensure_events_section_mut();
+    events.insert_event(
+        0,
+        AssEvent::dialogue(AssTime::from_cs(0), AssTime::from_cs(50), "Active"),
+    );
+    let mut shell = AppShell::new(script);
+    let aud = DummyAudio(10_000);
+    shell.attach_audio(aud.duration_ms(), TimelineMarkerIndex::default());
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let kf_path = dir.path().join("scene_kf.txt");
+    // Frame 48 under the 24000/1001 CFR fallback used when no video/timecodes are loaded (~2002 ms).
+    std::fs::write(&kf_path, "# keyframe format v1\nfps 23.976\n48\n").expect("write kf");
+
+    let count = shell
+        .open_keyframes_from_path(&kf_path)
+        .expect("open keyframes without video");
+    assert_eq!(count, 1);
+    assert!(shell.loaded_timecodes.is_none());
+    assert_eq!(shell.audio_markers.keyframes_ms.len(), 1);
+    let kf_ms = shell.audio_markers.keyframes_ms[0];
+
+    shell.ensure_snap_index();
+    let res = shell.snap_index.snap_excluding(
+        kf_ms + 5,
+        25,
+        None,
+        &TimingControllerConfig::default(),
+        false,
+        Some(0),
+    );
+    assert_eq!(
+        res.source,
+        Some(timing_controller::SnapSource::Keyframe),
+        "audio + keyframes without video/timecodes must snap to rendered keyframe at {kf_ms} ms"
+    );
+    assert_eq!(res.snapped_ms, kf_ms);
+}
