@@ -2753,6 +2753,85 @@ bool ShouldAbortOnCacheMiss() noexcept {
     return g_abort_on_cache_miss;
 }
 
+static bool WavDataEndExceedsFile(AVFormatContext *Format) noexcept {
+    if (!Format || !Format->iformat || !Format->iformat->name ||
+        strcmp(Format->iformat->name, "wav") != 0 || !Format->pb)
+        return false;
+    AVIOContext *Pb = Format->pb;
+    if (!(Pb->seekable & AVIO_SEEKABLE_NORMAL))
+        return false;
+    const int64_t FileSize = avio_size(Pb);
+    if (FileSize <= 12)
+        return false;
+    const int64_t SavedPos = avio_tell(Pb);
+    const auto Restore = [&]() noexcept {
+        if (SavedPos >= 0)
+            avio_seek(Pb, SavedPos, SEEK_SET);
+    };
+    if (avio_seek(Pb, 0, SEEK_SET) < 0) {
+        Restore();
+        return false;
+    }
+    uint8_t Hdr[12]{};
+    if (avio_read(Pb, Hdr, 12) != 12) {
+        Restore();
+        return false;
+    }
+    if (memcmp(Hdr, "RIFF", 4) != 0 || memcmp(Hdr + 8, "WAVE", 4) != 0) {
+        Restore();
+        return false;
+    }
+    int64_t Pos = 12;
+    bool Truncated = false;
+    for (int Chunk = 0; Chunk < 64 && Pos + 8 <= FileSize; ++Chunk) {
+        uint8_t Ch[8]{};
+        if (avio_seek(Pb, Pos, SEEK_SET) < 0 || avio_read(Pb, Ch, 8) != 8)
+            break;
+        const uint32_t Size = static_cast<uint32_t>(Ch[4]) |
+                              (static_cast<uint32_t>(Ch[5]) << 8) |
+                              (static_cast<uint32_t>(Ch[6]) << 16) |
+                              (static_cast<uint32_t>(Ch[7]) << 24);
+        const int64_t PayloadStart = Pos + 8;
+        if (memcmp(Ch, "data", 4) == 0) {
+            if (Size > 0 && Size != 0xFFFFFFFFu) {
+                const int64_t DeclaredEnd = PayloadStart + static_cast<int64_t>(Size);
+                Truncated = DeclaredEnd > FileSize;
+            }
+            break;
+        }
+        const uint64_t Padded = (static_cast<uint64_t>(Size) + 1ull) & ~1ull;
+        if (Padded > static_cast<uint64_t>(FileSize - PayloadStart))
+            break;
+        Pos = PayloadStart + static_cast<int64_t>(Padded);
+    }
+    Restore();
+    return Truncated;
+}
+
+bool IsTruncatedContainerAtEof(AVFormatContext *Format, int Track, int64_t CurrentSample,
+                               int SampleRate, bool Seeked, bool LastPacketCorrupt) noexcept {
+    if (!Format || Seeked)
+        return false;
+    if (LastPacketCorrupt)
+        return true;
+    if (!Format->iformat || !Format->iformat->name)
+        return false;
+    if (strcmp(Format->iformat->name, "wav") == 0)
+        return WavDataEndExceedsFile(Format);
+    if (strcmp(Format->iformat->name, "flac") == 0 && Track >= 0 &&
+        static_cast<unsigned>(Track) < Format->nb_streams && SampleRate > 0) {
+        const AVStream *St = Format->streams[Track];
+        if (St && St->duration > 0 && St->time_base.num > 0 && St->time_base.den > 0) {
+            const int64_t ExpectedSamples =
+                av_rescale_q(St->duration, St->time_base, AVRational{1, SampleRate});
+            if (ExpectedSamples > SampleRate && CurrentSample >= 0 &&
+                CurrentSample + SampleRate < ExpectedSamples)
+                return true;
+        }
+    }
+    return false;
+}
+
 bool ShouldRetryReadPacket(const AVFormatContext *Format, int Rc, int64_t PrevPos,
                            int &ReadErrors) noexcept {
     if (Rc == AVERROR_EOF || !Format || !Format->pb || Format->pb->error ||
@@ -4283,7 +4362,7 @@ struct bs_stream_audio {
         decoder->GetAudioProperties(stream);
         if (stream.TimeBase.Num <= 0 || stream.TimeBase.Den <= 0)
             throw BestSourceException("invalid audio time base");
-        frame = decoder->GetNextFrame();
+        frame = NextFrameOrThrow();
         const AVFrame *f = frame;
         if (!f || f->sample_rate <= 0 || f->ch_layout.nb_channels <= 0)
             throw BestSourceException("audio stream has no usable first frame");
@@ -4462,8 +4541,11 @@ struct bs_stream_audio {
             if (ec != 0) {
                 char errbuf[AV_ERROR_MAX_STRING_SIZE]{};
                 av_strerror(ec, errbuf, sizeof(errbuf));
+                const char *prefix = (ec == AVERROR_INVALIDDATA)
+                                         ? "corrupt or truncated audio stream: "
+                                         : "audio decode I/O error: ";
                 throw BestSourceException(
-                    errbuf[0] ? std::string("audio decode I/O error: ") + errbuf
+                    errbuf[0] ? std::string(prefix) + errbuf
                               : std::string("audio decode failed"));
             }
         }

@@ -224,6 +224,7 @@ struct Loaded {
     expected_frames: u64,
     decoded_frames: u64,
     fully_decoded: bool,
+    decode_failed: bool,
     priority: Option<Arc<PriorityDecode>>,
 }
 
@@ -1048,6 +1049,20 @@ enum StreamingDecodeAttempt {
     Fallback,
 }
 
+fn join_distinct_errors(primary: &str, secondary: &str) -> String {
+    let primary = primary.trim();
+    let secondary = secondary.trim();
+    if primary.is_empty() {
+        secondary.to_owned()
+    } else if secondary.is_empty() || primary == secondary || primary.contains(secondary) {
+        primary.to_owned()
+    } else if secondary.contains(primary) {
+        secondary.to_owned()
+    } else {
+        format!("{primary}; {secondary}")
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn decode_streaming_or_fallback(
     path: &Path,
@@ -1089,7 +1104,10 @@ fn decode_streaming_or_fallback(
                 decode.ctx.request_repaint();
                 Ok(StreamingDecodeAttempt::Fallback)
             }
-            Err(e) => Err(format!("cannot inspect streams: {e}; {error}")),
+            Err(e) => Err(format!(
+                "cannot inspect streams: {}",
+                join_distinct_errors(&e.to_string(), &error.to_string())
+            )),
         },
     }
 }
@@ -2477,6 +2495,7 @@ impl NativeAudio {
             expected_frames,
             decoded_frames: initial_decoded_frames,
             fully_decoded: false,
+            decode_failed: false,
             priority,
         }) {
             old_loaded.pyramid_pub.defer_drop(old_loaded.ui_pyramid);
@@ -2645,6 +2664,26 @@ impl NativeAudio {
         }
         self.sync_fast_play_target();
         out.push(MediaEvent::Status("Audio decoded".to_owned()));
+    }
+
+    fn on_decode_error(&mut self, err: &str, out: &mut Vec<MediaEvent>) {
+        if let Some(loaded) = &mut self.loaded {
+            loaded.decode_failed = true;
+            loaded.priority = None;
+            let frontier = loaded
+                .decoded_frames
+                .max(loaded.cache.sequential_frontier());
+            if frontier > 0 && frontier < loaded.total_frames {
+                loaded.total_frames = frontier;
+            }
+            if let Some(pending) = &self.pending_play
+                && pending.start >= loaded.total_frames
+            {
+                self.pending_play = None;
+                self.active_play_end = 0;
+            }
+        }
+        out.push(MediaEvent::Error(format!("Audio: {err}")));
     }
 }
 
@@ -2988,7 +3027,7 @@ impl AudioProvider for NativeAudio {
                 Msg::NoAudio => out.push(MediaEvent::Status(
                     "This file has no audio track".to_owned(),
                 )),
-                Msg::Error(e) => out.push(MediaEvent::Error(format!("Audio: {e}"))),
+                Msg::Error(e) => self.on_decode_error(&e, out),
             }
         }
         if let Some(loaded) = &mut self.loaded
@@ -3265,11 +3304,13 @@ impl AudioProvider for NativeAudio {
         true
     }
     fn is_decoding(&self) -> bool {
-        self.loaded.as_ref().is_some_and(|l| !l.fully_decoded)
+        self.loaded
+            .as_ref()
+            .is_some_and(|l| !l.fully_decoded && !l.decode_failed)
     }
     fn decoding_progress(&self) -> Option<f32> {
         let l = self.loaded.as_ref()?;
-        if l.fully_decoded {
+        if l.fully_decoded || l.decode_failed {
             return None;
         }
         let decoded = l.decoded_frames.max(l.cache.sequential_frontier());
@@ -3425,7 +3466,7 @@ fn open_native_clip_reader_with_cancel_and_provider(
             .map(|bs| {
                 Box::new(BestSourceClipReader { audio: bs, pos: 0 }) as Box<dyn ClipFrameReader>
             })
-            .map_err(|bs_err| format!("{stream_err}; {bs_err}"))
+            .map_err(|bs_err| join_distinct_errors(&stream_err.to_string(), &bs_err.to_string()))
         }
     }
 }
@@ -3774,6 +3815,7 @@ mod tests {
                 expected_frames: total_frames,
                 decoded_frames: total_frames,
                 fully_decoded: true,
+                decode_failed: false,
                 priority: None,
             }),
             out: None,
@@ -4080,6 +4122,7 @@ mod tests {
                 expected_frames: TOTAL as u64,
                 decoded_frames: TOTAL as u64,
                 fully_decoded: true,
+                decode_failed: false,
                 priority: None,
             }),
             out: None,
@@ -4230,6 +4273,7 @@ mod tests {
                 expected_frames: u64::from(SR),
                 decoded_frames: u64::from(SR),
                 fully_decoded: true,
+                decode_failed: false,
                 priority: None,
             }),
             out: None,
@@ -4302,6 +4346,7 @@ mod tests {
                 expected_frames: u64::from(SR),
                 decoded_frames: 0,
                 fully_decoded: false,
+                decode_failed: false,
                 priority: None,
             }),
             out: None,
@@ -4679,6 +4724,7 @@ mod tests {
                 expected_frames: total,
                 decoded_frames: 0,
                 fully_decoded: false,
+                decode_failed: false,
                 priority: Some(Arc::clone(&priority)),
             }),
             out: None,
@@ -4879,6 +4925,7 @@ mod tests {
                     expected_frames: total,
                     decoded_frames: total,
                     fully_decoded: true,
+                    decode_failed: false,
                     priority: None,
                 }),
                 out: Some(output),
@@ -5181,6 +5228,7 @@ mod tests {
             expected_frames: total,
             decoded_frames: 0,
             fully_decoded: false,
+            decode_failed: false,
             priority: Some(Arc::clone(&priority)),
         };
 
@@ -5448,6 +5496,7 @@ mod tests {
                 expected_frames: total_frames,
                 decoded_frames: total_frames,
                 fully_decoded: true,
+                decode_failed: false,
                 priority: None,
             }),
             out,
@@ -6148,6 +6197,7 @@ mod tests {
                 expected_frames: (BLOCK_FRAMES * 4) as u64,
                 decoded_frames: 0,
                 fully_decoded: false,
+                decode_failed: false,
                 priority: None,
             }),
             out: None,
@@ -6867,6 +6917,7 @@ mod tests {
             expected_frames: total,
             decoded_frames: BLOCK_FRAMES as u64,
             fully_decoded: false,
+            decode_failed: false,
             priority: Some(priority),
         };
 
@@ -7107,7 +7158,7 @@ mod tests {
         wav.extend_from_slice(b"data");
         wav.extend_from_slice(&claimed_data_bytes.to_le_bytes());
         for i in 0..actual_frames {
-            let s = i16::try_from((i % 200) as isize - 100).unwrap_or(0);
+            let s = i16::try_from(i % 200).unwrap_or(0) - 100;
             wav.extend_from_slice(&s.to_le_bytes());
         }
         std::fs::write(path, &wav).expect("write test wav");
@@ -7344,14 +7395,10 @@ mod tests {
             "open error must not duplicate BestSource prefix: {error_msg:?}"
         );
 
-        let clip_err = match open_native_clip_reader_with_cancel(
-            &corrupt_path,
-            -1,
-            &AtomicBool::new(false),
-            None,
-        ) {
-            Ok(_) => panic!("corrupt WAV must fail open_native_clip_reader_with_cancel"),
-            Err(e) => e,
+        let Err(clip_err) =
+            open_native_clip_reader_with_cancel(&corrupt_path, -1, &AtomicBool::new(false), None)
+        else {
+            panic!("corrupt WAV must fail open_native_clip_reader_with_cancel");
         };
         assert!(
             clip_err.matches("BestSource error:").count() <= 1,
