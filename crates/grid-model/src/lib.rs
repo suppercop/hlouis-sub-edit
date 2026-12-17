@@ -2981,4 +2981,45 @@ mod tests {
         assert_eq!(filtered_remapped[0].start, 3);
         assert_eq!(filtered_remapped[0].end, 6);
     }
+
+    #[test]
+    fn w24_12_create_fold_from_selection_refuses_line_filter_hidden_rows() {
+        let mut script = ScriptFile::new_default();
+        let sec = script.ensure_events_section_mut();
+        for i in 0..5u32 {
+            let mut ev = AssEvent::dialogue(
+                ass_core::AssTime::from_cs(i * 100),
+                ass_core::AssTime::from_cs(i * 100 + 80),
+                if i == 2 {
+                    r"{\k30}Ka{\kf40}ra".to_owned()
+                } else {
+                    format!(r"{{\fad(0,200)}}Dial {i}")
+                },
+            );
+            if i == 2 {
+                ev.set_style("OP-Romaji".to_owned());
+            }
+            sec.push_event(ev);
+        }
+
+        let mut model = GridModel::new();
+        model.load_script(&script);
+        model.set_line_filter(LineFilter::Dialogue);
+        model.click(1);
+        model.shift_click(3);
+        assert_eq!(model.selected_indices(), vec![1, 3]);
+
+        assert!(
+            !model.create_fold_from_selection(),
+            "must refuse folding across row 2 hidden by LineFilter::Dialogue"
+        );
+        assert_eq!(model.folds(), []);
+
+        // Clear line filter: now 1..=3 is contiguous and folds cleanly.
+        model.set_line_filter(LineFilter::All);
+        model.click(1);
+        model.shift_click(3);
+        assert!(model.create_fold_from_selection());
+        assert_eq!(model.folds().len(), 1);
+    }
 }
