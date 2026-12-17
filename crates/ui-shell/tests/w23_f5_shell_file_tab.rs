@@ -112,7 +112,12 @@ fn file_new_07_recent_dedups_alias_case_and_uses_live_menu_shortcuts() {
     let canonical_target = sub_dir.join("Ep01.ass");
     fs::write(&canonical_target, "[Script Info]\nScriptType: v4.00+\n").expect("write");
 
-    let dotdot_alias = dir.path().join("Sub").join("..").join("sub").join("ep01.ASS");
+    let dotdot_alias = dir
+        .path()
+        .join("Sub")
+        .join("..")
+        .join("sub")
+        .join("ep01.ASS");
     let mut shell = AppShell::new(ScriptFile::new_default());
     shell.record_recent_file(canonical_target);
     shell.record_recent_file(dotdot_alias.clone());
@@ -289,7 +294,10 @@ fn file_new_08_and_09_fonts_reset_attachments_status_clear_and_localized_unsaved
 
     // 3. UnsavedChangesPrompt uses localized conjunction instead of hardcoded `" & "` in VI.
     shell.set_locale(Locale::Vi);
-    shell.doc.amend_text(0, "edit", "dirty main").expect("amend");
+    shell
+        .doc
+        .amend_text(0, "edit", "dirty main")
+        .expect("amend");
     shell.doc.flush_amend().expect("flush");
     shell.file_menu.second_sub_dirty = true;
     shell.file_menu.second_sub_dirty_label = Some("second_vi.ass".to_owned());
@@ -305,5 +313,38 @@ fn file_new_08_and_09_fonts_reset_attachments_status_clear_and_localized_unsaved
     assert!(
         combined.contains(" và ") && !combined.contains(" & "),
         "VI prompt must localize conjunction without ` & `: {combined:?}"
+    );
+}
+
+#[test]
+fn w23_live_qa_d23_closing_export_via_x_clears_stale_status_message() {
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable as _;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let (script, _) = make_single_line_script("Line");
+    let mut shell = AppShell::new(script);
+    shell.dialogs.open = Some(ActiveDialog::Export);
+    shell.export_dialog.status_message = Some("Stale error before X close".to_owned());
+
+    let shared = Rc::new(RefCell::new(shell));
+    let s_ui = Rc::clone(&shared);
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            s_ui.borrow_mut().show(ui, None, None, &ZeroClock);
+        });
+    harness.run_steps(3);
+    harness.get_by_label("Close window").click();
+    harness.run();
+
+    let s = shared.borrow();
+    assert_eq!(s.dialogs.open, None, "[X] click must close Export dialog");
+    assert!(
+        s.export_dialog.status_message.is_none(),
+        "closing Export via outer [X] must clear ExportDialogState.status_message, got {:?}",
+        s.export_dialog.status_message
     );
 }

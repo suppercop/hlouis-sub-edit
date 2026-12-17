@@ -7557,6 +7557,114 @@ mod tests {
     }
 
     #[test]
+    fn w23_live_qa_d09_crash_recovery_removes_duplicate_heading_and_elides_long_paths() {
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cat = Catalog::for_locale(Locale::Vi);
+        let cmds = CommandRegistry::new_default();
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+
+        let long_tail = "z".repeat(72);
+        let long_entry = format!(
+            "C:\\Users\\demo_owner\\AppData\\Local\\HLouisSub\\autosave\\very_long_episode_01_{long_tail}.AUTOSAVE.ass (2026-12-17 10:05, 128 lines)"
+        );
+        let short_entry = "short.autosave.ass (2026-12-17 10:00, 10 lines)".to_owned();
+
+        let mut host = DialogHostState::new();
+        host.open = Some(ActiveDialog::CrashRecovery);
+        host.recovery_files = vec![long_entry.clone(), short_entry.clone()];
+        let mut settings = AppSettings::default();
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(fonts);
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(500.0, 380.0),
+            )),
+            ..Default::default()
+        };
+
+        let mut rendered = Vec::<(String, egui::Rect, usize)>::new();
+        let mut out = ctx.run_ui(raw, |ui| {
+            ui.style_mut().interaction.tooltip_delay = 0.0;
+            ui.set_max_width(480.0);
+            let _ = show_active_dialog(ui, &mut host, &mut settings, &cmds, None, &pal, &cat);
+        });
+        fn visit_shapes(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect, usize)>) {
+            match shape {
+                egui::Shape::Text(ts) => {
+                    let rect = egui::Rect::from_min_size(ts.pos, ts.galley.size());
+                    out.push((ts.galley.text().to_owned(), rect, ts.galley.rows.len()));
+                }
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        visit_shapes(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for cs in &out.shapes {
+            visit_shapes(&cs.shape, &mut rendered);
+        }
+        out.textures_delta.clear();
+
+        let dup_heading = cat
+            .get("prompt-recovery-title")
+            .unwrap_or("Khôi phục sau sự cố");
+        assert!(
+            !rendered.iter().any(|(t, _, _)| t == dup_heading),
+            "CrashRecovery card body must not repeat outer modal title `{dup_heading}`: {rendered:?}"
+        );
+        assert!(
+            rendered.iter().any(|(t, _, _)| t == &short_entry),
+            "short recovery label must remain intact: {rendered:?}"
+        );
+
+        let long_row = rendered
+            .iter()
+            .find(|(t, _, _)| t.contains("very_long_episode_01") || t.contains("128 lines"))
+            .expect("long recovery row should render");
+        assert!(
+            long_row.0.chars().count() < long_entry.chars().count()
+                && (long_row.0.contains("...") || long_row.0.contains('\u{2026}')),
+            "long recovery path must be middle-elided cleanly: {:?}",
+            long_row.0
+        );
+        assert!(
+            long_row.2 <= 2,
+            "middle-elided recovery row should fit cleanly in 1-2 lines, got {} rows: {:?}",
+            long_row.2,
+            long_row.0
+        );
+
+        // Hovering over the middle-elided row must expose the full untruncated entry in tooltip.
+        let hover_pos = long_row.1.center();
+        let hover_raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(500.0, 380.0),
+            )),
+            events: vec![egui::Event::PointerMoved(hover_pos)],
+            ..Default::default()
+        };
+        let mut hover_rendered = Vec::new();
+        let mut hover_out = ctx.run_ui(hover_raw, |ui| {
+            ui.style_mut().interaction.tooltip_delay = 0.0;
+            ui.set_max_width(480.0);
+            let _ = show_active_dialog(ui, &mut host, &mut settings, &cmds, None, &pal, &cat);
+        });
+        for cs in &hover_out.shapes {
+            visit_shapes(&cs.shape, &mut hover_rendered);
+        }
+        hover_out.textures_delta.clear();
+        assert!(
+            hover_rendered.iter().any(|(t, _, _)| t == &long_entry),
+            "hovering elided CrashRecovery entry must display full path tooltip `{long_entry}`"
+        );
+    }
+
+    #[test]
     fn disabled_modal_underneath_does_not_steal_enter_or_escape() {
         use egui_kittest::Harness;
         use std::cell::RefCell;

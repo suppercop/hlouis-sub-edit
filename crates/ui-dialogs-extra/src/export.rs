@@ -5829,4 +5829,169 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{\\k50}ha{\\k50}lo{\\k5
             "success export status must not use error_fg_color"
         );
     }
+
+    #[test]
+    fn w23_live_qa_d03_d05_export_error_path_once_stl_limit_vi_and_vi_filter_button_padding() {
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cat_vi = Catalog::for_locale(Locale::Vi);
+
+        // 1. Failing Export write must NOT duplicate destination path in inline status message.
+        let ro_dest = dir.path().join("readonly_export.ass");
+        std::fs::write(&ro_dest, b"existing").expect("seed");
+        let mut perms = std::fs::metadata(&ro_dest).expect("meta").permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&ro_dest, perms).expect("set readonly");
+        let script = encoding_fixture("Line", false);
+        let mut ro_state = ExportDialogState {
+            headless_no_rfd: true,
+            ..ExportDialogState::default()
+        };
+        let act = complete_export_to_path(
+            &mut ro_state,
+            &script,
+            None,
+            &cat_vi,
+            &mut ExportFilterRunners::default(),
+            ro_dest.clone(),
+        );
+        let mut restore_perms = std::fs::metadata(&ro_dest).expect("meta").permissions();
+        restore_perms.set_readonly(false);
+        let _ = std::fs::set_permissions(&ro_dest, restore_perms);
+        assert_eq!(act, ExportDialogAction::None);
+        assert!(
+            ro_state.status_is_error(),
+            "write failure must set status_is_error"
+        );
+        let ro_msg = ro_state.status_message.as_deref().expect("error msg");
+        let dest_str = ro_dest.display().to_string();
+        assert_eq!(
+            ro_msg.matches(&dest_str).count(),
+            1,
+            "export write failure must mention path exactly ONCE, got: {ro_msg}"
+        );
+
+        // 2. EBU STL >65,535 cues in Locale::Vi must localize LimitExceeded (no raw English).
+        let mut huge_script = ScriptFile::new_default();
+        {
+            let events = huge_script.ensure_events_section_mut();
+            for i in 0..65_536_u32 {
+                events.push_event(AssEvent::dialogue(
+                    AssTime::from_cs(i * 10),
+                    AssTime::from_cs(i * 10 + 5),
+                    "Cue",
+                ));
+            }
+        }
+        let stl_dest = dir.path().join("too_many.stl");
+        let mut stl_state = ExportDialogState {
+            headless_no_rfd: true,
+            ..ExportDialogState::default()
+        };
+        let stl_act = complete_export_to_path(
+            &mut stl_state,
+            &huge_script,
+            None,
+            &cat_vi,
+            &mut ExportFilterRunners::default(),
+            stl_dest,
+        );
+        assert_eq!(stl_act, ExportDialogAction::None);
+        assert!(stl_state.status_is_error());
+        let stl_msg = stl_state.status_message.as_deref().expect("stl err msg");
+        assert!(
+            !stl_msg.contains("subtitle format limit exceeded")
+                && !stl_msg.contains("supports at most"),
+            "VI STL limit error leaked raw English: {stl_msg}"
+        );
+
+        // 3. VI `"Bỏ chọn tất cả"` button must have comfortable horizontal padding >= 12px.
+        let ui_state = Rc::new(RefCell::new((
+            ExportDialogState {
+                headless_no_rfd: true,
+                ..ExportDialogState::default()
+            },
+            Option::<f32>::None,
+        )));
+        let ui_ref = Rc::clone(&ui_state);
+        let cat_c = cat_vi.clone();
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+        let mut fonts_set = false;
+        let select_none_lbl = cat_vi
+            .get("dlg-export-select-none")
+            .unwrap_or("Bỏ chọn tất cả")
+            .to_owned();
+        let target_lbl = select_none_lbl.clone();
+        let script_ui = script.clone();
+        let mut h = Harness::builder()
+            .with_size(Vec2::new(640.0, 480.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !fonts_set {
+                    ui.ctx().set_fonts(fonts.clone());
+                    fonts_set = true;
+                }
+                let mut g = ui_ref.borrow_mut();
+                let _ = show_export_dialog_with_runners(
+                    ui,
+                    &mut g.0,
+                    &script_ui,
+                    None,
+                    &cat_c,
+                    ExportFilterRunners::default(),
+                );
+            });
+        h.run();
+        let btn_rect = h.get_by_label(&select_none_lbl).rect();
+        // Measure the exact laid-out text width via ctx.run_ui shapes.
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(
+            &ui_theme::FontConfig::default(),
+        ));
+        let mut probe_state = ExportDialogState {
+            headless_no_rfd: true,
+            ..ExportDialogState::default()
+        };
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(640.0, 480.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show_export_dialog_with_runners(
+                    ui,
+                    &mut probe_state,
+                    &script,
+                    None,
+                    &cat_vi,
+                    ExportFilterRunners::default(),
+                );
+            },
+        );
+        fn find_galley_width(shape: &Shape, needle: &str) -> Option<f32> {
+            match shape {
+                Shape::Text(ts) if ts.galley.text() == needle => Some(ts.galley.size().x),
+                Shape::Vec(v) => v.iter().find_map(|s| find_galley_width(s, needle)),
+                _ => None,
+            }
+        }
+        let text_w = out
+            .shapes
+            .iter()
+            .find_map(|cs| find_galley_width(&cs.shape, &target_lbl))
+            .expect("galley for Bỏ chọn tất cả");
+        out.textures_delta.clear();
+        assert!(
+            btn_rect.width() >= text_w + 12.0,
+            "VI `{select_none_lbl}` button ({:.1}px) too cramped for text ({text_w:.1}px)",
+            btn_rect.width()
+        );
+    }
 }

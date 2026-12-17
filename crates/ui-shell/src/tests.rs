@@ -8074,6 +8074,20 @@ fn w19_r23_cleanup_active_dialog_on_close_cleans_audio_eq_lossy_and_jump_to() {
 }
 
 #[test]
+fn w23_live_qa_d23_cleanup_active_dialog_on_close_clears_export_status() {
+    let mut shell = AppShell::new(ScriptFile::new_default());
+    let ctx = egui::Context::default();
+    shell.dialogs.open = Some(ActiveDialog::Export);
+    shell.export_dialog.status_message = Some("Previous stale export status".to_owned());
+    shell.cleanup_active_dialog_on_close_with_ctx(Some(&ctx));
+    assert!(
+        shell.export_dialog.status_message.is_none(),
+        "cleanup_active_dialog_on_close_with_ctx must clear ExportDialogState.status_message, got {:?}",
+        shell.export_dialog.status_message
+    );
+}
+
+#[test]
 fn w19_p2_glue_storage_style_update_error_uses_active_locale_catalog() {
     let mut shell = AppShell::new(ScriptFile::new_default());
     shell.set_locale(Locale::Vi);

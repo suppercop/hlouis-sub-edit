@@ -1825,4 +1825,60 @@ mod tests {
         assert!(ctrl.has_bom());
         assert!(!ctrl.has_unsaved_changes());
     }
+
+    #[test]
+    fn w23_live_qa_d29_open_path_rejects_binary_and_control_vtt_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let bin_vtt = dir.path().join("binary_cues.vtt");
+        std::fs::write(
+            &bin_vtt,
+            b"WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHello\x00\x01\x02\x03Binary\n",
+        )
+        .expect("write bin vtt");
+        let err_bin = match SecondSubController::open_path(&bin_vtt) {
+            Err(e) => e,
+            Ok(_) => panic!("binary .vtt must fail"),
+        };
+        assert!(
+            matches!(err_bin, SecondSubError::Format(_)),
+            "expected Format error for binary .vtt, got {err_bin:?}"
+        );
+
+        let invalid_utf8_vtt = dir.path().join("corrupt_bytes.vtt");
+        std::fs::write(
+            &invalid_utf8_vtt,
+            b"WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n\x07\x08\xFF\xFE\x80\x00\n",
+        )
+        .expect("write corrupt vtt");
+        let err_corrupt = match SecondSubController::open_path(&invalid_utf8_vtt) {
+            Err(e) => e,
+            Ok(_) => panic!("corrupt .vtt must fail"),
+        };
+        assert!(
+            matches!(err_corrupt, SecondSubError::Format(_)),
+            "expected Format error for corrupt .vtt, got {err_corrupt:?}"
+        );
+
+        // Valid UTF-16LE BOM .vtt opens cleanly and tracks BOM metadata via open_subtitle_bytes.
+        let wide_vtt = dir.path().join("utf16le.vtt");
+        let encoded = subtitle_formats::encode_text_strict(
+            "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nXin ch\u{00E0}o\n",
+            "UTF-16LE",
+            true,
+        )
+        .expect("encode utf16le vtt");
+        std::fs::write(&wide_vtt, encoded).expect("write wide vtt");
+        let opened = SecondSubController::open_path(&wide_vtt).expect("wide .vtt opens");
+        assert!(opened.has_bom());
+        assert!(
+            opened.encoding().eq_ignore_ascii_case("UTF-16LE"),
+            "open_subtitle_bytes must report UTF-16LE for UTF-16LE BOM .vtt, got {:?}",
+            opened.encoding()
+        );
+        assert_eq!(
+            opened.doc.script().events().next().expect("cue").text(),
+            "Xin chào"
+        );
+    }
 }

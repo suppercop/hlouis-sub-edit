@@ -1187,4 +1187,36 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn w23_live_qa_d08_display_name_strips_hash_before_second_suffix() {
+        assert_eq!(
+            display_name_from_stem_key("core02_sec.fedcba9876543210.second"),
+            "core02_sec.second"
+        );
+        assert_eq!(
+            display_name_from_stem_key("core02_sec.fedcba9876543210"),
+            "core02_sec"
+        );
+        assert_eq!(
+            display_name_from_stem_key("second_sub.second"),
+            "second_sub.second"
+        );
+
+        let dir = temp_policy_dir("live_qa_d08_second_display");
+        let snap =
+            dir.join("core02_sec.fedcba9876543210.second.AUTOSAVE.1700000000000-00000001.ass");
+        fs::write(&snap, b"[Script Info]\n").expect("write sec snap");
+
+        let groups = list_autosave_groups(&dir).expect("groups");
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].display_name, "core02_sec.second");
+        assert!(
+            !groups[0].display_name.contains("fedcba9876543210"),
+            "second autosave display name must strip 16-hex hash: {:?}",
+            groups[0].display_name
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
