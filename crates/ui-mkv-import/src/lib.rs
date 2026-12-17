@@ -818,6 +818,39 @@ pub fn show_mkv_import_window(
     action
 }
 
+#[inline]
+fn show_mkv_warning_banner(
+    ui: &mut Ui,
+    colors: &MkvHudColors,
+    ppp: f32,
+    message: &str,
+    strong: bool,
+) {
+    let warn_col = ui.visuals().warn_fg_color;
+    let border_col = Color32::from_rgba_unmultiplied(
+        warn_col.r(),
+        warn_col.g(),
+        warn_col.b(),
+        if colors.is_dark { 160 } else { 190 },
+    );
+    let blend_den = if colors.is_dark { 10 } else { 8 };
+    let fill_col = blend_color(colors.card_bg, warn_col, 1, blend_den);
+    let frame = egui::Frame::NONE
+        .fill(fill_col)
+        .stroke(Stroke::new(1.0 / ppp, border_col))
+        .corner_radius(CornerRadius::same(3))
+        .inner_margin(Margin::symmetric(8, 5));
+    let resp = frame.show(ui, |ui| {
+        ui.set_width(ui.available_width().max(1.0));
+        let mut text = egui::RichText::new(message).color(warn_col);
+        if strong {
+            text = text.strong();
+        }
+        ui.add(egui::Label::new(text).wrap());
+    });
+    paint_mkv_elevation_edges_ppp(ui.painter(), resp.response.rect, colors, 2, 3.0, ppp);
+}
+
 /// Renders the egui "Open subtitles from video (MKV)" dialog.
 #[allow(clippy::too_many_lines)]
 pub fn show_mkv_import_dialog(
@@ -1284,10 +1317,10 @@ pub fn show_mkv_import_dialog(
     }
 
     if let Some(ref grid_err) = live_grid_err {
-        let warn_text = state.grid_conflict_message(grid_err, catalog).to_owned();
-        ui.colored_label(ui.visuals().warn_fg_color, warn_text);
+        let warn_text = state.grid_conflict_message(grid_err, catalog);
+        show_mkv_warning_banner(ui, &colors, ppp, warn_text, true);
     } else if let Some(ref warn) = state.status_warning {
-        ui.colored_label(ui.visuals().warn_fg_color, warn);
+        show_mkv_warning_banner(ui, &colors, ppp, warn, false);
     }
     if !state.import_warnings.is_empty() {
         egui::ScrollArea::vertical()

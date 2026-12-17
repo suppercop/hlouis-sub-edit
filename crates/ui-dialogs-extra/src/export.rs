@@ -3375,6 +3375,11 @@ fn show_export_overwrite_modal(
     let title = catalog
         .get("dlg-export-overwrite-title")
         .unwrap_or("Replace export file?");
+    let close_label = catalog.get("btn-close").unwrap_or("Close");
+    let replace_lbl = catalog
+        .get("dlg-export-overwrite-replace")
+        .unwrap_or("Replace");
+    let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
     let mut message = String::new();
     if !catalog.format_into(
         "dlg-export-overwrite-body",
@@ -3383,31 +3388,36 @@ fn show_export_overwrite_modal(
     ) {
         message = format!("A file already exists at {path}. Replace it?");
     }
-    let modal = egui::Modal::new(egui::Id::unique("hlouis_export_overwrite_confirm")).show(
-        ui.ctx(),
+
+    let mut replace = false;
+    let mut cancel = false;
+    let (_, closed_x) = ui_theme::show_submodal_dialog_window(
+        ui,
+        ui.make_persistent_id("hlouis_export_overwrite_confirm"),
+        title,
+        close_label,
+        egui::Vec2::new(420.0, 150.0),
+        false,
         |ui| {
-            ui.set_max_width(420.0);
-            ui.heading(title);
-            ui.label(message);
-            ui.horizontal(|ui| {
-                let cancel = ui
-                    .button(catalog.get("btn-cancel").unwrap_or("Cancel"))
-                    .clicked();
-                let replace = ui
-                    .button(
-                        catalog
-                            .get("dlg-export-overwrite-replace")
-                            .unwrap_or("Replace"),
-                    )
-                    .clicked();
-                (cancel, replace)
-            })
-            .inner
+            ui.add(egui::Label::new(message).wrap());
+            ui.add_space(8.0);
+            let [replace_c, cancel_c] = ui_theme::dialog_footer_buttons(
+                ui,
+                [(replace_lbl, true, true), (cancel_lbl, true, false)],
+            );
+            if replace_c {
+                replace = true;
+            } else if cancel_c {
+                cancel = true;
+            } else if ui.is_enabled() {
+                cancel = ui_theme::modal::consume_dialog_key(ui, false, Key::Escape);
+            }
         },
     );
-    let (cancel, replace) = modal.inner;
-    if replace || cancel || modal.should_close() {
-        respond_to_export_overwrite(state, script, timecodes, catalog, runners, replace)
+
+    let accepted = replace && !cancel && !closed_x;
+    if accepted || cancel || closed_x {
+        respond_to_export_overwrite(state, script, timecodes, catalog, runners, accepted)
     } else {
         ExportDialogAction::None
     }
