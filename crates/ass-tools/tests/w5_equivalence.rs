@@ -286,7 +286,13 @@ fn w24_s3_split_by_karaoke_preserves_event_end_time_when_sum_is_shorter() {
     let evs0: Vec<(i64, i64, &str)> = s0
         .events()
         .take(2)
-        .map(|e| (i64::from(e.start().as_cs()), i64::from(e.end().as_cs()), e.text()))
+        .map(|e| {
+            (
+                i64::from(e.start().as_cs()),
+                i64::from(e.end().as_cs()),
+                e.text(),
+            )
+        })
         .collect();
     assert_eq!(
         evs0,
@@ -299,7 +305,13 @@ fn w24_s3_split_by_karaoke_preserves_event_end_time_when_sum_is_shorter() {
     let evs1: Vec<(i64, i64, &str)> = script
         .events()
         .skip(1)
-        .map(|e| (i64::from(e.start().as_cs()), i64::from(e.end().as_cs()), e.text()))
+        .map(|e| {
+            (
+                i64::from(e.start().as_cs()),
+                i64::from(e.end().as_cs()),
+                e.text(),
+            )
+        })
         .collect();
     assert_eq!(evs1, vec![(0, 20, "A"), (20, 50, "B"), (50, 200, "C")]);
 }
@@ -312,11 +324,7 @@ fn w24_n3_join_as_karaoke_does_not_duplicate_k_on_already_karaoke_lines() {
             AssTime::from_cs(200),
             r"{\k40}Xin {\k60}chào",
         ),
-        AssEvent::dialogue(
-            AssTime::from_cs(250),
-            AssTime::from_cs(350),
-            r"{\kf50}bạn",
-        ),
+        AssEvent::dialogue(AssTime::from_cs(250), AssTime::from_cs(350), r"{\kf50}bạn"),
     ]);
     let sel: BTreeSet<usize> = [0, 1].into_iter().collect();
     let cmd = join_lines(&script, &sel, &JoinMode::AsKaraoke).expect("join");

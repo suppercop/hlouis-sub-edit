@@ -176,19 +176,31 @@ fn w24_n1_sequential_bold_italic_underline_strikeout_preserves_text_and_tags() {
         &[],
     );
     assert_eq!(r1.text, r"{\b1}First gap line{\b0}");
-    assert_eq!(&r1.text[r1.selection.start..r1.selection.end], "First gap line");
+    assert_eq!(
+        &r1.text[r1.selection.start..r1.selection.end],
+        "First gap line"
+    );
 
     let r2 = toggle_italic(&r1.text, r1.selection, "Default", &[]);
     assert_eq!(r2.text, r"{\b1\i1}First gap line{\b0\i0}");
-    assert_eq!(&r2.text[r2.selection.start..r2.selection.end], "First gap line");
+    assert_eq!(
+        &r2.text[r2.selection.start..r2.selection.end],
+        "First gap line"
+    );
 
     let r3 = toggle_underline(&r2.text, r2.selection, "Default", &[]);
     assert_eq!(r3.text, r"{\b1\i1\u1}First gap line{\b0\i0\u0}");
-    assert_eq!(&r3.text[r3.selection.start..r3.selection.end], "First gap line");
+    assert_eq!(
+        &r3.text[r3.selection.start..r3.selection.end],
+        "First gap line"
+    );
 
     let r4 = toggle_strikeout(&r3.text, r3.selection, "Default", &[]);
     assert_eq!(r4.text, r"{\b1\i1\u1\s1}First gap line{\b0\i0\u0\s0}");
-    assert_eq!(&r4.text[r4.selection.start..r4.selection.end], "First gap line");
+    assert_eq!(
+        &r4.text[r4.selection.start..r4.selection.end],
+        "First gap line"
+    );
 
     // Extradata + Vietnamese UTF-8 full sequence.
     let uni = "{=1}Tiếng Việt";

@@ -1,5 +1,7 @@
 use ass_core::{AssEvent, AssTime, ScriptFile};
-use hlouis_tools::{CleanOptions, clean_whitespace, clean_whitespace_in_scope, preview_clean_in_scope};
+use hlouis_tools::{
+    CleanOptions, clean_whitespace, clean_whitespace_in_scope, preview_clean_in_scope,
+};
 use std::collections::BTreeSet;
 
 #[test]
@@ -54,13 +56,14 @@ fn w24_h3_clean_whitespace_in_scope_respects_visible_rows() {
     };
 
     let preview = preview_clean_in_scope(&script, &BTreeSet::new(), opts, Some(&visible));
-    assert_eq!(preview.affected_lines, 2);
-    assert_eq!(preview.samples.len(), 2);
-    assert!(preview.samples.iter().all(|s| s.line_index != 1));
+    assert_eq!(preview.changed_count, 2);
+    assert_eq!(preview.diffs.len(), 2);
+    assert!(preview.diffs.iter().all(|s| s.line_index != 1));
 
     let mut filtered_script = script.clone();
-    let report = clean_whitespace_in_scope(&filtered_script, &BTreeSet::new(), opts, Some(&visible));
-    assert_eq!(report.changed_lines, 2);
+    let report =
+        clean_whitespace_in_scope(&filtered_script, &BTreeSet::new(), opts, Some(&visible));
+    assert_eq!(report.changed_count, 2);
     report.command.apply(&mut filtered_script).expect("apply");
     let texts: Vec<&str> = filtered_script.events().map(AssEvent::text).collect();
     assert_eq!(texts, ["Row0", "  Hidden1  ", "Row2"]);
@@ -74,8 +77,11 @@ fn w24_h3_clean_whitespace_in_scope_respects_visible_rows() {
     };
     let selected: BTreeSet<usize> = [0, 1].into_iter().collect();
     let rep_sel = clean_whitespace_in_scope(&sel_only_script, &selected, sel_opts, Some(&visible));
-    assert_eq!(rep_sel.changed_lines, 1);
-    rep_sel.command.apply(&mut sel_only_script).expect("apply sel");
+    assert_eq!(rep_sel.changed_count, 1);
+    rep_sel
+        .command
+        .apply(&mut sel_only_script)
+        .expect("apply sel");
     let sel_texts: Vec<&str> = sel_only_script.events().map(AssEvent::text).collect();
     assert_eq!(sel_texts, ["Row0", "  Hidden1  ", "  Row2  "]);
 }

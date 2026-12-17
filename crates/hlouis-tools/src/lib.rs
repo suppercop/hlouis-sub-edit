@@ -1207,6 +1207,7 @@ fn for_each_cleaned_event(
     script: &ScriptFile,
     selected: &BTreeSet<usize>,
     opts: CleanOptions,
+    visible_rows: Option<&[usize]>,
     mut on_change: impl FnMut(usize, &str, &str),
 ) {
     let Some(ev_sec) = script.events_section() else {
@@ -1229,7 +1230,27 @@ fn for_each_cleaned_event(
     };
 
     if opts.selected_only {
-        for &idx in selected {
+        if let Some(vis) = visible_rows {
+            let is_sorted = vis.windows(2).all(|w| w[0] < w[1]);
+            for &idx in selected {
+                let in_scope = if is_sorted {
+                    vis.binary_search(&idx).is_ok()
+                } else {
+                    vis.contains(&idx)
+                };
+                if in_scope && let Some(ev) = ev_sec.get_event(idx) {
+                    visit(idx, ev);
+                }
+            }
+        } else {
+            for &idx in selected {
+                if let Some(ev) = ev_sec.get_event(idx) {
+                    visit(idx, ev);
+                }
+            }
+        }
+    } else if let Some(vis) = visible_rows {
+        for &idx in vis {
             if let Some(ev) = ev_sec.get_event(idx) {
                 visit(idx, ev);
             }
@@ -1258,25 +1279,47 @@ pub fn preview_clean(
     selected: &BTreeSet<usize>,
     opts: CleanOptions,
 ) -> CleanPreview {
+    preview_clean_in_scope(script, selected, opts, None)
+}
+
+/// Filter-aware variant of [`preview_clean`].
+///
+/// When `visible_rows` is `Some(vis)`, restricts scanning to rows in `vis` (intersected with
+/// `selected` when `opts.selected_only` is set) so hidden filtered-out rows are never previewed
+/// or mutated.
+#[must_use]
+pub fn preview_clean_in_scope(
+    script: &ScriptFile,
+    selected: &BTreeSet<usize>,
+    opts: CleanOptions,
+    visible_rows: Option<&[usize]>,
+) -> CleanPreview {
     let ev_total = script
         .events_section()
         .map_or(0, ass_core::EventsSection::event_count);
+    let scope_total = visible_rows.map_or(ev_total, <[usize]>::len);
     let cap = if opts.selected_only {
         selected.len()
     } else {
-        ev_total.min(256)
+        scope_total.min(256)
     };
     let mut diffs = Vec::with_capacity(cap);
-    for_each_cleaned_event(script, selected, opts, |idx, before, after| {
-        if !opts.selected_only && diffs.len() == 256 && ev_total > 2048 {
-            diffs.reserve(ev_total / 10);
-        }
-        diffs.push(CleanDiff {
-            line_index: idx,
-            before: before.to_owned(),
-            after: after.to_owned(),
-        });
-    });
+    for_each_cleaned_event(
+        script,
+        selected,
+        opts,
+        visible_rows,
+        |idx, before, after| {
+            if !opts.selected_only && diffs.len() == 256 && scope_total > 2048 {
+                diffs.reserve(scope_total / 10);
+            }
+            diffs.push(CleanDiff {
+                line_index: idx,
+                before: before.to_owned(),
+                after: after.to_owned(),
+            });
+        },
+    );
     let changed_count = diffs.len();
     CleanPreview {
         changed_count,
@@ -1292,25 +1335,46 @@ pub fn clean_whitespace(
     selected: &BTreeSet<usize>,
     opts: CleanOptions,
 ) -> CleanReport {
+    clean_whitespace_in_scope(script, selected, opts, None)
+}
+
+/// Filter-aware variant of [`clean_whitespace`].
+///
+/// When `visible_rows` is `Some(vis)`, only rows in `vis` (intersected with `selected` when
+/// `opts.selected_only` is set) are cleaned so hidden filtered-out rows remain untouched.
+#[must_use]
+pub fn clean_whitespace_in_scope(
+    script: &ScriptFile,
+    selected: &BTreeSet<usize>,
+    opts: CleanOptions,
+    visible_rows: Option<&[usize]>,
+) -> CleanReport {
     let ev_total = script
         .events_section()
         .map_or(0, ass_core::EventsSection::event_count);
+    let scope_total = visible_rows.map_or(ev_total, <[usize]>::len);
     let cap = if opts.selected_only {
         selected.len()
     } else {
-        ev_total.min(256)
+        scope_total.min(256)
     };
     let mut cmds = Vec::with_capacity(cap);
-    for_each_cleaned_event(script, selected, opts, |idx, before, after| {
-        if !opts.selected_only && cmds.len() == 256 && ev_total > 2048 {
-            cmds.reserve(ev_total / 10);
-        }
-        cmds.push(EditCommand::ModifyEventText {
-            index: idx,
-            before: before.to_owned(),
-            after: after.to_owned(),
-        });
-    });
+    for_each_cleaned_event(
+        script,
+        selected,
+        opts,
+        visible_rows,
+        |idx, before, after| {
+            if !opts.selected_only && cmds.len() == 256 && scope_total > 2048 {
+                cmds.reserve(scope_total / 10);
+            }
+            cmds.push(EditCommand::ModifyEventText {
+                index: idx,
+                before: before.to_owned(),
+                after: after.to_owned(),
+            });
+        },
+    );
     let changed_count = cmds.len();
     CleanReport {
         command: EditCommand::Batch(cmds),

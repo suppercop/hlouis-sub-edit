@@ -161,7 +161,8 @@ fn w24_2_paste_over_filtered_respects_visible_rows_and_does_not_overwrite_hidden
         ..PasteOverMask::default()
     };
 
-    let cmd = paste_over_filtered(&script, &[0], clip, mask, Some(&visible)).expect("paste filtered");
+    let cmd =
+        paste_over_filtered(&script, &[0], clip, mask, Some(&visible)).expect("paste filtered");
     let mut filtered_script = script.clone();
     cmd.apply(&mut filtered_script).expect("apply filtered");
     let texts: Vec<&str> = filtered_script.events().map(AssEvent::text).collect();
@@ -169,7 +170,8 @@ fn w24_2_paste_over_filtered_respects_visible_rows_and_does_not_overwrite_hidden
 
     // Starting near the end of visible rows stops at visible end without hitting hidden3 or overflowing.
     let clip3 = "Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,X0\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,X1\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,X2";
-    let cmd_end = paste_over_filtered(&script, &[2], clip3, mask, Some(&visible)).expect("paste end");
+    let cmd_end =
+        paste_over_filtered(&script, &[2], clip3, mask, Some(&visible)).expect("paste end");
     let mut tail_script = script.clone();
     cmd_end.apply(&mut tail_script).expect("apply tail");
     let tail_texts: Vec<&str> = tail_script.events().map(AssEvent::text).collect();
@@ -177,7 +179,8 @@ fn w24_2_paste_over_filtered_respects_visible_rows_and_does_not_overwrite_hidden
 
     // Backward compatibility: `None` behaves identically to `paste_over`.
     let compat_a = paste_over(&script, &[0], clip, mask).expect("paste_over");
-    let compat_b = paste_over_filtered(&script, &[0], clip, mask, None).expect("paste_over_filtered None");
+    let compat_b =
+        paste_over_filtered(&script, &[0], clip, mask, None).expect("paste_over_filtered None");
     assert_eq!(compat_a, compat_b);
     let _ = BTreeSet::<usize>::new();
 }
