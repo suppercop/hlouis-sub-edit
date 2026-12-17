@@ -7209,12 +7209,24 @@ mod tests {
         .expect(label);
         let events = drive_native_audio_to_completion(&mut audio);
         assert!(
-            !events.iter().any(|e| matches!(e, MediaEvent::Error(_))),
+            !events.iter().any(|e| matches!(
+                e,
+                MediaEvent::Error(msg) if !msg.starts_with("Audio output unavailable")
+            )),
             "{label}: valid file must not emit MediaEvent::Error: {events:?}"
         );
         assert!(
-            audio.loaded.as_ref().is_some_and(|l| l.fully_decoded),
-            "{label}: valid file must complete fully_decoded"
+            events
+                .iter()
+                .any(|e| matches!(e, MediaEvent::Status(s) if s == "Audio decoded")),
+            "{label}: valid file must emit Status(\"Audio decoded\"): {events:?}"
+        );
+        assert!(
+            audio
+                .loaded
+                .as_ref()
+                .is_some_and(|l| l.fully_decoded && !l.decode_failed),
+            "{label}: valid file must complete fully_decoded without decode_failed"
         );
         assert!(!audio.is_decoding(), "{label}: must finish decoding");
     }
@@ -7324,7 +7336,10 @@ mod tests {
             let events = drive_native_audio_to_completion(&mut audio);
 
             assert!(
-                events.iter().any(|e| matches!(e, MediaEvent::Error(_))),
+                events.iter().any(|e| matches!(
+                    e,
+                    MediaEvent::Error(msg) if !msg.starts_with("Audio output unavailable")
+                )),
                 "{name}: truncated WAV must emit MediaEvent::Error instead of silent Done: {events:?}"
             );
             assert!(
