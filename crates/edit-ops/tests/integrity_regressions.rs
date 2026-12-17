@@ -3,7 +3,7 @@ use edit_ops::visual::{
     Point2, ScriptCoords, VisualEditOp, apply_visual_op_into, evaluate_visual_state,
     parse_visual_tags, upsert_tag_replacing_into,
 };
-use edit_ops::{copy_lines, parse_clipboard_lines};
+use edit_ops::{PasteOverMask, copy_lines, parse_clipboard_lines, paste_over, paste_over_filtered};
 
 #[test]
 fn visual_tag_edits_preserve_aegisub_extradata_prefix_and_replace_fr_shorthand() {
@@ -138,4 +138,49 @@ fn clipboard_copy_sanitizes_commas_and_newlines_in_csv_fields() {
     assert_eq!(parsed[0].margin_v(), 30);
     assert_eq!(parsed[0].effect(), "EffXY");
     assert_eq!(parsed[0].text(), r"Line 1\NLine 2\NLine 3");
+}
+
+#[test]
+fn w24_2_paste_over_filtered_respects_visible_rows_and_does_not_overwrite_hidden_rows() {
+    use std::collections::BTreeSet;
+
+    let mut script = ScriptFile::new_default();
+    let sec = script.ensure_events_section_mut();
+    for text in ["row0", "hidden1", "row2", "hidden3", "row4"] {
+        sec.push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(100),
+            text,
+        ));
+    }
+
+    let visible = [0usize, 2, 4];
+    let clip = "Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,CLIP_A\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,CLIP_B";
+    let mask = PasteOverMask {
+        text: true,
+        ..PasteOverMask::default()
+    };
+
+    let cmd =
+        paste_over_filtered(&script, &[0], clip, mask, Some(&visible)).expect("paste filtered");
+    let mut filtered_script = script.clone();
+    cmd.apply(&mut filtered_script).expect("apply filtered");
+    let texts: Vec<&str> = filtered_script.events().map(AssEvent::text).collect();
+    assert_eq!(texts, ["CLIP_A", "hidden1", "CLIP_B", "hidden3", "row4"]);
+
+    // Starting near the end of visible rows stops at visible end without hitting hidden3 or overflowing.
+    let clip3 = "Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,X0\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,X1\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,X2";
+    let cmd_end =
+        paste_over_filtered(&script, &[2], clip3, mask, Some(&visible)).expect("paste end");
+    let mut tail_script = script.clone();
+    cmd_end.apply(&mut tail_script).expect("apply tail");
+    let tail_texts: Vec<&str> = tail_script.events().map(AssEvent::text).collect();
+    assert_eq!(tail_texts, ["row0", "hidden1", "X0", "hidden3", "X1"]);
+
+    // Backward compatibility: `None` behaves identically to `paste_over`.
+    let compat_a = paste_over(&script, &[0], clip, mask).expect("paste_over");
+    let compat_b =
+        paste_over_filtered(&script, &[0], clip, mask, None).expect("paste_over_filtered None");
+    assert_eq!(compat_a, compat_b);
+    let _ = BTreeSet::<usize>::new();
 }

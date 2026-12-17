@@ -401,53 +401,59 @@ fn render_action_bar(
     );
 
     let mut action = SecondSubPanelAction::None;
-    ui.horizontal(|ui| {
-        if action_button(ui, copy_galley, has_match, copy_tip, palette) {
-            action = SecondSubPanelAction::CopyText;
-        }
-        if action_button(ui, use_second_galley, has_match, use_second_tip, palette) {
-            action = SecondSubPanelAction::UseSecondTiming;
-        }
-        if editable {
-            let use_main_galley = if has_match {
-                Arc::clone(&chrome.use_main_enabled)
-            } else {
-                Arc::clone(&chrome.use_main_disabled)
-            };
-            if action_button(ui, use_main_galley, has_match, use_main_tip, palette) {
-                action = SecondSubPanelAction::UseMainTiming;
+    let bar_w = ui.available_width().max(1.0);
+    ui.allocate_ui_with_layout(
+        egui::Vec2::new(bar_w, 0.0),
+        egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
+        |ui| {
+            ui.spacing_mut().item_spacing = egui::Vec2::new(4.0, 4.0);
+            if action_button(ui, copy_galley, has_match, copy_tip, palette) {
+                action = SecondSubPanelAction::CopyText;
             }
-            ui.separator();
-            let target_main_galley = if edit_target == EditTarget::Main {
-                Arc::clone(&chrome.target_main_active)
-            } else {
-                Arc::clone(&chrome.target_main_inactive)
-            };
-            if target_switch_button(
-                ui,
-                target_main_galley,
-                edit_target == EditTarget::Main,
-                target_main_tip,
-                palette,
-            ) {
-                action = SecondSubPanelAction::SetEditTarget(EditTarget::Main);
+            if action_button(ui, use_second_galley, has_match, use_second_tip, palette) {
+                action = SecondSubPanelAction::UseSecondTiming;
             }
-            let target_second_galley = if edit_target == EditTarget::Second {
-                Arc::clone(&chrome.target_second_active)
-            } else {
-                Arc::clone(&chrome.target_second_inactive)
-            };
-            if target_switch_button(
-                ui,
-                target_second_galley,
-                edit_target == EditTarget::Second,
-                target_second_tip,
-                palette,
-            ) {
-                action = SecondSubPanelAction::SetEditTarget(EditTarget::Second);
+            if editable {
+                let use_main_galley = if has_match {
+                    Arc::clone(&chrome.use_main_enabled)
+                } else {
+                    Arc::clone(&chrome.use_main_disabled)
+                };
+                if action_button(ui, use_main_galley, has_match, use_main_tip, palette) {
+                    action = SecondSubPanelAction::UseMainTiming;
+                }
+                ui.add_space(2.0);
+                let target_main_galley = if edit_target == EditTarget::Main {
+                    Arc::clone(&chrome.target_main_active)
+                } else {
+                    Arc::clone(&chrome.target_main_inactive)
+                };
+                if target_switch_button(
+                    ui,
+                    target_main_galley,
+                    edit_target == EditTarget::Main,
+                    target_main_tip,
+                    palette,
+                ) {
+                    action = SecondSubPanelAction::SetEditTarget(EditTarget::Main);
+                }
+                let target_second_galley = if edit_target == EditTarget::Second {
+                    Arc::clone(&chrome.target_second_active)
+                } else {
+                    Arc::clone(&chrome.target_second_inactive)
+                };
+                if target_switch_button(
+                    ui,
+                    target_second_galley,
+                    edit_target == EditTarget::Second,
+                    target_second_tip,
+                    palette,
+                ) {
+                    action = SecondSubPanelAction::SetEditTarget(EditTarget::Second);
+                }
             }
-        }
-    });
+        },
+    );
     action
 }
 

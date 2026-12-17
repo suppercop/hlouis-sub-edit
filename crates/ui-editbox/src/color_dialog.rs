@@ -16,8 +16,8 @@ use std::fmt::Write as _;
 use theme::Palette;
 use ui_theme::rgba;
 
-/// Fixed logical dimensions of the floating `Select Color` dialog (`556 x 385 px`).
-pub const COLOR_DIALOG_SIZE: Vec2 = Vec2::new(556.0, 385.0);
+/// Fixed logical dimensions of the floating `Select Color` dialog (`568 x 385 px`).
+pub const COLOR_DIALOG_SIZE: Vec2 = Vec2::new(568.0, 385.0);
 
 const SPECTRUM_2D_SIZE: usize = 210;
 const BAR_1D_HEIGHT: usize = 210;
@@ -1091,6 +1091,7 @@ impl ColorDialogState {
         let mut help_req = false;
         let mut color_changed = false;
         let mut eyedropper_toggled = false;
+        let mut hex_enter_applied = false;
 
         let title = catalog
             .get("editbox-color-dlg-title")
@@ -1352,7 +1353,7 @@ impl ColorDialogState {
 
                         // ── Right Column: RGB color, HSL/HSV color, Eyedropper + 32 Swatches ──
                         ui.vertical(|ui| {
-                            let right_w = 262.0;
+                            let right_w = 272.0;
                             ui.set_width(right_w);
                             ui.set_max_width(right_w);
 
@@ -1467,12 +1468,22 @@ impl ColorDialogState {
                                                 } else {
                                                     self.focus_mask &= !FOCUS_ASS;
                                                 }
-                                                if resp.changed()
+                                                let submitted_enter = resp.lost_focus()
+                                                    && ui.input(|i| i.key_pressed(Key::Enter));
+                                                if (resp.changed() || submitted_enter)
                                                     && let Some(parsed) =
                                                         parse_ass_bgr_input(&self.ass_buf)
                                                 {
-                                                    self.set_from_rgb_u8(parsed, self.focus_mask);
+                                                    let mask = if submitted_enter {
+                                                        0
+                                                    } else {
+                                                        self.focus_mask
+                                                    };
+                                                    self.set_from_rgb_u8(parsed, mask);
                                                     color_changed = true;
+                                                }
+                                                if submitted_enter {
+                                                    hex_enter_applied = true;
                                                 }
                                                 if resp.lost_focus() {
                                                     format_ass_bgr_into(
@@ -1512,12 +1523,22 @@ impl ColorDialogState {
                                                 } else {
                                                     self.focus_mask &= !FOCUS_HTML;
                                                 }
-                                                if resp.changed()
+                                                let submitted_enter = resp.lost_focus()
+                                                    && ui.input(|i| i.key_pressed(Key::Enter));
+                                                if (resp.changed() || submitted_enter)
                                                     && let Some(parsed) =
                                                         parse_html_rgb_input(&self.html_buf)
                                                 {
-                                                    self.set_from_rgb_u8(parsed, self.focus_mask);
+                                                    let mask = if submitted_enter {
+                                                        0
+                                                    } else {
+                                                        self.focus_mask
+                                                    };
+                                                    self.set_from_rgb_u8(parsed, mask);
                                                     color_changed = true;
+                                                }
+                                                if submitted_enter {
+                                                    hex_enter_applied = true;
                                                 }
                                                 if resp.lost_focus() {
                                                     format_html_rgb_into(
@@ -1806,8 +1827,10 @@ impl ColorDialogState {
                                 // 2x16 32-slot Palette grid (zero extra allocation loop)
                                 let cell_w = 10.0;
                                 let cell_h = 19.0;
+                                let grid_w = cell_w * 16.0;
+                                let item_gap = ui.spacing().item_spacing.x;
                                 let pal_spacer =
-                                    (right_w - 32.0 - 6.0 - 38.0 - 6.0 - cell_w * 16.0).max(0.0);
+                                    (ui.available_width() - grid_w - item_gap).max(0.0);
                                 if pal_spacer > 0.0 {
                                     ui.add_space(pal_spacer);
                                 }
@@ -1937,7 +1960,7 @@ impl ColorDialogState {
             let (esc, ent) = ctx.input(|i| (i.key_pressed(Key::Escape), i.key_pressed(Key::Enter)));
             if esc {
                 cancel_req = true;
-            } else if ent && !cancel_req {
+            } else if ent && !cancel_req && !hex_enter_applied {
                 accept_ok = true;
             }
         }

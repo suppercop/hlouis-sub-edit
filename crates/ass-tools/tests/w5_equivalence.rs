@@ -264,3 +264,95 @@ fn select_and_find_replace_swar_ascii_icase_match_regex_across_chunk_boundaries(
         assert_eq!(fr_swar, fr_regex, "fr cmd mismatch for {needle:?}");
     }
 }
+
+#[test]
+fn w24_s3_split_by_karaoke_preserves_event_end_time_when_sum_is_shorter() {
+    let mut script = make_script_from_events(vec![
+        AssEvent::dialogue(
+            AssTime::from_cs(400),
+            AssTime::from_cs(650),
+            r"{\k20}Xin {\k30}chào",
+        ),
+        AssEvent::dialogue(
+            AssTime::from_cs(0),
+            AssTime::from_cs(200),
+            r"{\kf20}A{\ko30}B{\K10}C",
+        ),
+    ]);
+
+    let cmd0 = split_line(&script, 0, SplitMode::ByKaraoke).expect("split 0");
+    let mut s0 = script.clone();
+    cmd0.apply(&mut s0).expect("apply 0");
+    let evs0: Vec<(i64, i64, &str)> = s0
+        .events()
+        .take(2)
+        .map(|e| {
+            (
+                i64::from(e.start().as_cs()),
+                i64::from(e.end().as_cs()),
+                e.text(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        evs0,
+        vec![(400, 420, "Xin "), (420, 650, "chào")],
+        "S3: final split syllable must preserve original event end time (650cs) instead of truncating to 450cs"
+    );
+
+    let cmd1 = split_line(&script, 1, SplitMode::ByKaraoke).expect("split 1");
+    cmd1.apply(&mut script).expect("apply 1");
+    let evs1: Vec<(i64, i64, &str)> = script
+        .events()
+        .skip(1)
+        .map(|e| {
+            (
+                i64::from(e.start().as_cs()),
+                i64::from(e.end().as_cs()),
+                e.text(),
+            )
+        })
+        .collect();
+    assert_eq!(evs1, vec![(0, 20, "A"), (20, 50, "B"), (50, 200, "C")]);
+}
+
+#[test]
+fn w24_n3_join_as_karaoke_does_not_duplicate_k_on_already_karaoke_lines() {
+    let script = make_script_from_events(vec![
+        AssEvent::dialogue(
+            AssTime::from_cs(100),
+            AssTime::from_cs(200),
+            r"{\k40}Xin {\k60}chào",
+        ),
+        AssEvent::dialogue(AssTime::from_cs(250), AssTime::from_cs(350), r"{\kf50}bạn"),
+    ]);
+    let sel: BTreeSet<usize> = [0, 1].into_iter().collect();
+    let cmd = join_lines(&script, &sel, &JoinMode::AsKaraoke).expect("join");
+    let mut joined = script.clone();
+    cmd.apply(&mut joined).expect("apply");
+    let ev = joined.events().next().expect("ev");
+    assert_eq!(ev.start(), AssTime::from_cs(100));
+    assert_eq!(ev.end(), AssTime::from_cs(350));
+    assert_eq!(
+        ev.text(),
+        r"{\k40}Xin {\k60}chào{\k50}{\kf50}bạn",
+        "N3: must preserve existing karaoke syllables and insert only gap \\k50 without prepending duplicate \\k100"
+    );
+
+    // Mixed karaoke + plain + \K + \ko + extradata prefix `{=1}`.
+    let mixed = make_script_from_events(vec![
+        AssEvent::dialogue(
+            AssTime::from_cs(0),
+            AssTime::from_cs(100),
+            r"{=1}{\K30}Alpha{\ko20}Beta",
+        ),
+        AssEvent::dialogue(AssTime::from_cs(100), AssTime::from_cs(200), "Plain"),
+    ]);
+    let cmd_m = join_lines(&mixed, &sel, &JoinMode::AsKaraoke).expect("join mixed");
+    let mut joined_m = mixed.clone();
+    cmd_m.apply(&mut joined_m).expect("apply mixed");
+    assert_eq!(
+        joined_m.events().next().expect("mixed ev").text(),
+        r"{=1}{\K30}Alpha{\ko20}Beta{\k100}Plain"
+    );
+}

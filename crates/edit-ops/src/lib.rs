@@ -1052,6 +1052,24 @@ pub fn paste_over(
     clipboard: &str,
     mask: PasteOverMask,
 ) -> Result<EditCommand, EditOpsError> {
+    paste_over_filtered(script, target_indices, clipboard, mask, None)
+}
+
+/// Filter-aware variant of [`paste_over`].
+///
+/// When `visible_rows` is `Some(vis)` and a single row is selected (`targets.len() == 1`) while
+/// `clipboard` contains multiple lines, broadcasts only across consecutive *visible* rows starting
+/// at `targets[0]` inside `vis` instead of overwriting hidden filtered-out rows.
+///
+/// # Errors
+/// Returns [`EditOpsError::MissingEventsSection`] if `[Events]` is absent.
+pub fn paste_over_filtered(
+    script: &ScriptFile,
+    target_indices: &[usize],
+    clipboard: &str,
+    mask: PasteOverMask,
+    visible_rows: Option<&[usize]>,
+) -> Result<EditCommand, EditOpsError> {
     let sec = script
         .events_section()
         .ok_or(EditOpsError::MissingEventsSection)?;
@@ -1069,8 +1087,19 @@ pub fn paste_over(
     }
     if targets.len() == 1 && sources.len() > 1 {
         let start = targets[0];
-        let end = (start + sources.len()).min(count);
-        targets = (start..end).collect();
+        if let Some(vis) = visible_rows {
+            if let Some(pos) = vis.iter().position(|&idx| idx == start) {
+                let end_pos = (pos + sources.len()).min(vis.len());
+                targets = vis[pos..end_pos]
+                    .iter()
+                    .copied()
+                    .filter(|&idx| idx < count)
+                    .collect();
+            }
+        } else {
+            let end = (start + sources.len()).min(count);
+            targets = (start..end).collect();
+        }
     }
     let pair_count = targets.len().min(sources.len());
     let mut cmds = Vec::with_capacity(pair_count);

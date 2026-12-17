@@ -15,8 +15,11 @@
 //!   - `AtTime(time)`: splits a line at `time` (when `start < time < end`) into `start..time` and `time..end` with the same text.
 
 use crate::karaoke::{KaraokeSyllable, parse_karaoke_syllables};
-use crate::{ToolsError, skip_override_block_tracking_drawing};
-use ass_core::{AssEvent, AssTime, EditCommand, EventEntry, KaraokeKind, ScriptFile};
+use crate::{ToolsError, scan_override_block_fast, skip_override_block_tracking_drawing};
+use ass_core::{
+    AssEvent, AssTime, EditCommand, EventEntry, KaraokeKind, RawOverrideItem, ScriptFile,
+    parse_karaoke_tag,
+};
 use std::collections::BTreeSet;
 
 /// Strategy for [`join_lines`].
@@ -77,6 +80,59 @@ fn push_k_tag(out: &mut String, mut cs: u32) {
     buf[3 + dlen] = b'}';
     if let Ok(s) = std::str::from_utf8(&buf[..4 + dlen]) {
         out.push_str(s);
+    }
+}
+
+#[inline]
+fn has_duration_karaoke_tag(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            let start = i + 1;
+            let mut found = false;
+            let (next, _) = scan_override_block_fast(text, start, |item| {
+                if let RawOverrideItem::Tag { name, raw_args } = item
+                    && let Some((kind, _)) = parse_karaoke_tag(name, raw_args)
+                    && kind != KaraokeKind::Kt
+                {
+                    found = true;
+                }
+            });
+            if found {
+                return true;
+            }
+            i = next;
+        } else {
+            let rest = &text[i + 1..];
+            match rest.find('{') {
+                Some(rel) => i = i + 1 + rel,
+                None => break,
+            }
+        }
+    }
+    false
+}
+
+#[inline]
+fn push_karaoke_event(out: &mut String, prev_end: &mut AssTime, ev: &AssEvent) {
+    if ev.start() > *prev_end {
+        let gap = ev.start().as_cs().saturating_sub(prev_end.as_cs());
+        if gap > 0 {
+            push_k_tag(out, gap);
+        }
+        *prev_end = ev.start();
+    }
+    let t = ev.text();
+    let plen = ass_core::extradata::event_extradata_prefix_len(t);
+    let body = &t[plen..];
+    if !has_duration_karaoke_tag(body) {
+        let dur = ev.end().as_cs().saturating_sub(prev_end.as_cs());
+        push_k_tag(out, dur);
+    }
+    out.push_str(body);
+    if ev.end() > *prev_end {
+        *prev_end = ev.end();
     }
 }
 
@@ -184,27 +240,10 @@ pub fn join_lines(
             let mut out = String::with_capacity(total_text_len + selected.len() * 10);
             out.push_str(first_prefix);
             let mut prev_end = min_start;
-            let push_ev = |out: &mut String, prev_end: &mut AssTime, ev: &AssEvent| {
-                if ev.start() > *prev_end {
-                    let gap = ev.start().as_cs().saturating_sub(prev_end.as_cs());
-                    if gap > 0 {
-                        push_k_tag(out, gap);
-                    }
-                    *prev_end = ev.start();
-                }
-                let dur = ev.end().as_cs().saturating_sub(prev_end.as_cs());
-                push_k_tag(out, dur);
-                let t = ev.text();
-                let plen = ass_core::extradata::event_extradata_prefix_len(t);
-                out.push_str(&t[plen..]);
-                if ev.end() > *prev_end {
-                    *prev_end = ev.end();
-                }
-            };
             if already_sorted {
-                push_ev(&mut out, &mut prev_end, first);
+                push_karaoke_event(&mut out, &mut prev_end, first);
                 for (_, ev) in &deleted {
-                    push_ev(&mut out, &mut prev_end, ev);
+                    push_karaoke_event(&mut out, &mut prev_end, ev);
                 }
             } else {
                 let mut ordered: Vec<(usize, &AssEvent)> = Vec::with_capacity(selected.len());
@@ -214,7 +253,7 @@ pub fn join_lines(
                 }
                 ordered.sort_by_key(|&(idx, ev)| (ev.start(), ev.end(), idx));
                 for (_, ev) in ordered {
-                    push_ev(&mut out, &mut prev_end, ev);
+                    push_karaoke_event(&mut out, &mut prev_end, ev);
                 }
             }
             out
@@ -580,6 +619,14 @@ fn split_by_karaoke(ev: &AssEvent) -> Vec<(AssTime, AssTime, String)> {
     }
     if out.len() < 2 {
         return Vec::new();
+    }
+    let has_kt = items.iter().any(|it| it.0 == Some(KaraokeKind::Kt));
+    if !has_kt
+        && let Some(last) = out.last_mut()
+        && last.1 < ev.end()
+        && ev.end() >= last.0
+    {
+        last.1 = ev.end();
     }
     out
 }

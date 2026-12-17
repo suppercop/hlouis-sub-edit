@@ -286,6 +286,26 @@ pub fn effective_biu_flags_at(
     [state.bold, state.italic, state.underline, state.strikeout]
 }
 
+/// Effective ASS colour slices `[primary, secondary, outline, back]` at `byte_pos`
+/// without cloning styles or allocating heap `String`s.
+#[must_use]
+pub fn effective_colour_slices_at<'a>(
+    text: &'a str,
+    style_name: &str,
+    styles: &'a [AssStyle],
+    byte_pos: usize,
+) -> [&'a str; 4] {
+    let state = borrowed_state_at(text, style_name, byte_pos, |name| {
+        styles.iter().find(|s| s.name().eq_ignore_ascii_case(name))
+    });
+    [
+        state.primary_color,
+        state.secondary_color,
+        state.outline_color,
+        state.back_color,
+    ]
+}
+
 fn borrowed_state_at<'a>(
     text: &'a str,
     active_style_name: &str,

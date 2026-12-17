@@ -118,3 +118,32 @@ fn ass_07_r_and_r_style_clear_drawing_mode_for_spellcheck() {
     assert_eq!(changes.len(), 1, "expected hoà tone change after \\r");
     assert_eq!(changes[0].converted, "hòa");
 }
+
+#[test]
+fn w24_e8_single_vietnamese_alphabet_letters_not_flagged() {
+    let checker = SpellChecker::with_bundled();
+    let letters_composed = "ă â đ ê ô ơ ư Ă Â Đ Ê Ô Ơ Ư";
+    let letters_decomposed = "a\u{0306} a\u{0302} đ e\u{0302} o\u{0302} o\u{031B} u\u{031B} \
+         A\u{0306} A\u{0302} Đ E\u{0302} O\u{0302} O\u{031B} U\u{031B}";
+
+    for lang in [SpellLanguage::Vi, SpellLanguage::Auto] {
+        let composed_errs = checker.check_line(letters_composed, &lang, 5);
+        assert!(
+            composed_errs.is_empty(),
+            "E8 ({lang:?}): standalone Vietnamese NFC letters should not be flagged: {composed_errs:?}"
+        );
+        let decomposed_errs = checker.check_line(letters_decomposed, &lang, 5);
+        assert!(
+            decomposed_errs.is_empty(),
+            "E8 ({lang:?}): standalone Vietnamese NFD letters should not be flagged: {decomposed_errs:?}"
+        );
+
+        let mixed = checker.check_line("ă xkcdq", &lang, 5);
+        assert_eq!(
+            mixed.len(),
+            1,
+            "real typo must still be flagged in {lang:?}"
+        );
+        assert_eq!(mixed[0].word, "xkcdq");
+    }
+}
