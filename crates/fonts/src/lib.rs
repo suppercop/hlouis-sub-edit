@@ -1132,6 +1132,7 @@ fn apply_override_tag<'a>(
             *active_family = &current_style.family;
             *active_weight = current_style.weight;
             *active_italic = current_style.italic;
+            *drawing_level = 0;
             if depth == 0 {
                 extra_specs.clear();
             }
@@ -1725,6 +1726,56 @@ Dialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,{\\rndStyle}Beta
                 .any(|u| u.spec.family == "ResetSans" && u.glyphs.contains(&'B')),
             "\\rndStyle starting with `ndS` must resolve style `ndStyle`: {used:?}"
         );
+    }
+
+    #[test]
+    fn ass_07_r_and_r_style_reset_drawing_mode_for_following_text() {
+        let raw = "\
+[Script Info]
+ScriptType: v4.00+
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,48,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,10,10,20,1
+Style: Sign,Noto Sans,60,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,-1,1,0,0,100,100,0,0,1,2,1,2,10,10,20,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\p1}m 0 0 l 10 10{\\r}Hello
+Dialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,{\\p1}m 0 0 l 10 10{\\rSign}World
+Dialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,{\\p1\\r}Plain{\\r\\p1}DrawOnly
+Dialogue: 0,0:00:04.00,0:00:05.00,Default,,0,0,0,,{\\p1\\rnd10}m 0 0 l 10 10
+Dialogue: 0,0:00:05.00,0:00:06.00,Default,,0,0,0,,{\\p1\\t(0,500,\\r)}m 0 0 l 10 10
+";
+        let script = parse_ass(raw).value;
+        let (used, warnings) = collect_used_fonts_with_warnings(&script);
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+
+        let arial = FontSpec::new("Arial", WEIGHT_NORMAL, false);
+        let sign = FontSpec::new("Noto Sans", WEIGHT_BOLD, true);
+        let arial_usage = used
+            .iter()
+            .find(|u| u.spec == arial)
+            .expect("Arial text after {\\r} must be collected");
+        assert_eq!(
+            arial_usage.glyphs,
+            BTreeSet::from(['H', 'P', 'a', 'e', 'i', 'l', 'n', 'o']),
+            "expected only Hello + Plain glyphs for Arial: {:?}",
+            arial_usage.glyphs
+        );
+        assert_eq!(arial_usage.lines, BTreeSet::from([0, 2]));
+
+        let sign_usage = used
+            .iter()
+            .find(|u| u.spec == sign)
+            .expect("Noto Sans text after {\\rSign} must be collected");
+        assert_eq!(
+            sign_usage.glyphs,
+            BTreeSet::from(['W', 'd', 'l', 'o', 'r']),
+            "expected World glyphs for Sign: {:?}",
+            sign_usage.glyphs
+        );
+        assert_eq!(sign_usage.lines, BTreeSet::from([1]));
     }
 }
 

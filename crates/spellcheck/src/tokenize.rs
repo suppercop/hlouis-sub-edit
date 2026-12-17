@@ -211,9 +211,43 @@ pub fn extract_words(ass_text: &str) -> Vec<WordToken<'_>> {
     tokens
 }
 
+#[inline]
+fn is_vsfiltermod_rnd_bytes(tag: &[u8]) -> bool {
+    if tag.len() < 3 || (tag[1] | 0x20) != b'n' || (tag[2] | 0x20) != b'd' {
+        return false;
+    }
+    let mut idx = 3usize;
+    if idx < tag.len() && matches!(tag[idx] | 0x20, b'x' | b'y' | b'z' | b's') {
+        idx += 1;
+    }
+    let rest = tag[idx..].trim_ascii();
+    if rest.is_empty() {
+        return true;
+    }
+    let mut j = usize::from(rest[0] == b'+' || rest[0] == b'-');
+    if j >= rest.len() {
+        return false;
+    }
+    let mut saw_digit = false;
+    let mut saw_dot = false;
+    while j < rest.len() {
+        match rest[j] {
+            b'0'..=b'9' => saw_digit = true,
+            b'.' if !saw_dot => saw_dot = true,
+            _ => return false,
+        }
+        j += 1;
+    }
+    saw_digit
+}
+
 fn update_drawing_level(block: &str, level: &mut u32) {
     let bytes = block.as_bytes();
-    if find_byte(bytes, b'p').is_none() {
+    if *level == 0 {
+        if find_byte(bytes, b'p').is_none() {
+            return;
+        }
+    } else if find_byte2(bytes, b'p', b'r').is_none() {
         return;
     }
     let mut i = 0usize;
@@ -230,31 +264,49 @@ fn update_drawing_level(block: &str, level: &mut u32) {
             i += 1;
             continue;
         }
-        // `\p` inside `\t(...)` does not toggle top-level drawing mode per libass.
-        if paren_depth == 0 && b == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'p' {
-            let next = bytes.get(i + 2).copied();
-            // Skip other `\p*` tags such as `\pos`, `\pbo`, `\pax`, etc.
-            if !next.is_some_and(|c| c.is_ascii_alphabetic()) {
-                let mut k = i + 2;
-                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
-                    k += 1;
+        // `\p` and `\r` inside `\t(...)` do not affect top-level drawing mode per libass.
+        if paren_depth == 0 && b == b'\\' && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'p' => {
+                    let next = bytes.get(i + 2).copied();
+                    // Skip other `\p*` tags such as `\pos`, `\pbo`, `\pax`, etc.
+                    if !next.is_some_and(|c| c.is_ascii_alphabetic()) {
+                        let mut k = i + 2;
+                        while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                            k += 1;
+                        }
+                        if k < bytes.len() && bytes[k] == b'-' {
+                            *level = 0;
+                            i = k + 1;
+                            continue;
+                        }
+                        let mut val: u32 = 0;
+                        while k < bytes.len() && bytes[k].is_ascii_digit() {
+                            val = val
+                                .saturating_mul(10)
+                                .saturating_add(u32::from(bytes[k] - b'0'));
+                            k += 1;
+                        }
+                        // Bare `\p` (no digits) resets drawing level to 0 per ASS spec.
+                        *level = val;
+                        i = k;
+                        continue;
+                    }
                 }
-                if k < bytes.len() && bytes[k] == b'-' {
-                    *level = 0;
-                    i = k + 1;
+                b'r' => {
+                    // Consume the whole `\r<style>` tag up to the next `\` so parentheses inside a
+                    // style name never perturb `\t(...)` paren tracking.
+                    let mut k = i + 2;
+                    while k < bytes.len() && bytes[k] != b'\\' {
+                        k += 1;
+                    }
+                    if !is_vsfiltermod_rnd_bytes(&bytes[i + 1..k]) {
+                        *level = 0;
+                    }
+                    i = k;
                     continue;
                 }
-                let mut val: u32 = 0;
-                while k < bytes.len() && bytes[k].is_ascii_digit() {
-                    val = val
-                        .saturating_mul(10)
-                        .saturating_add(u32::from(bytes[k] - b'0'));
-                    k += 1;
-                }
-                // Bare `\p` (no digits) resets drawing level to 0 per ASS spec.
-                *level = val;
-                i = k;
-                continue;
+                _ => {}
             }
         }
         i += 1;

@@ -658,6 +658,19 @@ fn emit_tti_block(
     out.extend_from_slice(&tti);
 }
 
+const MAX_STL_SUBTITLES: usize = u16::MAX as usize;
+const MAX_STL_TTI_BLOCKS: usize = 99_999;
+
+#[inline]
+fn ensure_tti_capacity(total_tti: usize) -> Result<(), SubtitleFormatError> {
+    if total_tti >= MAX_STL_TTI_BLOCKS {
+        return Err(SubtitleFormatError::LimitExceeded(format!(
+            "EBU STL supports at most {MAX_STL_TTI_BLOCKS} TTI blocks"
+        )));
+    }
+    Ok(())
+}
+
 #[allow(clippy::cast_possible_truncation)]
 pub(crate) fn write_ebu_stl_inner(
     script: &ScriptFile,
@@ -674,6 +687,12 @@ pub(crate) fn write_ebu_stl_inner(
     let fps_int: u64 = if is_25 { 25 } else { 30 };
 
     let cues = recombine_dialogues(script);
+    if cues.len() > MAX_STL_SUBTITLES {
+        return Err(SubtitleFormatError::LimitExceeded(format!(
+            "EBU STL supports at most {MAX_STL_SUBTITLES} subtitles (got {})",
+            cues.len()
+        )));
+    }
 
     let mut out = Vec::with_capacity(GSI_LEN + cues.len().max(1) * TTI_LEN);
     out.resize(GSI_LEN, b' ');
@@ -685,7 +704,11 @@ pub(crate) fn write_ebu_stl_inner(
 
     for ev in cues.iter() {
         total_subs += 1;
-        let sn = u16::try_from(total_subs).unwrap_or(u16::MAX);
+        let sn = u16::try_from(total_subs).map_err(|_| {
+            SubtitleFormatError::LimitExceeded(format!(
+                "EBU STL supports at most {MAX_STL_SUBTITLES} subtitles (got {total_subs})"
+            ))
+        })?;
         let tci = time_to_smpte_parts(ev.start, fps_int);
         let tco = time_to_smpte_parts(ev.end, fps_int);
 
@@ -693,6 +716,7 @@ pub(crate) fn write_ebu_stl_inner(
         encode_ass_text_to_stl(&stripped, &mut encoded, allow_lossy)?;
 
         if encoded.is_empty() {
+            ensure_tti_capacity(total_tti)?;
             emit_tti_block(&mut out, sn, 0xFF, tci, tco, opts.justification, &[]);
             total_tti += 1;
             continue;
@@ -717,6 +741,7 @@ pub(crate) fn write_ebu_stl_inner(
                     ))
                 })?
                 };
+            ensure_tti_capacity(total_tti)?;
             emit_tti_block(&mut out, sn, ebn, tci, tco, opts.justification, slice);
             total_tti += 1;
             chunk_idx += 1;
@@ -733,11 +758,11 @@ pub(crate) fn write_ebu_stl_inner(
     write_ascii_field(&mut gsi[14..16], "00");
 
     let mut num_buf = String::with_capacity(8);
-    let _ = write!(&mut num_buf, "{:05}", total_tti.min(99_999));
+    let _ = write!(&mut num_buf, "{total_tti:05}");
     write_ascii_field(&mut gsi[238..243], &num_buf);
 
     num_buf.clear();
-    let _ = write!(&mut num_buf, "{:05}", total_subs.min(99_999));
+    let _ = write!(&mut num_buf, "{total_subs:05}");
     write_ascii_field(&mut gsi[243..248], &num_buf);
 
     write_ascii_field(&mut gsi[248..251], "001");

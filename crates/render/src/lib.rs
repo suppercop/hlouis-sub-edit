@@ -81,6 +81,8 @@ mod ffi {
     ) {
     }
 
+    const EVENT_SEG_CHUNK: usize = 32;
+
     pub(crate) struct RawAssContext {
         library: NonNull<ASS_Library>,
         renderer: Option<NonNull<ASS_Renderer>>,
@@ -98,7 +100,10 @@ mod ffi {
         #[cfg(test)]
         pub(super) embedded_fonts_clear_count: u64,
         sorted_events: Vec<(i64, i64, usize)>,
-        prefix_max_end: Vec<i64>,
+        seg_max_end: Vec<i64>,
+        seg_leaves: usize,
+        cache_lo_ms: i64,
+        cache_hi_ms: i64,
         active_events: Vec<usize>,
         scratch_active: Vec<usize>,
     }
@@ -173,7 +178,10 @@ mod ffi {
                 #[cfg(test)]
                 embedded_fonts_clear_count: 0,
                 sorted_events: Vec::new(),
-                prefix_max_end: Vec::new(),
+                seg_max_end: Vec::new(),
+                seg_leaves: 0,
+                cache_lo_ms: 1,
+                cache_hi_ms: 0,
                 active_events: Vec::new(),
                 scratch_active: Vec::new(),
             })
@@ -290,7 +298,10 @@ mod ffi {
                 unsafe { ass_free_track(old_track.as_ptr()) };
             }
             self.sorted_events.clear();
-            self.prefix_max_end.clear();
+            self.seg_max_end.clear();
+            self.seg_leaves = 0;
+            self.cache_lo_ms = 1;
+            self.cache_hi_ms = 0;
             self.active_events.clear();
             self.scratch_active.clear();
             if let Some(renderer) = self.renderer.take() {
@@ -447,7 +458,10 @@ mod ffi {
 
         fn index_track_events(&mut self) {
             self.sorted_events.clear();
-            self.prefix_max_end.clear();
+            self.seg_max_end.clear();
+            self.seg_leaves = 0;
+            self.cache_lo_ms = 1;
+            self.cache_hi_ms = 0;
             self.active_events.clear();
             self.scratch_active.clear();
             let Some(track) = self.track else {
@@ -466,7 +480,6 @@ mod ffi {
                 return;
             }
             self.sorted_events.reserve(n_events);
-            self.prefix_max_end.reserve(n_events);
             // Pre-reserve both active/scratch sets on track load so steady-state and transition
             // `images(time_ms)` frames never allocate on typical scripts (`alloc_invariants`).
             let prealloc = n_events.min(64);
@@ -482,40 +495,101 @@ mod ffi {
                     ev.ReadOrder = c_int::try_from(idx).unwrap_or(c_int::MAX);
                 }
             }
+            if self.sorted_events.is_empty() {
+                return;
+            }
             self.sorted_events
                 .sort_unstable_by_key(|&(start, _, idx)| (start, idx));
-            let mut max_end = i64::MIN;
+            let num_chunks = self.sorted_events.len().div_ceil(EVENT_SEG_CHUNK);
+            let seg_leaves = num_chunks.next_power_of_two();
+            self.seg_leaves = seg_leaves;
+            self.seg_max_end.resize(seg_leaves * 2, i64::MIN);
             for (rank, &(_, end_ms, idx)) in self.sorted_events.iter().enumerate() {
                 // SAFETY: `idx < n_events` was validated above and indices are unique.
                 let ev: &mut ASS_Event = unsafe { &mut *events_ptr.add(idx) };
                 ev.ReadOrder = c_int::try_from(rank).unwrap_or(c_int::MAX);
-                max_end = max_end.max(end_ms);
-                self.prefix_max_end.push(max_end);
+                let leaf = seg_leaves + (rank / EVENT_SEG_CHUNK);
+                self.seg_max_end[leaf] = self.seg_max_end[leaf].max(end_ms);
+            }
+            for node in (1..seg_leaves).rev() {
+                self.seg_max_end[node] =
+                    self.seg_max_end[node * 2].max(self.seg_max_end[node * 2 + 1]);
+            }
+        }
+
+        fn collect_active_in_chunks(&mut self, hi: usize, now_ms: i64, min_active_end: &mut i64) {
+            if self.seg_leaves <= 1 {
+                for &(_, end_ms, idx) in &self.sorted_events[..hi] {
+                    if end_ms > now_ms {
+                        self.scratch_active.push(idx);
+                        *min_active_end = (*min_active_end).min(end_ms);
+                    }
+                }
+                return;
+            }
+            let last_chunk = (hi - 1) / EVENT_SEG_CHUNK;
+            let seg_leaves = self.seg_leaves;
+            let mut stack = [(0usize, 0usize, 0usize); 64];
+            stack[0] = (1, 0, seg_leaves);
+            let mut sp = 1usize;
+            while sp > 0 {
+                sp -= 1;
+                let (node, c_lo, c_hi) = stack[sp];
+                if c_lo > last_chunk || self.seg_max_end[node] <= now_ms {
+                    continue;
+                }
+                if node >= seg_leaves {
+                    let chunk = node - seg_leaves;
+                    let ev_lo = chunk * EVENT_SEG_CHUNK;
+                    let ev_hi = ((chunk + 1) * EVENT_SEG_CHUNK).min(hi);
+                    for &(_, end_ms, idx) in &self.sorted_events[ev_lo..ev_hi] {
+                        if end_ms > now_ms {
+                            self.scratch_active.push(idx);
+                            *min_active_end = (*min_active_end).min(end_ms);
+                        }
+                    }
+                } else {
+                    let mid = c_lo + (c_hi - c_lo) / 2;
+                    if mid <= last_chunk
+                        && self.seg_max_end[node * 2 + 1] > now_ms
+                        && sp < stack.len()
+                    {
+                        stack[sp] = (node * 2 + 1, mid, c_hi);
+                        sp += 1;
+                    }
+                    if self.seg_max_end[node * 2] > now_ms && sp < stack.len() {
+                        stack[sp] = (node * 2, c_lo, mid);
+                        sp += 1;
+                    }
+                }
             }
         }
 
         fn prepare_active_collisions(&mut self, now_ms: i64) {
             let Some(track) = self.track else {
                 self.active_events.clear();
+                self.cache_lo_ms = 1;
+                self.cache_hi_ms = 0;
                 return;
             };
+            if now_ms >= self.cache_lo_ms && now_ms < self.cache_hi_ms {
+                return;
+            }
             if self.sorted_events.is_empty() {
                 self.active_events.clear();
+                self.cache_lo_ms = i64::MIN;
+                self.cache_hi_ms = i64::MAX;
                 return;
             }
             let hi = self.sorted_events.partition_point(|&(s, _, _)| s <= now_ms);
+            let next_start = self.sorted_events.get(hi).map_or(i64::MAX, |e| e.0);
             self.scratch_active.clear();
-            let mut i = hi;
-            while i > 0 {
-                i -= 1;
-                if self.prefix_max_end[i] <= now_ms {
-                    break;
-                }
-                let (_, end_ms, idx) = self.sorted_events[i];
-                if end_ms > now_ms {
-                    self.scratch_active.push(idx);
-                }
+            let mut min_active_end = i64::MAX;
+            if hi > 0 {
+                self.collect_active_in_chunks(hi, now_ms, &mut min_active_end);
             }
+            self.cache_lo_ms = now_ms;
+            self.cache_hi_ms = next_start.min(min_active_end);
             self.scratch_active.sort_unstable();
             if self.scratch_active == self.active_events {
                 return;
@@ -3288,5 +3362,127 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             .expect("load script without fonts");
         assert_eq!(renderer.ctx.embedded_fonts_clear_count, 2);
         assert!(renderer.ctx.embedded_fonts_sig.is_none());
+    }
+
+    #[test]
+    fn ass_02_long_sign_interval_lookup_avoids_linear_scan_on_20k_script() {
+        use std::fmt::Write as _;
+        use std::time::{Duration, Instant};
+
+        fn build_80k_script(early_long_sign: bool) -> String {
+            let mut out = String::with_capacity(80_000 * 64 + 512);
+            out.push_str(
+                "[Script Info]\nScriptType: v4.00+\nPlayResX: 640\nPlayResY: 360\n\n\
+                 [V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, \
+                 OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, \
+                 Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, \
+                 MarginV, Encoding\n\
+                 Style: Default,Arial,36,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,\
+                 100,100,0,0,1,1,0,2,10,10,10,1\n\n\
+                 [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, \
+                 Effect, Text\n",
+            );
+            let sign = if early_long_sign {
+                "Dialogue: 0,0:00:00.00,0:15:00.00,Default,,0,0,0,,\n"
+            } else {
+                // Starts right at the query window so `no_sign` renders the same 2 active events
+                // per frame without placing an overlapping event at rank 0.
+                "Dialogue: 0,0:13:00.00,0:15:00.00,Default,,0,0,0,,\n"
+            };
+            out.push_str(sign);
+            for i in 1..=80_000u32 {
+                let s_cs = i;
+                let e_cs = i + 1;
+                let _ = writeln!(
+                    out,
+                    "Dialogue: 0,{}:{:02}:{:02}.{:02},{}:{:02}:{:02}.{:02},Default,,0,0,0,,",
+                    s_cs / 360_000,
+                    (s_cs / 6_000) % 60,
+                    (s_cs / 100) % 60,
+                    s_cs % 100,
+                    e_cs / 360_000,
+                    (e_cs / 6_000) % 60,
+                    (e_cs / 100) % 60,
+                    e_cs % 100,
+                );
+            }
+            out
+        }
+
+        let measure_queries = |script: &str| -> Duration {
+            let mut renderer = AssSubRenderer::new(640, 360).expect("renderer");
+            renderer.load_ass_memory(script).expect("load 80k");
+            // Warm up once.
+            let _ = renderer.has_bitmaps_at(780_005);
+            let mut best = Duration::MAX;
+            for _ in 0..3 {
+                let t0 = Instant::now();
+                for k in 0..2_000i64 {
+                    // Advance across distinct 10ms intervals in [780_000ms, 800_000ms).
+                    let _ = renderer.has_bitmaps_at(780_005 + k * 10);
+                }
+                best = best.min(t0.elapsed());
+            }
+            best
+        };
+
+        let late_sign = measure_queries(&build_80k_script(false));
+        let early_sign = measure_queries(&build_80k_script(true));
+        let ceiling = late_sign.saturating_mul(3) + Duration::from_millis(20);
+        assert!(
+            early_sign <= ceiling,
+            "long sign triggered linear per-frame interval scan: early_sign={early_sign:?}, \
+             late_sign={late_sign:?}, ceiling={ceiling:?}"
+        );
+    }
+
+    #[test]
+    fn ass_02_long_sign_preserves_overlap_drop_semantics() {
+        use std::fmt::Write as _;
+
+        let sign = "Dialogue: 0,0:00:00.00,0:02:00.00,Default,,0,0,0,,{\\an7\\pos(10,10)\\p1}m 0 0 l 8 0 8 8 0 8\n";
+        let row0 = "Dialogue: 0,0:00:52.00,0:00:55.00,Default,,0,0,0,,Later Start Upper Row\n";
+        let row1 = "Dialogue: 0,0:00:51.00,0:00:54.00,Default,,0,0,0,,Earlier Start Lower Row\n";
+
+        let mut events = String::from(sign);
+        for i in 1..=2_000u32 {
+            let s_cs = i * 2;
+            let e_cs = s_cs + 1;
+            let _ = writeln!(
+                events,
+                "Dialogue: 0,{}:{:02}:{:02}.{:02},{}:{:02}:{:02}.{:02},Default,,0,0,0,,",
+                s_cs / 360_000,
+                (s_cs / 6_000) % 60,
+                (s_cs / 100) % 60,
+                s_cs % 100,
+                e_cs / 360_000,
+                (e_cs / 6_000) % 60,
+                (e_cs / 100) % 60,
+                e_cs % 100,
+            );
+        }
+        events.push_str(row0);
+        events.push_str(row1);
+
+        let mut baseline = AssSubRenderer::new(640, 360).expect("baseline");
+        baseline
+            .load_ass_memory(&build_w15_script(&format!("{sign}{row0}{row1}")))
+            .expect("load baseline");
+        let mut scaled = AssSubRenderer::new(640, 360).expect("scaled");
+        scaled
+            .load_ass_memory(&build_w15_script(&events))
+            .expect("load scaled");
+
+        for t in [51_500_i64, 51_550, 52_500, 52_600, 54_000, 54_500, 52_500] {
+            let base_ov = baseline.subtitle_overlay(t, 640, 360).expect("baseline ov");
+            let scaled_ov = scaled.subtitle_overlay(t, 640, 360).expect("scaled ov");
+            assert_eq!(base_ov.rect(), scaled_ov.rect(), "rect mismatch at t={t}");
+            assert_eq!(
+                base_ov.regions(),
+                scaled_ov.regions(),
+                "regions mismatch at t={t}"
+            );
+            assert_eq!(base_ov.rgba(), scaled_ov.rgba(), "rgba mismatch at t={t}");
+        }
     }
 }

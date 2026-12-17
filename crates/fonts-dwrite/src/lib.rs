@@ -575,21 +575,22 @@ impl DWriteFontProvider {
         } else {
             Slant::Normal
         };
-        let mut found = None;
-        if let Some(c) = self.custom()? {
-            found = resolve_live_in_collection(&c, family, spec.weight, slant)?;
-        }
-        if found.is_none()
-            && let Some(c) = self.system.as_ref()
-        {
-            found = resolve_live_in_collection(c, family, spec.weight, slant)?;
-        }
-        if found.is_none()
-            && let Some(c) = self.user()?
-        {
-            found = resolve_live_in_collection(&c, family, spec.weight, slant)?;
-        }
+        let mut last_err = None;
+        let found = try_resolve_source(self.custom(), family, spec.weight, slant, &mut last_err)
+            .or_else(|| {
+                try_resolve_source(
+                    Ok(self.system.as_ref().map(Rc::clone)),
+                    family,
+                    spec.weight,
+                    slant,
+                    &mut last_err,
+                )
+            })
+            .or_else(|| try_resolve_source(self.user(), family, spec.weight, slant, &mut last_err));
         let Some((font, file, face)) = found else {
+            if let Some(err) = last_err {
+                return Err(err);
+            }
             return Ok(None);
         };
         let attrs = font.attrs();
@@ -612,6 +613,29 @@ type ResolvedLiveFace = (
     windows::Win32::Graphics::DirectWrite::IDWriteFontFace,
 );
 
+fn try_resolve_source(
+    col: Result<Option<Rc<ffi::Collection>>, FontsDwriteError>,
+    family: &str,
+    weight: u16,
+    slant: Slant,
+    last_err: &mut Option<FontsDwriteError>,
+) -> Option<ResolvedLiveFace> {
+    match col {
+        Ok(Some(c)) => match resolve_live_in_collection(&c, family, weight, slant) {
+            Ok(res) => res,
+            Err(err) => {
+                *last_err = Some(err);
+                None
+            }
+        },
+        Ok(None) => None,
+        Err(err) => {
+            *last_err = Some(err);
+            None
+        }
+    }
+}
+
 fn resolve_live_in_collection(
     collection: &ffi::Collection,
     family: &str,
@@ -621,8 +645,10 @@ fn resolve_live_in_collection(
     let Some(font) = find_in(collection, family, weight, slant)? else {
         return Ok(None);
     };
-    let Ok((file, face)) = font.file_key_and_face() else {
-        return Ok(None);
+    let (file, face) = match font.file_key_and_face() {
+        Ok(pair) => pair,
+        Err(err) if ffi::is_missing_font_file_error(&err) => return Ok(None),
+        Err(err) => return Err(err.into()),
     };
     if let Some((ref path, _)) = file
         && !Path::new(path).is_file()

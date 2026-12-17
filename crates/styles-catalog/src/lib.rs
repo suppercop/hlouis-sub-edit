@@ -174,6 +174,17 @@ pub struct StyleCatalog {
     pub styles: Vec<AssStyle>,
 }
 
+/// Drops any cached verbatim source `Style:` line from `style` so future serialization uses the
+/// destination `[V4+ Styles]` section's `Format:` column order.
+#[inline]
+#[must_use]
+pub fn normalize_style_schema(mut style: AssStyle) -> AssStyle {
+    if style.has_cached_raw_line() {
+        style.set_bold(style.bold());
+    }
+    style
+}
+
 impl StyleCatalog {
     /// Creates an empty catalog with the given name.
     #[must_use]
@@ -205,7 +216,11 @@ impl StyleCatalog {
             buf.push_str(body);
             ass_core::parse_ass(&buf).value
         };
-        let styles = parsed.styles().cloned().collect();
+        let styles = parsed
+            .styles()
+            .cloned()
+            .map(normalize_style_schema)
+            .collect();
         Self {
             name: name.into(),
             styles,
@@ -221,7 +236,7 @@ impl StyleCatalog {
             sec.remove_style(0);
         }
         for (i, st) in self.styles.iter().enumerate() {
-            sec.insert_style(i, st.clone());
+            sec.insert_style(i, normalize_style_schema(st.clone()));
         }
         script
             .sections
@@ -266,7 +281,7 @@ impl StyleCatalog {
             if let Some(&idx) = existing.get(&key) {
                 match policy {
                     ConflictPolicy::Overwrite => {
-                        self.styles[idx] = st.clone();
+                        self.styles[idx] = normalize_style_schema(st.clone());
                         changed += 1;
                     }
                     ConflictPolicy::RenameWithSuffix => {
@@ -285,7 +300,7 @@ impl StyleCatalog {
             } else {
                 let new_idx = self.styles.len();
                 existing.insert(StyleKey::owned(st.name().to_owned()), new_idx);
-                self.styles.push(st.clone());
+                self.styles.push(normalize_style_schema(st.clone()));
                 changed += 1;
             }
         }
@@ -534,7 +549,7 @@ pub fn import_styles(
                 }
                 cmds.push(EditCommand::InsertStyle {
                     index: next_insert_idx,
-                    style: Box::new(st.clone()),
+                    style: Box::new(normalize_style_schema(st.clone())),
                 });
                 next_insert_idx += 1;
             }
@@ -551,7 +566,7 @@ pub fn import_styles(
                         cmds.push(EditCommand::ModifyStyle {
                             index: existing_idx,
                             before: Box::new(before),
-                            after: Box::new(st.clone()),
+                            after: Box::new(normalize_style_schema(st.clone())),
                         });
                     }
                     ConflictPolicy::RenameWithSuffix => {
@@ -1300,5 +1315,86 @@ Dialogue: 0,0:00:04.00,0:00:05.00,default,,0,0,0,,{\\t(\\clip(0,0,1,1)\\rTiếng
             matches!(err, StylesCatalogError::DecodingError { .. }),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn ass_04_reordered_and_reduced_styles_preserve_fields_across_catalog_and_import() {
+        let source_raw = "\
+[Script Info]
+ScriptType: v4.00+
+
+[V4+ Styles]
+Format: Fontname, Fontsize, Name, PrimaryColour, Bold
+Style: Comic Sans MS,72,Sign,&H0000FFFF,-1
+";
+        let source = ass_core::parse_ass(source_raw).value;
+
+        // 1. Copy reordered/reduced style into StyleCatalog, serialize `.sty`, and reload.
+        let mut cat = StyleCatalog::new("Reordered");
+        let copied_count = cat.copy_from_script(&source, None, ConflictPolicy::Overwrite);
+        assert_eq!(copied_count, 1);
+        let sty = cat.serialize_sty();
+        let reloaded = StyleCatalog::parse_sty("Reordered", &sty);
+        assert_eq!(reloaded.styles.len(), 1);
+        assert_eq!(reloaded.styles[0].name(), "Sign");
+        assert_eq!(reloaded.styles[0].fontname(), "Comic Sans MS");
+        assert!((reloaded.styles[0].fontsize() - 72.0).abs() < 1e-6);
+        assert_eq!(reloaded.styles[0].primary_colour(), "&H0000FFFF");
+        assert_eq!(reloaded.styles[0].bold(), -1);
+
+        // 2. Parsing a `.sty` with reordered `[V4+ Styles]` header and re-serializing stays aligned.
+        let reordered_sty = "\
+[V4+ Styles]
+Format: Fontname, Name, Fontsize
+Style: Noto Sans,Title,54
+";
+        let parsed_sty = StyleCatalog::parse_sty("CustomSty", reordered_sty);
+        let reserialized = parsed_sty.serialize_sty();
+        let reparsed = StyleCatalog::parse_sty("CustomSty", &reserialized);
+        assert_eq!(reparsed.styles[0].name(), "Title");
+        assert_eq!(reparsed.styles[0].fontname(), "Noto Sans");
+        assert!((reparsed.styles[0].fontsize() - 54.0).abs() < 1e-6);
+
+        // 3. Importing a reordered/reduced style into a standard script must serialize under the
+        //    destination Format header without swapping columns.
+        let mut target = ScriptFile::new_default();
+        let incoming: Vec<AssStyle> = source.styles().cloned().collect();
+        let cmd = import_styles(&target, &incoming, ConflictPolicy::Overwrite).expect("import");
+        cmd.apply(&mut target).expect("apply import");
+        let saved_target = ass_core::serialize_ass(&target);
+        let reloaded_target = ass_core::parse_ass(&saved_target).value;
+        let imported_sign = reloaded_target
+            .styles()
+            .find(|s| s.name() == "Sign")
+            .expect("Sign must retain its Name column after save/reload");
+        assert_eq!(imported_sign.fontname(), "Comic Sans MS");
+        assert!((imported_sign.fontsize() - 72.0).abs() < 1e-6);
+        assert_eq!(imported_sign.primary_colour(), "&H0000FFFF");
+        assert_eq!(imported_sign.bold(), -1);
+
+        // 4. Reverse: importing a standard-format style into a reordered target must honor target's
+        //    Format header.
+        let std_raw = "\
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: StdStyle,Trebuchet MS,64,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1
+";
+        let std_styles: Vec<AssStyle> = ass_core::parse_ass(std_raw)
+            .value
+            .styles()
+            .cloned()
+            .collect();
+        let mut reordered_target = ass_core::parse_ass(source_raw).value;
+        let rev_cmd = import_styles(&reordered_target, &std_styles, ConflictPolicy::Overwrite)
+            .expect("reverse import");
+        rev_cmd.apply(&mut reordered_target).expect("apply reverse");
+        let saved_rev = ass_core::serialize_ass(&reordered_target);
+        let reparsed_rev = ass_core::parse_ass(&saved_rev).value;
+        let rev_style = reparsed_rev
+            .styles()
+            .find(|s| s.name() == "StdStyle")
+            .expect("StdStyle must keep its Name in reordered target");
+        assert_eq!(rev_style.fontname(), "Trebuchet MS");
+        assert!((rev_style.fontsize() - 64.0).abs() < 1e-6);
     }
 }

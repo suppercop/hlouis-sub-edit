@@ -14,7 +14,8 @@ use std::path::{Path, PathBuf};
 use style_editor::{duplicate_style, prepare_delete_style, sort_styles};
 use styles_catalog::{
     CatalogRevision, ConflictPolicy, StyleCatalog, StylesCatalogError, delete_catalog_checked,
-    import_styles, list_catalogs, load_catalog_with_revision, save_catalog_checked,
+    import_styles, list_catalogs, load_catalog_with_revision, normalize_style_schema,
+    save_catalog_checked,
 };
 
 /// Outcome emitted by [`show_styles_manager`].
@@ -667,7 +668,10 @@ impl StyleManagerState {
             return Err(msg);
         }
 
-        let prev = std::mem::replace(&mut self.catalogs[cat_idx].styles[index], style);
+        let prev = std::mem::replace(
+            &mut self.catalogs[cat_idx].styles[index],
+            normalize_style_schema(style),
+        );
         if let Err(err) = self.persist_catalog_at(cat_idx, catalog) {
             self.catalogs[cat_idx].styles[index] = prev;
             return Err(err);
@@ -873,7 +877,11 @@ impl StyleManagerState {
             ));
         }
         let parsed = ass_core::parse_ass(&raw).value;
-        let styles: Vec<AssStyle> = parsed.styles().cloned().collect();
+        let styles: Vec<AssStyle> = parsed
+            .styles()
+            .cloned()
+            .map(normalize_style_schema)
+            .collect();
         let count = styles.len();
         let count_s = count.to_string();
         self.import_panel.selected = vec![true; count];
@@ -2129,7 +2137,7 @@ fn render_script_group(
                 }
                 state.status_message = Some(msg);
                 *action = StyleManagerUiAction::CopyStyleToOther {
-                    style: (*st).clone(),
+                    style: normalize_style_schema((*st).clone()),
                     to_second,
                 };
             }
@@ -3488,5 +3496,118 @@ mod tests {
             err.contains("Không thể lưu kho lưu trữ"),
             "N27(4): expected Vietnamese localized save error, got: {err:?}"
         );
+    }
+
+    #[test]
+    fn ass_04_load_import_and_copy_style_clear_foreign_raw_line() {
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable;
+        use i18n_catalog::Locale;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        fn assert_alien_fields(style: &AssStyle) {
+            assert_eq!(style.fontname(), "SourceSans");
+            assert!((style.fontsize() - 54.0).abs() < 0.001);
+            assert_eq!(style.bold(), -1);
+            assert_eq!(style.margin_v(), 42);
+        }
+
+        fn assert_alien_roundtrip(doc: &ScriptFile, ctx: &str) {
+            let roundtrip = ass_core::parse_ass(&ass_core::serialize_ass(doc)).value;
+            let alien = roundtrip
+                .styles()
+                .find(|s| s.name() == "Alien")
+                .unwrap_or_else(|| panic!("{ctx}: missing style Alien"));
+            assert_alien_fields(alien);
+        }
+
+        let reordered_ass = "\
+[Script Info]
+ScriptType: v4.00+
+
+[V4+ Styles]
+Format: Fontname, Name, Fontsize, Bold, MarginV
+Style: SourceSans,Alien,54,-1,42
+";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let import_path = dir.path().join("reordered.ass");
+        fs::write(&import_path, reordered_ass).expect("write import ass");
+
+        let mut import_state = StyleManagerState::new_in_memory();
+        let loaded = import_state
+            .load_import_script_file(&import_path)
+            .expect("load reordered ass");
+        assert_eq!(loaded, 1);
+        assert!(
+            !import_state.import_panel.loaded_styles[0].has_cached_raw_line(),
+            "loaded import preview styles must not carry source-schema raw_line"
+        );
+
+        let mut dest_doc = ScriptFile::new_default();
+        let Some(StyleManagerUiAction::CommitScriptEdit { command, .. }) =
+            import_state.build_import_command(&dest_doc)
+        else {
+            panic!("expected import command");
+        };
+        command.apply(&mut dest_doc).expect("apply import command");
+        assert_alien_roundtrip(&dest_doc, "imported");
+
+        let src_script = ass_core::parse_ass(reordered_ass).value;
+        let cat = Catalog::for_locale(Locale::En);
+        let mut state_val = StyleManagerState::with_storage_dir(dir.path().to_path_buf());
+        state_val.second_sub_available = true;
+        state_val.selected_script = Some(0);
+        let state = Rc::new(RefCell::new(state_val));
+        let state_ui = Rc::clone(&state);
+        let emitted: Rc<RefCell<Vec<StyleManagerUiAction>>> = Rc::new(RefCell::new(Vec::new()));
+        let emitted_ui = Rc::clone(&emitted);
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(760.0, 620.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                let mut st = state_ui.borrow_mut();
+                let act = show_styles_manager(ui, &mut st, &src_script, &cat);
+                if !matches!(act, StyleManagerUiAction::None) {
+                    emitted_ui.borrow_mut().push(act);
+                }
+            });
+        harness.run();
+        harness
+            .get_by_label("Copy style to the other subtitle")
+            .click();
+        harness.run();
+        harness.get_by_label("<- Copy to storage").click();
+        harness.run();
+
+        let copied = emitted
+            .borrow()
+            .iter()
+            .find_map(|act| match act {
+                StyleManagerUiAction::CopyStyleToOther { style, to_second } if *to_second => {
+                    Some(style.clone())
+                }
+                _ => None,
+            })
+            .expect("CopyStyleToOther must be emitted");
+        assert!(
+            !copied.has_cached_raw_line(),
+            "CopyStyleToOther style must not retain source-schema raw_line"
+        );
+        let mut second_doc = ScriptFile::new_default();
+        second_doc
+            .ensure_styles_section_mut()
+            .insert_style(1, copied);
+        assert_alien_roundtrip(&second_doc, "CopyStyleToOther");
+
+        let reloaded = StyleManagerState::with_storage_dir(dir.path().to_path_buf());
+        let stored_alien = reloaded
+            .active_catalog_ref()
+            .expect("active storage catalog")
+            .styles
+            .iter()
+            .find(|s| s.name() == "Alien")
+            .expect("stored style must preserve Name after disk reload");
+        assert_alien_fields(stored_alien);
     }
 }
