@@ -1533,4 +1533,357 @@ mod tests {
             "Style Editor stretched horizontally across wide window: preview_rect={preview_rect:?}"
         );
     }
+
+    #[test]
+    fn w24_h5_star_ci_missing_style_no_premature_mutate_and_compact_footer() {
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable as _;
+        use i18n_catalog::Locale;
+        use theme::ThemeSpec;
+
+        // 1. `*default` (star-prefixed + different ASCII case) must match `Default` even when `Sign` is first.
+        let script = ass_core::parse_ass(
+            "[Script Info]\nScriptType: v4.00+\n\n\
+             [V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+             Style: Sign,Tahoma,36,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,8,10,10,10,1\n\
+             Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n",
+        )
+        .value;
+        let mut state = StyleEditorState::default();
+        state.load_from_script(&script, Some("*default"), false);
+        assert_eq!(
+            state.draft.name, "Default",
+            "*default must match existing Default style, not fall back to first style Sign"
+        );
+        assert_eq!(
+            state.target,
+            StyleEditTarget::Script {
+                original_name: "Default".to_owned(),
+            }
+        );
+
+        // 2. Missing style & missing [V4+ Styles] (e.g. .srt/.vtt SecondSub) must insert cleanly on commit.
+        let mut srt_like = ass_core::parse_ass(
+            "[Script Info]\nScriptType: v4.00+\n\n\
+             [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+             Dialogue: 0,0:00:01.00,0:00:03.00,SecondSub,,0,0,0,,Line 1\n",
+        )
+        .value;
+        state.load_from_script(&srt_like, Some("SecondSub"), false);
+        assert_eq!(state.draft.name, "SecondSub");
+        let act = state.build_commit_action(&srt_like, true);
+        let StyleEditorAction::CommitScriptEdit {
+            command,
+            updated_name,
+            ..
+        } = act
+        else {
+            panic!(
+                "missing style on script without [V4+ Styles] must build CommitScriptEdit, got err={:?}",
+                state.error_message
+            );
+        };
+        assert_eq!(updated_name, "SecondSub");
+        command
+            .apply(&mut srt_like)
+            .expect("insert style onto srt-like script");
+        assert!(srt_like.styles().any(|s| s.name() == "SecondSub"));
+
+        // 3. Premature original_name mutation: build_commit_action must NOT mutate target.original_name before host commit.
+        let mut rename_state = StyleEditorState::default();
+        rename_state.load_from_script(&script, Some("Default"), false);
+        rename_state.draft.name = "DefaultRenamed".to_owned();
+        let rename_act = rename_state.build_commit_action(&script, false);
+        assert!(matches!(
+            rename_act,
+            StyleEditorAction::CommitScriptEdit { .. }
+        ));
+        assert_eq!(
+            rename_state.target,
+            StyleEditTarget::Script {
+                original_name: "Default".to_owned(),
+            },
+            "build_commit_action must not mutate target.original_name before host confirms commit"
+        );
+        // Simulating failed host commit: retry against unchanged `&script` still succeeds.
+        rename_state.error_message = Some("host commit failed".to_owned());
+        let retry_act = rename_state.build_commit_action(&script, true);
+        assert!(
+            matches!(retry_act, StyleEditorAction::CommitScriptEdit { .. }),
+            "retrying after failed host commit must still find original style Default, err={:?}",
+            rename_state.error_message
+        );
+
+        // 4. Compact window (1200x760 @ 2x DPI = 600x380 logical): footer [OK] [Cancel] [Apply] [Help] stays pinned & visible.
+        for locale in [Locale::En, Locale::Vi] {
+            let pal = theme::palette(ThemeSpec::Dark);
+            let cat = Catalog::for_locale(locale);
+            let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+            let st_rc = std::rc::Rc::new(std::cell::RefCell::new(StyleEditorState::default()));
+            let st_ui = std::rc::Rc::clone(&st_rc);
+            let script_c = script.clone();
+            let cat_ui = cat.clone();
+            let mut inited = false;
+            let mut harness = Harness::builder()
+                .with_size(Vec2::new(600.0, 380.0))
+                .with_accessibility_check(false)
+                .build_ui(move |ui| {
+                    if !inited {
+                        ui.ctx().set_fonts(fonts.clone());
+                        inited = true;
+                    }
+                    let mut st = st_ui.borrow_mut();
+                    let _ = show_style_editor(ui, &mut st, &script_c, &[], None, &pal, &cat_ui);
+                });
+            harness.run();
+            for key in ["btn-ok", "btn-cancel", "btn-apply", "btn-help"] {
+                let lbl = cat.get(key).unwrap_or(key);
+                let rect = harness.get_by_label(lbl).rect();
+                assert!(
+                    rect.is_positive() && rect.bottom() <= 380.0 && rect.right() <= 600.0,
+                    "compact 600x380 footer button {lbl:?} clipped: rect={rect:?} (locale={locale:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn w24_l1_4_alpha_a11y_separator_tooltip_and_size_a11y_no_colon() {
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable as _;
+        use i18n_catalog::Locale;
+        use theme::ThemeSpec;
+
+        for (locale, expected_alpha_lbl, expected_size_lbl, expected_tip_sub) in [
+            (Locale::Vi, "Chính: Độ trong suốt Alpha", "Cỡ chữ", "255"),
+            (Locale::En, "Primary: Alpha", "Size", "255 = transparent"),
+        ] {
+            let script = ScriptFile::new_default();
+            let pal = theme::palette(ThemeSpec::Light);
+            let cat = Catalog::for_locale(locale);
+            let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+            let st_rc = std::rc::Rc::new(std::cell::RefCell::new(StyleEditorState::default()));
+            let st_ui = std::rc::Rc::clone(&st_rc);
+            let mut inited = false;
+            let mut harness = Harness::builder()
+                .with_size(Vec2::new(800.0, 480.0))
+                .with_accessibility_check(false)
+                .build_ui(move |ui| {
+                    if !inited {
+                        ui.ctx().set_fonts(fonts.clone());
+                        inited = true;
+                    }
+                    let mut st = st_ui.borrow_mut();
+                    let _ = show_style_editor(ui, &mut st, &script, &[], None, &pal, &cat);
+                });
+            harness.run();
+
+            let alpha_node = harness
+                .query_by_label(expected_alpha_lbl)
+                .unwrap_or_else(|| panic!("missing alpha a11y label {expected_alpha_lbl:?}"));
+            assert!(
+                harness.query_by_label(expected_size_lbl).is_some(),
+                "missing size a11y label without colon {expected_size_lbl:?}"
+            );
+            assert!(
+                harness
+                    .query_by_label(&format!("{expected_size_lbl}:"))
+                    .is_none(),
+                "size a11y label must not retain trailing colon"
+            );
+
+            alpha_node.hover();
+            harness.run();
+            assert!(
+                harness
+                    .query_all_by_label_contains(expected_tip_sub)
+                    .next()
+                    .is_some(),
+                "hovering alpha spinner must show 0=opaque..255=transparent tooltip (expected {expected_tip_sub:?}, locale={locale:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn w24_s6_s10_localized_dup_clear_on_edit_color_hex_enter_non_overlap_and_even_margins_align() {
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable as _;
+        use i18n_catalog::Locale;
+        use theme::ThemeSpec;
+
+        let script = ass_core::parse_ass(
+            "[Script Info]\nScriptType: v4.00+\n\n\
+             [V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+             Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\
+             Style: Sign,Arial,36,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,8,10,10,10,1\n",
+        )
+        .value;
+
+        // 1. Vietnamese duplicate-name error is localized and clears immediately when editing Style name.
+        {
+            let pal = theme::palette(ThemeSpec::Dark);
+            let cat_vi = Catalog::for_locale(Locale::Vi);
+            let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+            let mut init_st = StyleEditorState::default();
+            init_st.load_from_script(&script, Some("Sign"), false);
+            init_st.draft.name = "Default".to_owned();
+            let st_rc = std::rc::Rc::new(std::cell::RefCell::new(init_st));
+            let st_ui = std::rc::Rc::clone(&st_rc);
+            let script_c = script.clone();
+            let mut inited = false;
+            let mut harness = Harness::builder()
+                .with_size(Vec2::new(800.0, 480.0))
+                .with_accessibility_check(false)
+                .build_ui(move |ui| {
+                    if !inited {
+                        ui.ctx().set_fonts(fonts.clone());
+                        inited = true;
+                    }
+                    let mut st = st_ui.borrow_mut();
+                    let _ = show_style_editor(ui, &mut st, &script_c, &[], None, &pal, &cat_vi);
+                });
+            harness.run();
+            harness.get_by_label("Áp dụng").click();
+            harness.run();
+            let err = st_rc
+                .borrow()
+                .error_message
+                .clone()
+                .expect("duplicate error must be set");
+            assert!(
+                !err.contains("style name already exists") && err.contains("Default"),
+                "VI duplicate error leaked raw English: {err:?}"
+            );
+            // Editing the Style name input clears error_message immediately without needing Apply/OK.
+            let name_edit = harness.get_by_label("Tên kiểu:");
+            name_edit.click();
+            harness.run();
+            harness.get_by_label("Tên kiểu:").type_text("1");
+            harness.run();
+            assert!(
+                st_rc.borrow().error_message.is_none(),
+                "error_message must clear immediately when editing style name, stayed {:?}",
+                st_rc.borrow().error_message
+            );
+        }
+
+        // 2. Inline color popup: Hex: Enter parses/applies #22CC44 and does not overlap Primary Alpha or Alignment.
+        {
+            let pal = theme::palette(ThemeSpec::Light);
+            let cat_en = Catalog::for_locale(Locale::En);
+            let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+            let mut init_st = StyleEditorState::default();
+            init_st.load_from_script(&script, Some("Default"), false);
+            let st_rc = std::rc::Rc::new(std::cell::RefCell::new(init_st));
+            let st_ui = std::rc::Rc::clone(&st_rc);
+            let script_c = script.clone();
+            let mut inited = false;
+            let mut harness = Harness::builder()
+                .with_size(Vec2::new(820.0, 520.0))
+                .with_accessibility_check(false)
+                .build_ui(move |ui| {
+                    if !inited {
+                        ui.ctx().set_fonts(fonts.clone());
+                        inited = true;
+                    }
+                    let mut st = st_ui.borrow_mut();
+                    let _ = show_style_editor(ui, &mut st, &script_c, &[], None, &pal, &cat_en);
+                });
+            harness.run();
+
+            let alpha_rect = harness.get_by_label("Primary: Alpha").rect();
+            let align_rect = harness.get_by_label("Alignment (\\an)").rect();
+            harness
+                .get_by_role_and_label(egui::accesskit::Role::ColorWell, "Primary")
+                .click();
+            harness.run();
+
+            let hex_rect = harness.get_by_label("Hex:").rect();
+            assert!(
+                !hex_rect.intersects(alpha_rect) && !hex_rect.intersects(align_rect),
+                "color popup Hex field ({hex_rect:?}) must not overlap Primary Alpha ({alpha_rect:?}) or Alignment ({align_rect:?})"
+            );
+
+            harness.get_by_label("Hex:").click();
+            harness.run();
+            harness.key_combination_modifiers(egui::Modifiers::COMMAND, &[egui::Key::A]);
+            harness.run();
+            harness.get_by_label("Hex:").type_text("#22CC44");
+            harness.key_press(egui::Key::Enter);
+            harness.run();
+
+            let col = st_rc.borrow().draft.primary_color;
+            assert_eq!(
+                (col.r, col.g, col.b),
+                (0x22, 0xCC, 0x44),
+                "typing #22CC44 + Enter in Hex: must update primary_color, got {col:?}"
+            );
+        }
+
+        // 3. Margins and Alignment (\an) group cards must have equal bottom/height in EN and VI.
+        for (locale, margins_lbl, align_lbl) in [
+            (Locale::En, "Margins", "Alignment (\\an)"),
+            (Locale::Vi, "Lề", "Căn lề (\\an)"),
+        ] {
+            let pal = theme::palette(ThemeSpec::Light);
+            let cat = Catalog::for_locale(locale);
+            let ctx = egui::Context::default();
+            ctx.set_fonts(ui_theme::build_font_definitions(
+                &ui_theme::FontConfig::default(),
+            ));
+            let mut st = StyleEditorState::default();
+            st.load_from_script(&script, Some("Default"), false);
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 500.0));
+            let mut out = egui::FullOutput::default();
+            for _ in 0..2 {
+                out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        egui::CentralPanel::default().show(ui, |ui| {
+                            let _ = show_style_editor(ui, &mut st, &script, &[], None, &pal, &cat);
+                            let _ = ui.ctx().accesskit_node_builder(egui::Id::NULL, |_| {});
+                        });
+                    },
+                );
+                out.textures_delta.clear();
+            }
+            let find_text_pos = |needle: &str| -> Option<Pos2> {
+                out.shapes.iter().find_map(|cs| match &cs.shape {
+                    Shape::Text(t) if t.galley.text() == needle => Some(t.pos),
+                    _ => None,
+                })
+            };
+            let m_pos = find_text_pos(margins_lbl).expect("margins header pos");
+            let a_pos = find_text_pos(align_lbl).expect("alignment header pos");
+            let margins_hdr_rect = Rect::from_min_size(m_pos, Vec2::splat(10.0));
+            let align_hdr_rect = Rect::from_min_size(a_pos, Vec2::splat(10.0));
+            let find_card = |inner: Rect| -> Rect {
+                out.shapes
+                    .iter()
+                    .filter_map(|cs| match &cs.shape {
+                        Shape::Rect(r)
+                            if r.rect.contains(inner.center())
+                                && r.rect.width() > 90.0
+                                && r.rect.width() < 260.0
+                                && r.rect.height() > 50.0
+                                && r.rect.height() < 160.0 =>
+                        {
+                            Some(r.rect)
+                        }
+                        _ => None,
+                    })
+                    .min_by(|a, b| a.area().total_cmp(&b.area()))
+                    .expect("card rect enclosing header")
+            };
+            let m_card = find_card(margins_hdr_rect);
+            let a_card = find_card(align_hdr_rect);
+            assert!(
+                (m_card.bottom() - a_card.bottom()).abs() <= 1.0,
+                "Margins card ({m_card:?}) and Alignment card ({a_card:?}) bottom mismatch in {locale:?}"
+            );
+        }
+    }
 }

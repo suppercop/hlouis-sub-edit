@@ -3610,4 +3610,258 @@ Style: SourceSans,Alien,54,-1,42
             .expect("stored style must preserve Name after disk reload");
         assert_alien_fields(stored_alien);
     }
+
+    #[test]
+    fn w24_m4_s6_sort_consistency_keyboard_nav_and_localized_new_copy() {
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable as _;
+        use i18n_catalog::Locale;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        // 1. Storage and Script sort comparators must produce identical order (e.g. "ßeta" vs "zeta").
+        {
+            let script = ass_core::parse_ass(
+                "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+                 Style: ßeta,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\
+                 Style: zeta,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n",
+            )
+            .value;
+            let mut state = StyleManagerState::new_in_memory();
+            if let Some(c) = state.active_catalog_mut() {
+                c.styles = script.styles().cloned().collect();
+            }
+            let cat = Catalog::for_locale(Locale::En);
+            let shared = Rc::new(RefCell::new((state, script.clone())));
+            let ui_shared = Rc::clone(&shared);
+            let mut harness = Harness::builder()
+                .with_size(Vec2::new(760.0, 540.0))
+                .with_accessibility_check(false)
+                .build_ui(move |ui| {
+                    let mut g = ui_shared.borrow_mut();
+                    let (ref mut st, ref mut sc) = *g;
+                    if let StyleManagerUiAction::CommitScriptEdit { command, .. } =
+                        show_styles_manager(ui, st, sc, &cat)
+                    {
+                        command.apply(sc).expect("apply script sort");
+                    }
+                });
+            harness.run();
+            harness
+                .query_all_by_label("Sort styles alphabetically")
+                .nth(0)
+                .expect("storage sort")
+                .click();
+            harness.run();
+            harness
+                .query_all_by_label("Sort styles alphabetically")
+                .nth(1)
+                .expect("script sort")
+                .click();
+            harness.run();
+
+            let g = shared.borrow();
+            let stor_names: Vec<&str> =
+                g.0.active_catalog_ref()
+                    .expect("cat")
+                    .styles
+                    .iter()
+                    .map(AssStyle::name)
+                    .collect();
+            let sc_names: Vec<&str> = g.1.styles().map(AssStyle::name).collect();
+            assert_eq!(
+                stor_names, sc_names,
+                "Storage sort ({stor_names:?}) and Script sort ({sc_names:?}) must use identical comparator"
+            );
+        }
+
+        // 2. Keyboard navigation (Up/Down/Enter/Delete) on focused Storage and Script lists + in-use confirm.
+        {
+            let script = ass_core::parse_ass(
+                "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+                 Style: UsedScript,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\
+                 Style: UnusedScript,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n\
+                 [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+                 Dialogue: 0,0:00:00.00,0:00:02.00,UsedScript,,0,0,0,,Line\n",
+            )
+            .value;
+            let mut state = StyleManagerState::new_in_memory();
+            let tmpl = script.styles().next().cloned().expect("tmpl");
+            let mut stor0 = tmpl.clone();
+            stor0.set_name("StorOne".to_owned());
+            let mut stor1 = tmpl;
+            stor1.set_name("StorTwo".to_owned());
+            if let Some(c) = state.active_catalog_mut() {
+                c.styles = vec![stor0, stor1];
+            }
+            let cat = Catalog::for_locale(Locale::En);
+            let emitted: Rc<RefCell<Vec<StyleManagerUiAction>>> = Rc::new(RefCell::new(Vec::new()));
+            let emitted_ui = Rc::clone(&emitted);
+            let shared = Rc::new(RefCell::new((state, script)));
+            let ui_shared = Rc::clone(&shared);
+            let mut harness = Harness::builder()
+                .with_size(Vec2::new(760.0, 560.0))
+                .with_accessibility_check(false)
+                .build_ui(move |ui| {
+                    let mut g = ui_shared.borrow_mut();
+                    let (ref mut st, ref mut sc) = *g;
+                    let act = show_styles_manager(ui, st, sc, &cat);
+                    if !matches!(act, StyleManagerUiAction::None) {
+                        emitted_ui.borrow_mut().push(act.clone());
+                        if let StyleManagerUiAction::CommitScriptEdit { command, .. } = act {
+                            command.apply(sc).expect("apply script edit");
+                        }
+                    }
+                });
+            harness.run();
+
+            // Storage list: focus item 0 -> Down -> Enter -> Delete
+            harness.get_by_label("StorOne").click();
+            harness.run();
+            harness.key_press(Key::ArrowDown);
+            harness.run();
+            assert_eq!(shared.borrow().0.selected_storage, Some(1));
+            harness.key_press(Key::ArrowUp);
+            harness.run();
+            assert_eq!(shared.borrow().0.selected_storage, Some(0));
+            harness.key_press(Key::Enter);
+            harness.run();
+            assert!(
+                matches!(
+                    emitted.borrow().last(),
+                    Some(StyleManagerUiAction::OpenStorageStyleEditor { index: 0, .. })
+                ),
+                "Enter on focused Storage item must open editor, got {:?}",
+                emitted.borrow()
+            );
+            harness.key_press(Key::Delete);
+            harness.run();
+            assert_eq!(
+                shared
+                    .borrow()
+                    .0
+                    .active_catalog_ref()
+                    .expect("cat")
+                    .styles
+                    .len(),
+                1,
+                "Delete on focused Storage item must delete selected storage style"
+            );
+
+            // Script list: focus UsedScript (0) -> Down -> Enter -> Delete (unused) -> Delete (in-use confirm)
+            harness.get_by_label("UsedScript").click();
+            harness.run();
+            harness.key_press(Key::ArrowDown);
+            harness.run();
+            assert_eq!(shared.borrow().0.selected_script, Some(1));
+            harness.key_press(Key::Enter);
+            harness.run();
+            assert!(
+                matches!(
+                    emitted.borrow().last(),
+                    Some(StyleManagerUiAction::OpenScriptStyleEditor(n)) if n == "UnusedScript"
+                ),
+                "Enter on focused Script item must open editor, got {:?}",
+                emitted.borrow()
+            );
+            harness.key_press(Key::Delete);
+            harness.run();
+            assert_eq!(
+                shared.borrow().1.styles().count(),
+                1,
+                "Delete on unused focused Script item must delete it"
+            );
+            harness.key_press(Key::Delete);
+            harness.run();
+            assert!(
+                shared.borrow().0.pending_delete.is_some(),
+                "Delete on in-use focused Script item must trigger in-use confirmation"
+            );
+        }
+
+        // 3. Vietnamese localization of default "New Style" & "Copy of ..." names.
+        {
+            let script = ass_core::parse_ass(
+                "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+                 Style: Sign,Arial,36,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,8,10,10,10,1\n",
+            )
+            .value;
+            let mut state = StyleManagerState::new_in_memory();
+            let mut s_stor = script.styles().next().cloned().expect("sign");
+            s_stor.set_name("Sign".to_owned());
+            if let Some(c) = state.active_catalog_mut() {
+                c.styles = vec![s_stor];
+            }
+            state.selected_storage = Some(0);
+            state.selected_script = Some(0);
+            let cat_vi = Catalog::for_locale(Locale::Vi);
+            let cat_vi_ui = cat_vi.clone();
+            let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+            let shared = Rc::new(RefCell::new((state, script)));
+            let ui_shared = Rc::clone(&shared);
+            let mut inited = false;
+            let mut harness = Harness::builder()
+                .with_size(Vec2::new(760.0, 520.0))
+                .with_accessibility_check(false)
+                .build_ui(move |ui| {
+                    if !inited {
+                        ui.ctx().set_fonts(fonts.clone());
+                        inited = true;
+                    }
+                    let mut g = ui_shared.borrow_mut();
+                    let (ref mut st, ref mut sc) = *g;
+                    if let StyleManagerUiAction::CommitScriptEdit { command, .. } =
+                        show_styles_manager(ui, st, sc, &cat_vi_ui)
+                    {
+                        command.apply(sc).expect("apply vi edit");
+                    }
+                });
+            harness.run();
+
+            let new_vi = cat_vi.get("btn-new").unwrap_or("Mới");
+            let copy_vi = cat_vi.get("btn-copy").unwrap_or("Sao chép");
+            harness
+                .query_all_by_label(new_vi)
+                .nth(2)
+                .expect("script New")
+                .click();
+            harness.run();
+            harness
+                .query_all_by_label(copy_vi)
+                .nth(0)
+                .expect("storage Copy")
+                .click();
+            harness.run();
+            harness.get_by_label("Sign").click();
+            harness.run();
+            harness
+                .query_all_by_label(copy_vi)
+                .nth(1)
+                .expect("script Copy")
+                .click();
+            harness.run();
+
+            let g = shared.borrow();
+            let script_names: Vec<&str> = g.1.styles().map(AssStyle::name).collect();
+            let stor_names: Vec<&str> =
+                g.0.active_catalog_ref()
+                    .expect("cat")
+                    .styles
+                    .iter()
+                    .map(AssStyle::name)
+                    .collect();
+            assert!(
+                script_names.contains(&"Style mới"),
+                "VI script New must create 'Style mới', got {script_names:?}"
+            );
+            assert!(
+                script_names.contains(&"Bản sao của Sign"),
+                "VI script Copy must create 'Bản sao của Sign', got {script_names:?}"
+            );
+            assert!(
+                stor_names.contains(&"Bản sao của Sign"),
+                "VI storage Copy must create 'Bản sao của Sign', got {stor_names:?}"
+            );
+        }
+    }
 }
