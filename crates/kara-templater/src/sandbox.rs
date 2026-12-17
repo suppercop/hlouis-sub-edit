@@ -1957,7 +1957,7 @@ pub(crate) fn install_tenv_helpers(
 }
 
 fn find_style_table<'a>(tables: &'a LuaEnvTables, style_name: &str) -> Option<&'a Table> {
-    for (name, tbl) in &tables.style_tbls {
+    for (name, tbl) in tables.style_tbls.iter().rev() {
         if name.eq_ignore_ascii_case(style_name) {
             return Some(tbl);
         }

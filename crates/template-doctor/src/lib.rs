@@ -148,6 +148,7 @@ const KNOWN_INLINE_VARS: &[&str] = &[
     "fcenter",
     "fdur",
     "fend",
+    "fheight",
     "fi",
     "fleft",
     "fmid",
@@ -501,8 +502,7 @@ fn lint_script_into_impl<const FAST: bool>(script: &ScriptFile, out: &mut Vec<Di
         lua_guard::safe_full_moon_parse(&batch_lua, 0).is_ok()
     };
 
-    let mut lua_parse_cache: std::collections::HashMap<(&str, bool), Vec<(usize, String)>> =
-        std::collections::HashMap::new();
+    let mut lua_parse_cache: LuaParseCache<'_> = std::collections::HashMap::new();
     let mut clean_effects: HashSet<(&str, bool)> = HashSet::new();
     let mut clean_template_texts: HashSet<&str> = HashSet::new();
     let mut wrapped_buf = String::new();
@@ -522,9 +522,11 @@ fn lint_script_into_impl<const FAST: bool>(script: &ScriptFile, out: &mut Vec<Di
                 }
             }
             if is_code {
+                let text = ev.text();
                 lint_lua_code::<FAST>(
                     idx,
-                    ev.text(),
+                    text,
+                    text,
                     0,
                     false,
                     batch_lua_ok,
@@ -758,7 +760,7 @@ fn lint_effect_modifiers(
             if expect_arg_kind == 1 && tok.parse::<u32>().is_err() {
                 out.push(Diagnostic {
                     line_index,
-                    column: start + 1,
+                    column: byte_to_col(effect, start),
                     severity: Severity::Error,
                     code: "E_INVALID_MOD_ARG",
                     target: DiagnosticTarget::Effect,
@@ -781,13 +783,13 @@ fn lint_effect_modifiers(
                 match l {
                     "loop" | "repeat" => {
                         expect_arg_kind = 1;
-                        expect_arg_col = start + 1;
+                        expect_arg_col = byte_to_col(effect, start);
                         expect_arg_tok = tok;
                         continue;
                     }
                     "fx" | "fxgroup" => {
                         expect_arg_kind = 2;
-                        expect_arg_col = start + 1;
+                        expect_arg_col = byte_to_col(effect, start);
                         expect_arg_tok = tok;
                         continue;
                     }
@@ -822,7 +824,7 @@ fn lint_effect_modifiers(
             let sug_vi = suggestion.map_or_else(String::new, |s| format!(" (ý bạn là `{s}`?)"));
             out.push(Diagnostic {
                 line_index,
-                column: start + 1,
+                column: byte_to_col(effect, start),
                 severity: Severity::Error,
                 code: "E_UNKNOWN_MODIFIER",
                 target: DiagnosticTarget::Effect,
@@ -946,7 +948,7 @@ fn lint_template_text<'a, const FAST: bool>(
     line_index: usize,
     text: &'a str,
     user_defined: &HashSet<&str>,
-    lua_parse_cache: &mut std::collections::HashMap<(&'a str, bool), Vec<(usize, String)>>,
+    lua_parse_cache: &mut LuaParseCache<'a>,
     wrapped_buf: &mut String,
     out: &mut Vec<Diagnostic>,
 ) {
@@ -966,7 +968,7 @@ fn lint_template_text<'a, const FAST: bool>(
                     if expr.trim().is_empty() {
                         out.push(Diagnostic {
                             line_index,
-                            column: b_start + 1,
+                            column: byte_to_col(text, b_start),
                             severity: Severity::Warning,
                             code: "W_EMPTY_INLINE_LUA",
                             target: DiagnosticTarget::Text,
@@ -977,6 +979,7 @@ fn lint_template_text<'a, const FAST: bool>(
                     } else {
                         lint_lua_code::<FAST>(
                             line_index,
+                            text,
                             expr,
                             b_start + 1,
                             true,
@@ -1007,7 +1010,7 @@ fn lint_template_text<'a, const FAST: bool>(
                 if let Some(prev) = open_brace {
                     out.push(Diagnostic {
                         line_index,
-                        column: prev + 1,
+                        column: byte_to_col(text, prev),
                         severity: Severity::Error,
                         code: "E_UNCLOSED_BRACE",
                         target: DiagnosticTarget::Text,
@@ -1031,7 +1034,7 @@ fn lint_template_text<'a, const FAST: bool>(
                     if inner.trim().is_empty() {
                         out.push(Diagnostic {
                             line_index,
-                            column: start + 1,
+                            column: byte_to_col(text, start),
                             severity: Severity::Warning,
                             code: "W_EMPTY_BLOCK",
                             target: DiagnosticTarget::Text,
@@ -1040,12 +1043,12 @@ fn lint_template_text<'a, const FAST: bool>(
                             fix: None,
                         });
                     } else {
-                        lint_override_block(line_index, inner, start + 1, 0, out);
+                        lint_override_block(line_index, text, inner, start + 1, 0, out);
                     }
                 } else {
                     out.push(Diagnostic {
                         line_index,
-                        column: i + 1,
+                        column: byte_to_col(text, i),
                         severity: Severity::Error,
                         code: "E_STRAY_BRACE",
                         target: DiagnosticTarget::Text,
@@ -1084,7 +1087,7 @@ fn lint_template_text<'a, const FAST: bool>(
                             suggestion.map_or_else(String::new, |s| format!(" (ý bạn là `${s}`?)"));
                         out.push(Diagnostic {
                             line_index,
-                            column: i + 1,
+                            column: byte_to_col(text, i),
                             severity: Severity::Warning,
                             code: "W_UNKNOWN_VAR",
                             target: DiagnosticTarget::Text,
@@ -1113,7 +1116,7 @@ fn lint_template_text<'a, const FAST: bool>(
     if let Some(start) = open_brace {
         out.push(Diagnostic {
             line_index,
-            column: start + 1,
+            column: byte_to_col(text, start),
             severity: Severity::Error,
             code: "E_UNCLOSED_BRACE",
             target: DiagnosticTarget::Text,
@@ -1131,7 +1134,7 @@ fn lint_template_text<'a, const FAST: bool>(
     if let Some(start) = bang_start {
         out.push(Diagnostic {
             line_index,
-            column: start + 1,
+            column: byte_to_col(text, start),
             severity: Severity::Error,
             code: "E_UNBALANCED_BANG",
             target: DiagnosticTarget::Text,
@@ -1145,6 +1148,7 @@ fn lint_template_text<'a, const FAST: bool>(
 #[allow(clippy::too_many_lines)]
 fn lint_override_block(
     line_index: usize,
+    full_text: &str,
     inner: &str,
     base_offset: usize,
     depth: u8,
@@ -1172,7 +1176,7 @@ fn lint_override_block(
                 }) {
                     out.push(Diagnostic {
                         line_index,
-                        column: base_offset + trimmed_start + 1,
+                        column: byte_to_col(full_text, base_offset + trimmed_start),
                         severity: Severity::Error,
                         code: "E_MISSING_BACKSLASH",
                         target: DiagnosticTarget::Text,
@@ -1228,7 +1232,7 @@ fn lint_override_block(
                 if paren_depth == 0 {
                     out.push(Diagnostic {
                         line_index,
-                        column: base_offset + i + 1,
+                        column: byte_to_col(full_text, base_offset + i),
                         severity: Severity::Error,
                         code: "E_UNBALANCED_PAREN",
                         target: DiagnosticTarget::Text,
@@ -1245,7 +1249,7 @@ fn lint_override_block(
                 if i + 1 < len && bytes[i + 1] == b'\\' {
                     out.push(Diagnostic {
                         line_index,
-                        column: base_offset + i + 1,
+                        column: byte_to_col(full_text, base_offset + i),
                         severity: Severity::Error,
                         code: "E_DOUBLE_BACKSLASH",
                         target: DiagnosticTarget::Text,
@@ -1295,7 +1299,7 @@ fn lint_override_block(
                                 if paren_depth == 0 {
                                     out.push(Diagnostic {
                                         line_index,
-                                        column: base_offset + k + 1,
+                                        column: byte_to_col(full_text, base_offset + k),
                                         severity: Severity::Error,
                                         code: "E_UNBALANCED_PAREN",
                                         target: DiagnosticTarget::Text,
@@ -1313,7 +1317,15 @@ fn lint_override_block(
                         }
                         k += 1;
                     }
-                    lint_known_tag_args(line_index, tag, arg, base_offset + arg_start, depth, out);
+                    lint_known_tag_args(
+                        line_index,
+                        full_text,
+                        tag,
+                        arg,
+                        base_offset + arg_start,
+                        depth,
+                        out,
+                    );
                     i = arg_end;
                 } else {
                     let mut end = tag_start;
@@ -1329,7 +1341,7 @@ fn lint_override_block(
                             .map_or_else(String::new, |s| format!(" (ý bạn là `\\{s}`?)"));
                         out.push(Diagnostic {
                             line_index,
-                            column: base_offset + i + 1,
+                            column: byte_to_col(full_text, base_offset + i),
                             severity: Severity::Warning,
                             code: "W_UNKNOWN_TAG",
                             target: DiagnosticTarget::Text,
@@ -1394,7 +1406,7 @@ fn lint_override_block(
         });
         out.push(Diagnostic {
             line_index,
-            column: base_offset + last_open_paren + 1,
+            column: byte_to_col(full_text, base_offset + last_open_paren),
             severity: Severity::Error,
             code: "E_UNBALANCED_PAREN",
             target: DiagnosticTarget::Text,
@@ -1463,6 +1475,7 @@ fn find_top_level_backslash(s: &str) -> Option<usize> {
 #[allow(clippy::too_many_lines)]
 fn lint_known_tag_args(
     line_index: usize,
+    full_text: &str,
     tag: &str,
     arg: &str,
     arg_offset: usize,
@@ -1501,7 +1514,7 @@ fn lint_known_tag_args(
             {
                 out.push(Diagnostic {
                     line_index,
-                    column: arg_offset + comma_pos + 1,
+                    column: byte_to_col(full_text, arg_offset + comma_pos),
                     severity: Severity::Error,
                     code: "E_COMMA_DECIMAL",
                     target: DiagnosticTarget::Text,
@@ -1523,7 +1536,7 @@ fn lint_known_tag_args(
         if !arg.is_empty() && arg.trim().parse::<f64>().is_err() {
             out.push(Diagnostic {
                 line_index,
-                column: arg_offset + 1,
+                column: byte_to_col(full_text, arg_offset),
                 severity: Severity::Error,
                 code: "E_NON_NUMERIC_ARG",
                 target: DiagnosticTarget::Text,
@@ -1546,7 +1559,7 @@ fn lint_known_tag_args(
         if !trimmed.starts_with('!') {
             out.push(Diagnostic {
                 line_index,
-                column: arg_offset + 1,
+                column: byte_to_col(full_text, arg_offset),
                 severity: Severity::Error,
                 code: "E_MISSING_PAREN",
                 target: DiagnosticTarget::Text,
@@ -1570,7 +1583,7 @@ fn lint_known_tag_args(
         if !is_trailing_inline_lua_only(trailing) {
             out.push(Diagnostic {
                 line_index,
-                column: arg_offset + lead_ws + close_pos + 2,
+                column: byte_to_col(full_text, arg_offset + lead_ws + close_pos + 1),
                 severity: Severity::Error,
                 code: "E_TRAILING_TAG_TEXT",
                 target: DiagnosticTarget::Text,
@@ -1595,11 +1608,11 @@ fn lint_known_tag_args(
     match tag {
         "pos" | "org" | "fad" => {
             if parts.len() == 2 {
-                check_numeric_tuple(line_index, tag, parts, arg_offset, out);
+                check_numeric_tuple(line_index, full_text, tag, parts, arg_offset, out);
             } else {
                 out.push(Diagnostic {
                     line_index,
-                    column: arg_offset + 1,
+                    column: byte_to_col(full_text, arg_offset),
                     severity: Severity::Error,
                     code: "E_TAG_ARG_COUNT",
                     target: DiagnosticTarget::Text,
@@ -1616,7 +1629,7 @@ fn lint_known_tag_args(
             if parts.len() != 4 && parts.len() != 6 {
                 out.push(Diagnostic {
                     line_index,
-                    column: arg_offset + 1,
+                    column: byte_to_col(full_text, arg_offset),
                     severity: Severity::Error,
                     code: "E_TAG_ARG_COUNT",
                     target: DiagnosticTarget::Text,
@@ -1628,16 +1641,16 @@ fn lint_known_tag_args(
                     fix: None,
                 });
             } else {
-                check_numeric_tuple(line_index, tag, parts, arg_offset, out);
+                check_numeric_tuple(line_index, full_text, tag, parts, arg_offset, out);
             }
         }
         "fade" => {
             if parts.len() == 7 {
-                check_numeric_tuple(line_index, tag, parts, arg_offset, out);
+                check_numeric_tuple(line_index, full_text, tag, parts, arg_offset, out);
             } else {
                 out.push(Diagnostic {
                     line_index,
-                    column: arg_offset + 1,
+                    column: byte_to_col(full_text, arg_offset),
                     severity: Severity::Error,
                     code: "E_TAG_ARG_COUNT",
                     target: DiagnosticTarget::Text,
@@ -1664,7 +1677,7 @@ fn lint_known_tag_args(
                     if ps.len() > 3 {
                         out.push(Diagnostic {
                             line_index,
-                            column: arg_offset + 1,
+                            column: byte_to_col(full_text, arg_offset),
                             severity: Severity::Error,
                             code: "E_TAG_ARG_COUNT",
                             target: DiagnosticTarget::Text,
@@ -1679,11 +1692,11 @@ fn lint_known_tag_args(
                             fix: None,
                         });
                     } else {
-                        check_numeric_tuple(line_index, "t", ps, inner_offset, out);
+                        check_numeric_tuple(line_index, full_text, "t", ps, inner_offset, out);
                         if !has_comma_sep {
                             out.push(Diagnostic {
                                 line_index,
-                                column: inner_offset + prefix_end.len() + 1,
+                                column: byte_to_col(full_text, inner_offset + prefix_end.len()),
                                 severity: Severity::Error,
                                 code: "E_MISSING_COMMA",
                                 target: DiagnosticTarget::Text,
@@ -1699,6 +1712,7 @@ fn lint_known_tag_args(
                 if depth < 2 {
                     lint_override_block(
                         line_index,
+                        full_text,
                         &inner[bs_pos..],
                         inner_offset + bs_pos,
                         depth + 1,
@@ -1708,7 +1722,7 @@ fn lint_known_tag_args(
             } else if parts.is_empty() || parts.len() > 4 {
                 out.push(Diagnostic {
                     line_index,
-                    column: arg_offset + 1,
+                    column: byte_to_col(full_text, arg_offset),
                     severity: Severity::Error,
                     code: "E_TAG_ARG_COUNT",
                     target: DiagnosticTarget::Text,
@@ -1722,7 +1736,7 @@ fn lint_known_tag_args(
             {
                 out.push(Diagnostic {
                     line_index,
-                    column: arg_offset + 1,
+                    column: byte_to_col(full_text, arg_offset),
                     severity: Severity::Warning,
                     code: "W_EMPTY_T",
                     target: DiagnosticTarget::Text,
@@ -1735,11 +1749,11 @@ fn lint_known_tag_args(
         }
         "clip" | "iclip" => {
             if parts.len() == 4 {
-                check_numeric_tuple(line_index, tag, parts, arg_offset, out);
+                check_numeric_tuple(line_index, full_text, tag, parts, arg_offset, out);
             } else if parts.len() != 1 && parts.len() != 2 {
                 out.push(Diagnostic {
                     line_index,
-                    column: arg_offset + 1,
+                    column: byte_to_col(full_text, arg_offset),
                     severity: Severity::Error,
                     code: "E_TAG_ARG_COUNT",
                     target: DiagnosticTarget::Text,
@@ -1831,6 +1845,7 @@ fn is_trailing_inline_lua_only(tail: &str) -> bool {
 
 fn check_numeric_tuple(
     line_index: usize,
+    full_text: &str,
     tag: &str,
     parts: &[&str],
     arg_offset: usize,
@@ -1844,7 +1859,7 @@ fn check_numeric_tuple(
         if t.parse::<f64>().is_err() {
             out.push(Diagnostic {
                 line_index,
-                column: arg_offset + 1,
+                column: byte_to_col(full_text, arg_offset),
                 severity: Severity::Error,
                 code: "E_NON_NUMERIC_ARG",
                 target: DiagnosticTarget::Text,
@@ -2013,11 +2028,26 @@ fn normalize_inline_expr_vars_for_parse(expr: &str) -> String {
     out
 }
 
+type LuaParseError = (usize, usize, String);
+type LuaParseCache<'a> = std::collections::HashMap<(&'a str, bool), Vec<LuaParseError>>;
+
+#[cfg(test)]
 fn parse_lua_errors(
     code: &str,
     is_inline_expr: bool,
     wrapped_buf: &mut String,
 ) -> Vec<(usize, String)> {
+    parse_lua_errors_with_lines(code, is_inline_expr, wrapped_buf)
+        .into_iter()
+        .map(|(_, col, msg)| (col, msg))
+        .collect()
+}
+
+fn parse_lua_errors_with_lines(
+    code: &str,
+    is_inline_expr: bool,
+    wrapped_buf: &mut String,
+) -> Vec<LuaParseError> {
     let prefix_len = if is_inline_expr { 8 } else { 0 };
     let input = if is_inline_expr {
         wrapped_buf.clear();
@@ -2032,7 +2062,7 @@ fn parse_lua_errors(
     } else {
         code
     };
-    match lua_guard::safe_full_moon_parse(input, prefix_len) {
+    match lua_guard::safe_full_moon_parse_with_lines(input, prefix_len) {
         Ok(()) => Vec::new(),
         Err(errs) => errs,
     }
@@ -2041,12 +2071,13 @@ fn parse_lua_errors(
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn lint_lua_code<'a, const FAST: bool>(
     line_index: usize,
+    full_text: &str,
     code: &'a str,
     base_offset: usize,
     is_inline_expr: bool,
     skip_full_moon: bool,
     user_defined: &HashSet<&str>,
-    lua_parse_cache: &mut std::collections::HashMap<(&'a str, bool), Vec<(usize, String)>>,
+    lua_parse_cache: &mut LuaParseCache<'a>,
     wrapped_buf: &mut String,
     out: &mut Vec<Diagnostic>,
 ) {
@@ -2096,7 +2127,7 @@ fn lint_lua_code<'a, const FAST: bool>(
             if !code_id.is_empty() {
                 out.push(Diagnostic {
                     line_index,
-                    column: base_offset + i + 1,
+                    column: byte_to_col(full_text, base_offset + i),
                     severity: Severity::Error,
                     code: code_id,
                     target: DiagnosticTarget::Text,
@@ -2129,7 +2160,7 @@ fn lint_lua_code<'a, const FAST: bool>(
             {
                 out.push(Diagnostic {
                     line_index,
-                    column: base_offset + start + 1,
+                    column: byte_to_col(full_text, base_offset + start),
                     severity: Severity::Warning,
                     code: "W_LUA_TOP_LOCAL",
                     target: DiagnosticTarget::Text,
@@ -2155,11 +2186,21 @@ fn lint_lua_code<'a, const FAST: bool>(
 
     // 2. Real Lua 5.1 syntax parse with `full_moon` (never hidden when `found_c_op` is true).
     if !skip_full_moon {
-        let emit_errs = |errs: &[(usize, String)], out: &mut Vec<Diagnostic>| {
-            for (adj_col, err_msg) in errs {
+        let emit_errs = |errs: &[(usize, usize, String)], out: &mut Vec<Diagnostic>| {
+            let base_col_offset = if base_offset == 0 {
+                0
+            } else {
+                byte_to_col(full_text, base_offset).saturating_sub(1)
+            };
+            for (line_no, adj_col, err_msg) in errs {
+                let column = if *line_no <= 1 {
+                    base_col_offset + *adj_col
+                } else {
+                    *adj_col
+                };
                 out.push(Diagnostic {
                     line_index,
-                    column: base_offset + *adj_col,
+                    column,
                     severity: Severity::Error,
                     code: "E_LUA_SYNTAX",
                     target: DiagnosticTarget::Text,
@@ -2172,14 +2213,14 @@ fn lint_lua_code<'a, const FAST: bool>(
         if FAST {
             let cached = lua_parse_cache
                 .entry((code, is_inline_expr))
-                .or_insert_with(|| parse_lua_errors(code, is_inline_expr, wrapped_buf));
+                .or_insert_with(|| parse_lua_errors_with_lines(code, is_inline_expr, wrapped_buf));
             emit_errs(cached, out);
         } else {
-            let errs = parse_lua_errors(code, is_inline_expr, wrapped_buf);
+            let errs = parse_lua_errors_with_lines(code, is_inline_expr, wrapped_buf);
             emit_errs(&errs, out);
         }
     }
-    check_unknown_lua_calls(line_index, code, base_offset, user_defined, out);
+    check_unknown_lua_calls(line_index, full_text, code, base_offset, user_defined, out);
 }
 
 fn skip_ws_and_lua_comments(bytes: &[u8], mut i: usize) -> usize {
@@ -2388,6 +2429,7 @@ fn collect_defined_functions<'a>(code: &'a str, out: &mut HashSet<&'a str>) {
 #[allow(clippy::too_many_lines)]
 fn check_unknown_lua_calls(
     line_index: usize,
+    full_text: &str,
     code: &str,
     base_offset: usize,
     user_defined: &HashSet<&str>,
@@ -2505,7 +2547,7 @@ fn check_unknown_lua_calls(
                 let sug_vi = suggestion.map_or_else(String::new, |s| format!(" (ý bạn là `{s}`?)"));
                 out.push(Diagnostic {
                     line_index,
-                    column: base_offset + start + 1,
+                    column: byte_to_col(full_text, base_offset + start),
                     severity: Severity::Warning,
                     code: "W_LUA_UNKNOWN_FN",
                     target: DiagnosticTarget::Text,
@@ -2543,7 +2585,7 @@ fn handle_nonfast_kara_tag(
     if close_probe == len {
         out.push(Diagnostic {
             line_index,
-            column: open_pos + 1,
+            column: byte_to_col(text, open_pos),
             severity: Severity::Error,
             code: "E_KARA_UNCLOSED_BRACE",
             target: DiagnosticTarget::Text,
@@ -2569,7 +2611,7 @@ fn handle_nonfast_kara_tag(
     if arg.is_empty() || !matches!(arg.parse::<i64>(), Ok(val) if val >= 0) {
         out.push(Diagnostic {
             line_index,
-            column: tag_pos + 1,
+            column: byte_to_col(text, tag_pos),
             severity: Severity::Error,
             code: "E_KARA_BAD_K",
             target: DiagnosticTarget::Text,
@@ -2641,7 +2683,7 @@ fn lint_dialogue_karaoke(line_index: usize, text: &str, out: &mut Vec<Diagnostic
             if saw_karaoke {
                 out.push(Diagnostic {
                     line_index,
-                    column: open_pos + 1,
+                    column: byte_to_col(text, open_pos),
                     severity: Severity::Error,
                     code: "E_KARA_UNCLOSED_BRACE",
                     target: DiagnosticTarget::Text,
@@ -2727,6 +2769,22 @@ fn closest_match(
         best
     } else {
         None
+    }
+}
+
+#[cold]
+#[inline]
+fn byte_to_col(src: &str, byte_pos: usize) -> usize {
+    let mut pos = byte_pos.min(src.len());
+    while pos > 0 && !src.is_char_boundary(pos) {
+        pos -= 1;
+    }
+    let line_start = src[..pos].rfind('\n').map_or(0, |p| p + 1);
+    let line_slice = &src[line_start..pos];
+    if line_slice.is_ascii() {
+        line_slice.len() + 1
+    } else {
+        1 + line_slice.chars().count()
     }
 }
 
@@ -3514,5 +3572,70 @@ mod tests {
             let errs = parse_lua_errors(code, false, &mut wrapped);
             assert_eq!(errs.first().map(|e| e.0), Some(1), "{code:?}: {errs:?}");
         }
+    }
+
+    #[test]
+    fn auto11_fheight_recognized_and_non_ascii_columns_use_char_indices() {
+        let mut script = script_from_events(&[
+            (
+                "Comment",
+                "template syl",
+                r"{\pos($x,$y)\fs$fheight}$fheight",
+            ),
+            ("Comment", "template syl", r"Thử {\blub2} $lcentr"),
+            (
+                "Comment",
+                "code once",
+                r#"s = "Tiếng"; if 1 != 2 then y = unknown_fn_xyz(1) end"#,
+            ),
+            ("Dialogue", "karaoke", r"{\k20}Tiếng{\k-5}bad"),
+            ("Comment", "template Tiếng bogusmod", "hi"),
+            ("Comment", "template syl", r#"Tiếng !"Việt" + (!"#),
+            ("Comment", "template syl", r#"Tieng !"Viet" + (!"#),
+            ("Comment", "code once", r#"local s = "Tiếng" + (!"#),
+            ("Comment", "code once", r#"local s = "Tieng" + (!"#),
+        ]);
+
+        let fast = lint_script(&script);
+        let plain = lint_script_plain(&script);
+        assert_eq!(fast, plain, "FAST and plain paths must match");
+        assert!(
+            !fast.iter().any(|d| d.line_index == 0),
+            "$fheight: {fast:?}"
+        );
+
+        let col_of = |line: usize, code: &str| {
+            fast.iter()
+                .find(|d| d.line_index == line && d.code == code)
+                .map(|d| d.column)
+        };
+        assert_eq!(col_of(1, "W_UNKNOWN_TAG"), Some(6));
+        assert_eq!(col_of(1, "W_UNKNOWN_VAR"), Some(14));
+        assert_eq!(col_of(2, "E_LUA_C_NEQ"), Some(19));
+        assert_eq!(col_of(2, "W_LUA_UNKNOWN_FN"), Some(33));
+        assert_eq!(col_of(3, "E_KARA_BAD_K"), Some(13));
+        let bad_mod = fast
+            .iter()
+            .find(|d| {
+                d.line_index == 4
+                    && d.code == "E_UNKNOWN_MODIFIER"
+                    && d.target == DiagnosticTarget::Effect
+                    && d.message_en.contains("bogusmod")
+            })
+            .expect("E_UNKNOWN_MODIFIER");
+        assert_eq!(bad_mod.column, 16);
+
+        assert_eq!(col_of(5, "E_LUA_SYNTAX"), col_of(6, "E_LUA_SYNTAX"));
+        assert!(col_of(5, "E_LUA_SYNTAX").is_some());
+        assert_eq!(col_of(7, "E_LUA_SYNTAX"), col_of(8, "E_LUA_SYNTAX"));
+        assert!(col_of(7, "E_LUA_SYNTAX").is_some());
+
+        let fix = fix_all_safe(&script);
+        assert_eq!(fix.applied_fixes, 1);
+        fix.command.apply(&mut script).expect("apply safe fix");
+        assert_eq!(
+            script.events().nth(2).expect("ev2").text(),
+            r#"s = "Tiếng"; if 1 ~= 2 then y = unknown_fn_xyz(1) end"#
+        );
     }
 }

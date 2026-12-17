@@ -14,7 +14,7 @@
 //!   - `PreserveTimes(byte_pos)`: splits at a UTF-8 char boundary in `Text`, keeping the original `start..end` on both halves.
 //!   - `AtTime(time)`: splits a line at `time` (when `start < time < end`) into `start..time` and `time..end` with the same text.
 
-use crate::karaoke::parse_karaoke_syllables;
+use crate::karaoke::{KaraokeSyllable, parse_karaoke_syllables};
 use crate::{ToolsError, skip_override_block_tracking_drawing};
 use ass_core::{AssEvent, AssTime, EditCommand, EventEntry, KaraokeKind, ScriptFile};
 use std::collections::BTreeSet;
@@ -483,6 +483,26 @@ fn split_by_hard_newline(ev: &AssEvent) -> Vec<(AssTime, AssTime, String)> {
     distribute_times_proportionally(ev.start(), ev.end(), texts)
 }
 
+fn format_syllable_split_text(leading_tags: &mut String, syl: KaraokeSyllable) -> String {
+    if !syl.has_inline_tags() && leading_tags.is_empty() && syl.tags.is_empty() {
+        return syl.text;
+    }
+    let mut t = String::with_capacity(
+        leading_tags.len() + syl.tags.len() + syl.text.len() + syl.inline_tags_byte_len(),
+    );
+    if !leading_tags.is_empty() {
+        t.push_str(leading_tags);
+        leading_tags.clear();
+    }
+    t.push_str(&syl.tags);
+    if syl.has_inline_tags() {
+        syl.write_text_into(&mut t);
+    } else {
+        t.push_str(&syl.text);
+    }
+    t
+}
+
 fn split_by_karaoke(ev: &AssEvent) -> Vec<(AssTime, AssTime, String)> {
     let syllables = parse_karaoke_syllables(ev.text());
     let has_karaoke = syllables.iter().any(|s| s.kind.is_some());
@@ -497,30 +517,11 @@ fn split_by_karaoke(ev: &AssEvent) -> Vec<(AssTime, AssTime, String)> {
             leading_tags = syl.tags;
             continue;
         }
-        let text = if syl.has_inline_tags() {
-            let mut t = String::with_capacity(
-                leading_tags.len() + syl.tags.len() + syl.text.len() + syl.inline_tags_byte_len(),
-            );
-            if !leading_tags.is_empty() {
-                t.push_str(&leading_tags);
-                leading_tags.clear();
-            }
-            t.push_str(&syl.tags);
-            syl.write_text_into(&mut t);
-            t
-        } else if leading_tags.is_empty() && syl.tags.is_empty() {
-            syl.text
-        } else {
-            let mut t = String::with_capacity(leading_tags.len() + syl.tags.len() + syl.text.len());
-            if !leading_tags.is_empty() {
-                t.push_str(&leading_tags);
-                leading_tags.clear();
-            }
-            t.push_str(&syl.tags);
-            t.push_str(&syl.text);
-            t
-        };
-        items.push((syl.kind, syl.duration_cs, text));
+        let kind = syl.kind;
+        let dur_cs = syl.duration_cs;
+        let has_content = !syl.text.is_empty() || syl.has_inline_tags();
+        let text = format_syllable_split_text(&mut leading_tags, syl);
+        items.push((kind, dur_cs, has_content, text));
     }
 
     if items.len() < 2 {
@@ -529,14 +530,30 @@ fn split_by_karaoke(ev: &AssEvent) -> Vec<(AssTime, AssTime, String)> {
 
     let mut out = Vec::with_capacity(items.len());
     let mut cursor = ev.start();
+    let mut carry_tags = String::new();
     let len = items.len();
     for i in 0..len {
         let kind = items[i].0;
         let dur_cs = items[i].1;
-        let text = std::mem::take(&mut items[i].2);
+        let has_content = items[i].2;
+        let mut text = std::mem::take(&mut items[i].3);
+        // An empty-text `\kt<N>` before another syllable (e.g. `{\an8}{\kt100\k20}a` or
+        // `{\b1\kt100\k20}b` or `{\kt100}{\kt150}b`) only repositions the cursor and carries
+        // its leading tags forward instead of emitting a phantom 0ms/empty row.
+        if kind == Some(KaraokeKind::Kt) && !has_content && i + 1 < len {
+            if !text.is_empty() {
+                carry_tags.push_str(&text);
+            }
+            cursor = ev.start().saturating_add_cs(dur_cs).min(ev.end());
+            continue;
+        }
+        if !carry_tags.is_empty() {
+            carry_tags.push_str(&text);
+            text = std::mem::take(&mut carry_tags);
+        }
         if kind == Some(KaraokeKind::Kt) {
             let s = ev.start().saturating_add_cs(dur_cs).min(ev.end());
-            if let Some(&(next_kind, next_dur, _)) = items.get(i + 1) {
+            if let Some(&(next_kind, next_dur, _, _)) = items.get(i + 1) {
                 if next_kind == Some(KaraokeKind::Kt) {
                     let e = ev.start().saturating_add_cs(next_dur).min(ev.end()).max(s);
                     out.push((s, e, text));
@@ -560,6 +577,9 @@ fn split_by_karaoke(ev: &AssEvent) -> Vec<(AssTime, AssTime, String)> {
             out.push((s, e, text));
             cursor = e;
         }
+    }
+    if out.len() < 2 {
+        return Vec::new();
     }
     out
 }
@@ -1103,6 +1123,84 @@ mod tests {
         assert_eq!(
             multi_texts,
             vec![r"{\an8}Thử{\b1}nghiệm{\i1}", r"{\c&H00FF00&}nhanh"]
+        );
+    }
+
+    #[test]
+    fn auto12_split_by_karaoke_prefix_kt_and_tags_do_not_emit_phantom_lines() {
+        // 1) Single visible syllable preceded by `{\an8}{\kt100\k20}` cannot split into 2 lines.
+        let mut single = ScriptFile::new_default();
+        single
+            .ensure_events_section_mut()
+            .push_event(AssEvent::dialogue(
+                AssTime::from_cs(0),
+                AssTime::from_cs(200),
+                r"{\an8}{\kt100\k20}OnlyOne",
+            ));
+        let cmd_single = split_line(&single, 0, SplitMode::ByKaraoke).expect("split single");
+        let EditCommand::Batch(single_cmds) = cmd_single else {
+            panic!("expected Batch");
+        };
+        assert!(
+            single_cmds.is_empty(),
+            "single visible syllable with \\kt prefix must not split: {single_cmds:?}"
+        );
+
+        // 2) `{\b1\kt100\k20}` keeps `{\b1}` on the syllable without a 0ms tag-only line.
+        let mut multi = ScriptFile::new_default();
+        multi
+            .ensure_events_section_mut()
+            .push_event(AssEvent::dialogue(
+                AssTime::from_cs(0),
+                AssTime::from_cs(200),
+                r"{\k30}a{\b1\kt100\k20}b",
+            ));
+        split_line(&multi, 0, SplitMode::ByKaraoke)
+            .expect("split multi")
+            .apply(&mut multi)
+            .expect("apply multi");
+        let evs: Vec<_> = multi.events().collect();
+        assert_eq!(evs.len(), 2);
+        assert_eq!(
+            (evs[0].start(), evs[0].end(), evs[0].text()),
+            (AssTime::from_cs(0), AssTime::from_cs(30), "a")
+        );
+        assert_eq!(
+            (evs[1].start(), evs[1].end(), evs[1].text()),
+            (AssTime::from_cs(100), AssTime::from_cs(120), r"{\b1}b")
+        );
+
+        // 3) Consecutive empty `\kt` tags (`{\kt100}{\kt150}`) advance cursor without an empty line.
+        let mut chain = ScriptFile::new_default();
+        chain
+            .ensure_events_section_mut()
+            .push_event(AssEvent::dialogue(
+                AssTime::from_cs(0),
+                AssTime::from_cs(200),
+                r"{\k30}a{\kt100}{\kt150}b",
+            ));
+        let sel = BTreeSet::from([0]);
+        split_selected_by_karaoke(&chain, &sel)
+            .expect("split chain")
+            .apply(&mut chain)
+            .expect("apply chain");
+        let chain_evs: Vec<_> = chain.events().collect();
+        assert_eq!(chain_evs.len(), 2);
+        assert_eq!(
+            (
+                chain_evs[0].start(),
+                chain_evs[0].end(),
+                chain_evs[0].text()
+            ),
+            (AssTime::from_cs(0), AssTime::from_cs(30), "a")
+        );
+        assert_eq!(
+            (
+                chain_evs[1].start(),
+                chain_evs[1].end(),
+                chain_evs[1].text()
+            ),
+            (AssTime::from_cs(150), AssTime::from_cs(200), "b")
         );
     }
 }

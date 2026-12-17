@@ -872,7 +872,7 @@ pub fn preprocess_script(
 fn find_style_ascii_ci(styles: &[&AssStyle], name: &str) -> Option<usize> {
     styles
         .iter()
-        .position(|st| st.name().eq_ignore_ascii_case(name))
+        .rposition(|st| st.name().eq_ignore_ascii_case(name))
 }
 
 #[inline]
@@ -880,7 +880,7 @@ fn find_furi_style_ascii_ci(styles: &[&AssStyle], base_name: &str) -> Option<usi
     let suffix = b"-furigana";
     let base_bytes = base_name.as_bytes();
     let target_len = base_bytes.len() + suffix.len();
-    styles.iter().position(|st| {
+    styles.iter().rposition(|st| {
         let s = st.name().as_bytes();
         s.len() == target_len
             && s[..base_bytes.len()].eq_ignore_ascii_case(base_bytes)
@@ -2635,5 +2635,41 @@ Dialogue: 0,0:00:06.00,0:00:08.00,Default,,0,0,0,,{\\t(0,500,\\an7)}{\\k20}Ignor
         let meta = collect_head(&script, None);
         assert_eq!(meta.res_x, 1280.0);
         assert_eq!(meta.res_y, 1024.0);
+    }
+
+    #[test]
+    fn auto08_duplicate_style_and_furigana_style_resolve_last() {
+        let raw = "\
+[Script Info]
+PlayResX: 1920
+PlayResY: 1080
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,30,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1
+Style: Dup,Arial,40,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,15,15,15,1
+Style: dup,Arial,80,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,7,35,25,45,1
+Style: Dup-furigana,Arial,16,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,1,1,2,10,10,10,1
+Style: dup-furigana,Arial,32,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,1,1,2,10,10,10,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:03.00,Dup,,0,0,0,,{\\k50}漢|か
+";
+        let script = ass_core::parse_ass(raw).value;
+        let out = preprocess_script(&script, &MonoExtents, true);
+        assert_eq!(out.lines.len(), 1);
+        let line = &out.lines[0];
+        assert_eq!(line.alignment, 7);
+        assert!((line.width - 20.0).abs() < 1e-6);
+        assert!((line.height - 40.0).abs() < 1e-6);
+        assert!((line.x - 35.0).abs() < 1e-6);
+        assert!((line.y - 45.0).abs() < 1e-6);
+
+        let syls = out.line_syllables(line);
+        let furi = &out.syllable_furigana(&syls[1])[0];
+        assert!(furi.used_furigana_style);
+        assert!((furi.width - 8.0).abs() < 1e-6);
+        assert!((furi.height - 16.0).abs() < 1e-6);
     }
 }

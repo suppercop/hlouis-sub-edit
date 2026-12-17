@@ -1715,6 +1715,120 @@ impl LuaAnalysis {
     };
 }
 
+#[inline]
+fn match_long_bracket_open(bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
+    if bytes.get(pos) != Some(&b'[') {
+        return None;
+    }
+    let mut eqs = 0usize;
+    let mut p = pos + 1;
+    while p < bytes.len() && bytes[p] == b'=' {
+        eqs += 1;
+        p += 1;
+    }
+    (bytes.get(p) == Some(&b'[')).then_some((eqs, p + 1))
+}
+
+#[inline]
+fn skip_long_bracket_body(bytes: &[u8], body_start: usize, eqs: usize) -> Option<usize> {
+    let mut i = body_start;
+    while i < bytes.len() {
+        if bytes[i] == b']' {
+            let mut k = i + 1;
+            let mut ceq = 0usize;
+            while k < bytes.len() && bytes[k] == b'=' && ceq < eqs {
+                ceq += 1;
+                k += 1;
+            }
+            if ceq == eqs && bytes.get(k) == Some(&b']') {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+#[inline]
+fn apply_line_bracket_key(key: &str, usage: &mut LuaTableUsage) {
+    match key {
+        "kara" => usage.need_line_kara = true,
+        "furi" => usage.need_line_furi = true,
+        "styleref" => usage.need_styleref = true,
+        _ => {}
+    }
+}
+
+#[inline]
+fn scan_line_bracket_access(
+    src: &str,
+    bytes: &[u8],
+    after_ident: usize,
+    usage: &mut LuaTableUsage,
+) {
+    let len = bytes.len();
+    let mut p = after_ident;
+    while p < len && bytes[p].is_ascii_whitespace() {
+        p += 1;
+    }
+    if bytes.get(p) != Some(&b'[') {
+        return;
+    }
+    if matches!(bytes.get(p + 1), Some(&b'[' | &b'=')) {
+        return;
+    }
+    p += 1;
+    while p < len && bytes[p].is_ascii_whitespace() {
+        p += 1;
+    }
+
+    let literal_key: Option<(&str, usize)> = match bytes.get(p).copied() {
+        Some(q @ (b'\'' | b'"')) => {
+            p += 1;
+            let key_start = p;
+            let mut has_escape = false;
+            let mut closed_end = None;
+            while p < len {
+                if bytes[p] == b'\\' {
+                    has_escape = true;
+                    p = (p + 2).min(len);
+                    continue;
+                }
+                if bytes[p] == q {
+                    closed_end = Some(p);
+                    p += 1;
+                    break;
+                }
+                p += 1;
+            }
+            match closed_end {
+                Some(end) if !has_escape => Some((&src[key_start..end], p)),
+                _ => None,
+            }
+        }
+        Some(b'[') => match_long_bracket_open(bytes, p).and_then(|(eqs, body_start)| {
+            let body_end = skip_long_bracket_body(bytes, body_start, eqs)?;
+            Some((&src[body_start..body_end], body_end + eqs + 2))
+        }),
+        _ => None,
+    };
+
+    if let Some((key, mut after_str)) = literal_key {
+        while after_str < len && bytes[after_str].is_ascii_whitespace() {
+            after_str += 1;
+        }
+        if bytes.get(after_str) == Some(&b']') {
+            apply_line_bracket_key(key, usage);
+            return;
+        }
+    }
+
+    // Dynamic or concatenated index (`line[k]`, `line["k".."ara"]`, etc.).
+    usage.need_line_kara = true;
+    usage.need_line_furi = true;
+    usage.need_styleref = true;
+}
+
 #[allow(clippy::too_many_lines)]
 fn analyze_lua_sources<'a>(sources: impl Iterator<Item = &'a str>) -> LuaAnalysis {
     let mut usage = LuaTableUsage {
@@ -1826,8 +1940,14 @@ fn analyze_lua_sources<'a>(sources: impl Iterator<Item = &'a str>) -> LuaAnalysi
                             return LuaAnalysis::ALL;
                         }
                         "aegisub" => need_aegisub_scope = true,
-                        "line" => usage.need_line = true,
-                        "orgline" => usage.need_orgline = true,
+                        "line" => {
+                            usage.need_line = true;
+                            scan_line_bracket_access(src, bytes, i, &mut usage);
+                        }
+                        "orgline" => {
+                            usage.need_orgline = true;
+                            scan_line_bracket_access(src, bytes, i, &mut usage);
+                        }
                         "basesyl" => usage.need_basesyl = true,
                         "char" => usage.need_char = true,
                         "styleref" | "styles" => usage.need_styleref = true,

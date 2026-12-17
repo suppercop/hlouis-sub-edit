@@ -52,11 +52,18 @@ fn strip_outer_parens(s: &str) -> &str {
         .map_or(t, str::trim)
 }
 
+#[inline]
+fn scale_factor(scale: u8) -> f32 {
+    f32::from(1u16 << u32::from(scale.saturating_sub(1).min(7)))
+}
+
 fn parse_clip_args(raw_args: &str, default_scale: u8) -> Option<ExtractedClip> {
     let inner = strip_outer_parens(raw_args);
     if inner.is_empty() {
         return None;
     }
+    let target_scale = default_scale.clamp(1, 8);
+    let factor = scale_factor(target_scale);
 
     // Check vector form: optional `scale, m ...` or direct `m ...`
     if let Some((scale_str, rest)) = inner.split_once(',') {
@@ -75,9 +82,15 @@ fn parse_clip_args(raw_args: &str, default_scale: u8) -> Option<ExtractedClip> {
         .first()
         .is_some_and(u8::is_ascii_alphabetic)
     {
+        // Unscaled vector clips default to ASS drawing scale 1; scale up when exporting `\p<N>`.
+        let drawing_cmds = if target_scale > 1 {
+            transform_drawing_commands(inner, factor, 0.0, 0.0)
+        } else {
+            inner.to_owned()
+        };
         return Some(ExtractedClip {
-            scale: default_scale.clamp(1, 8),
-            drawing_cmds: inner.to_owned(),
+            scale: target_scale,
+            drawing_cmds,
         });
     }
 
@@ -87,7 +100,7 @@ fn parse_clip_args(raw_args: &str, default_scale: u8) -> Option<ExtractedClip> {
     let mut rem = inner;
     while count < 4 {
         let (val, rest) = parse_leading_f32(rem)?;
-        nums[count] = val;
+        nums[count] = val * factor;
         count += 1;
         rem = rest;
     }
@@ -109,7 +122,7 @@ fn parse_clip_args(raw_args: &str, default_scale: u8) -> Option<ExtractedClip> {
     path.push(' ');
     write_f32_compact(&mut path, nums[3]);
     Some(ExtractedClip {
-        scale: default_scale.clamp(1, 8),
+        scale: target_scale,
         drawing_cmds: path,
     })
 }
@@ -150,7 +163,7 @@ fn build_shape_text(clip: &ExtractedClip, cfg: &ClipShapeConfig) -> String {
     out
 }
 
-fn shift_drawing_commands(cmds: &str, dx: f32, dy: f32) -> String {
+fn transform_drawing_commands(cmds: &str, scale_mult: f32, dx: f32, dy: f32) -> String {
     let mut out = String::with_capacity(cmds.len() + 16);
     let mut rem = cmds.trim();
     let mut expecting_x = true;
@@ -170,12 +183,16 @@ fn shift_drawing_commands(cmds: &str, dx: f32, dy: f32) -> String {
             continue;
         }
         if let Some((num, rest)) = parse_leading_f32(rem) {
-            let shifted = if expecting_x { num + dx } else { num + dy };
+            let transformed = if expecting_x {
+                num * scale_mult + dx
+            } else {
+                num * scale_mult + dy
+            };
             expecting_x = !expecting_x;
             if !out.is_empty() {
                 out.push(' ');
             }
-            write_f32_compact(&mut out, shifted);
+            write_f32_compact(&mut out, transformed);
             rem = rest;
         } else {
             break;
@@ -246,8 +263,8 @@ fn extract_drawing_shape(text: &str) -> Option<(u8, String)> {
     if trimmed.is_empty() {
         return None;
     }
-    let factor = f32::from(1u16 << u32::from(scale.saturating_sub(1).min(7)));
-    let shifted = shift_drawing_commands(trimmed, pos_x * factor, pos_y * factor);
+    let factor = scale_factor(scale);
+    let shifted = transform_drawing_commands(trimmed, 1.0, pos_x * factor, pos_y * factor);
     if shifted.is_empty() {
         None
     } else {
@@ -325,60 +342,69 @@ fn apply_shape_to_clip(
     rows: &[usize],
     cfg: &ClipShapeConfig,
 ) -> Option<(EditCommand, usize)> {
-    let mut shape_rows = Vec::new();
+    let mut shape_rows: Vec<(usize, u8, String)> = Vec::new();
     let mut non_shape_rows = Vec::new();
-    let mut first_shape: Option<(u8, String)> = None;
 
     for &idx in rows {
         let Some(ev) = sec.get_event(idx) else {
             continue;
         };
-        if let Some(shape) = extract_drawing_shape(ev.text()) {
-            if first_shape.is_none() {
-                first_shape = Some(shape);
-            }
-            shape_rows.push(idx);
+        if let Some((scale, drawing_cmds)) = extract_drawing_shape(ev.text()) {
+            shape_rows.push((idx, scale, drawing_cmds));
         } else {
             non_shape_rows.push(idx);
         }
     }
 
-    let (scale, drawing_cmds) = first_shape?;
-    let clip_tag = format_clip_tag(scale, &drawing_cmds, cfg.invert_clip);
+    if shape_rows.is_empty() {
+        return None;
+    }
+
     let mut cmds = Vec::new();
-
-    let targets = if non_shape_rows.is_empty() {
-        &shape_rows
-    } else {
-        &non_shape_rows
-    };
-
-    for &idx in targets {
-        let Some(ev) = sec.get_event(idx) else {
-            continue;
-        };
-        let before = ev.text();
-        let after = if non_shape_rows.is_empty() {
+    if non_shape_rows.is_empty() {
+        // When only drawing rows are selected, convert each row with its own drawing path.
+        for (idx, scale, drawing_cmds) in shape_rows {
+            let Some(ev) = sec.get_event(idx) else {
+                continue;
+            };
+            let before = ev.text();
+            let clip_tag = format_clip_tag(scale, &drawing_cmds, cfg.invert_clip);
             let pfx_len = if before.as_bytes().starts_with(b"{=") {
                 ass_core::extradata::event_extradata_prefix_len(before)
             } else {
                 0
             };
-            if pfx_len > 0 {
+            let after = if pfx_len > 0 {
                 format!("{}{{{clip_tag}}}", &before[..pfx_len])
             } else {
                 format!("{{{clip_tag}}}")
+            };
+            if after != before {
+                cmds.push(EditCommand::ModifyEventText {
+                    index: idx,
+                    before: before.to_owned(),
+                    after,
+                });
             }
-        } else {
+        }
+    } else {
+        // Explicit donor drawing + non-drawing target rows: apply the first drawing's clip to targets.
+        let (_, scale, ref drawing_cmds) = shape_rows[0];
+        let clip_tag = format_clip_tag(scale, drawing_cmds, cfg.invert_clip);
+        for idx in non_shape_rows {
+            let Some(ev) = sec.get_event(idx) else {
+                continue;
+            };
+            let before = ev.text();
             let cleaned = strip_matching_tags(before, |t| t == "clip" || t == "iclip");
-            inject_leading_tags(&cleaned, &clip_tag)
-        };
-        if after != before {
-            cmds.push(EditCommand::ModifyEventText {
-                index: idx,
-                before: before.to_owned(),
-                after,
-            });
+            let after = inject_leading_tags(&cleaned, &clip_tag);
+            if after != before {
+                cmds.push(EditCommand::ModifyEventText {
+                    index: idx,
+                    before: before.to_owned(),
+                    after,
+                });
+            }
         }
     }
 
@@ -592,6 +618,159 @@ mod tests {
         assert!(
             end_text.starts_with("{=9}{\\clip("),
             "in-place ShapeToClip lost prefix: {end_text}"
+        );
+    }
+
+    #[test]
+    fn auto04_shape_to_clip_all_drawing_rows_convert_independently() {
+        let mut s = ScriptFile::new_default();
+        let sec = s.ensure_events_section_mut();
+        sec.push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(100),
+            r"{\p1}m 0 0 l 10 0 10 10",
+        ));
+        sec.push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(100),
+            r"{\pos(20,30)\p2}m 0 0 l 40 0 40 20",
+        ));
+
+        let cfg = ClipShapeConfig {
+            direction: ClipShapeDirection::ShapeToClip,
+            ..ClipShapeConfig::default()
+        };
+        let (cmd, count) = apply_clip_shape(&s, &[0, 1], &cfg)
+            .expect("ok")
+            .expect("edit");
+        assert_eq!(count, 2);
+        cmd.apply(&mut s).expect("apply");
+        let sec = s.events_section().expect("sec");
+        assert_eq!(
+            sec.get_event(0).expect("e0").text(),
+            r"{\clip(m 0 0 l 10 0 10 10)}"
+        );
+        assert_eq!(
+            sec.get_event(1).expect("e1").text(),
+            r"{\clip(2,m 40 60 l 80 60 80 80)}"
+        );
+
+        // Explicit single donor + text target behavior remains intact.
+        let mut mixed = ScriptFile::new_default();
+        let msec = mixed.ensure_events_section_mut();
+        msec.push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(100),
+            r"{\p1}m 0 0 l 10 0 10 10",
+        ));
+        msec.push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(100),
+            "Target",
+        ));
+        let (mcmd, mcount) = apply_clip_shape(&mixed, &[0, 1], &cfg)
+            .expect("ok")
+            .expect("mixed");
+        assert_eq!(mcount, 1);
+        mcmd.apply(&mut mixed).expect("apply mixed");
+        let msec = mixed.events_section().expect("msec");
+        assert_eq!(
+            msec.get_event(0).expect("m0").text(),
+            r"{\p1}m 0 0 l 10 0 10 10"
+        );
+        assert_eq!(
+            msec.get_event(1).expect("m1").text(),
+            r"{\clip(m 0 0 l 10 0 10 10)}Target"
+        );
+    }
+
+    #[test]
+    fn auto04_clip_to_shape_scales_rect_and_unscaled_vector_at_nondefault_p() {
+        // Rectangular clip at \p2 (factor 2) and \p4 (factor 8).
+        for (scale, expected) in [
+            (
+                2u8,
+                r"{\an7\pos(0,0)\bord0\shad0\p2}m 20 40 l 220 40 220 140 20 140",
+            ),
+            (
+                4u8,
+                r"{\an7\pos(0,0)\bord0\shad0\p4}m 80 160 l 880 160 880 560 80 560",
+            ),
+        ] {
+            let mut s = ScriptFile::new_default();
+            s.ensure_events_section_mut().push_event(AssEvent::dialogue(
+                AssTime::ZERO,
+                AssTime::from_cs(100),
+                r"{\clip(10,20,110,70)}Hi",
+            ));
+            let cfg = ClipShapeConfig {
+                direction: ClipShapeDirection::ClipToShape,
+                insert_below_layer: false,
+                scale,
+                ..ClipShapeConfig::default()
+            };
+            let (cmd, n) = apply_clip_shape(&s, &[0], &cfg).expect("ok").expect("edit");
+            assert_eq!(n, 1);
+            cmd.apply(&mut s).expect("apply");
+            assert_eq!(
+                s.events().next().expect("e0").text(),
+                expected,
+                "rect clip scale {scale}"
+            );
+        }
+
+        // Unscaled vector clip (`\clip(m ...)`) has implicit ASS scale 1 -> must scale by 2^(p-1).
+        let mut vec_s = ScriptFile::new_default();
+        vec_s
+            .ensure_events_section_mut()
+            .push_event(AssEvent::dialogue(
+                AssTime::ZERO,
+                AssTime::from_cs(100),
+                r"{\clip(m 10 20 l 110 20 110 70 10 70)}Hi",
+            ));
+        let (vcmd, _) = apply_clip_shape(
+            &vec_s,
+            &[0],
+            &ClipShapeConfig {
+                direction: ClipShapeDirection::ClipToShape,
+                insert_below_layer: false,
+                scale: 2,
+                ..ClipShapeConfig::default()
+            },
+        )
+        .expect("ok")
+        .expect("vec");
+        vcmd.apply(&mut vec_s).expect("apply vec");
+        assert_eq!(
+            vec_s.events().next().expect("v0").text(),
+            r"{\an7\pos(0,0)\bord0\shad0\p2}m 20 40 l 220 40 220 140 20 140"
+        );
+
+        // Explicit-scale vector clip (`\clip(2,m ...)`) preserves its own subpixel coordinates.
+        let mut exp_s = ScriptFile::new_default();
+        exp_s
+            .ensure_events_section_mut()
+            .push_event(AssEvent::dialogue(
+                AssTime::ZERO,
+                AssTime::from_cs(100),
+                r"{\clip(2,m 20 40 l 220 40 220 140 20 140)}Hi",
+            ));
+        let (ecmd, _) = apply_clip_shape(
+            &exp_s,
+            &[0],
+            &ClipShapeConfig {
+                direction: ClipShapeDirection::ClipToShape,
+                insert_below_layer: false,
+                scale: 1,
+                ..ClipShapeConfig::default()
+            },
+        )
+        .expect("ok")
+        .expect("exp");
+        ecmd.apply(&mut exp_s).expect("apply exp");
+        assert_eq!(
+            exp_s.events().next().expect("ex0").text(),
+            r"{\an7\pos(0,0)\bord0\shad0\p2}m 20 40 l 220 40 220 140 20 140"
         );
     }
 }

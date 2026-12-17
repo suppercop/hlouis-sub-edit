@@ -1135,22 +1135,26 @@ pub fn import_svg_to_ass_events(
     }
 
     if cfg.merge_same_color {
-        let mut merged_order: Vec<PaintKey> = Vec::new();
-        let mut merged_paths: HashMap<PaintKey, String> = HashMap::new();
+        // Merge only adjacent shapes with identical PaintKey so interleaved colors keep painter z-order.
+        let mut events = Vec::with_capacity(shapes.len());
+        let mut current: Option<(PaintKey, String)> = None;
         for shape in shapes {
-            if let Some(existing) = merged_paths.get_mut(&shape.key) {
-                existing.push(' ');
-                existing.push_str(&shape.ass_path);
-            } else {
-                merged_order.push(shape.key);
-                merged_paths.insert(shape.key, shape.ass_path);
+            match current {
+                Some((key, ref mut path)) if key == shape.key => {
+                    path.push(' ');
+                    path.push_str(&shape.ass_path);
+                }
+                Some((prev_key, prev_path)) => {
+                    events.push(shape_to_event(prev_key, &prev_path, cfg));
+                    current = Some((shape.key, shape.ass_path));
+                }
+                None => {
+                    current = Some((shape.key, shape.ass_path));
+                }
             }
         }
-        let mut events = Vec::with_capacity(merged_order.len());
-        for key in merged_order {
-            if let Some(path) = merged_paths.remove(&key) {
-                events.push(shape_to_event(key, &path, cfg));
-            }
+        if let Some((key, path)) = current {
+            events.push(shape_to_event(key, &path, cfg));
         }
         Ok(events)
     } else {
@@ -1214,5 +1218,28 @@ mod tests {
             <rect x="0" y="0" width="10" height="10" fill="#aébcd" stroke="#ữ12345" stroke-width="1"/>
         </svg>"##;
         let _ = import_svg_to_ass_events(svg, &SvgImportConfig::default());
+    }
+
+    #[test]
+    fn auto06_merge_same_color_merges_adjacent_only_preserving_painter_order() {
+        let svg = r##"<svg viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg">
+            <rect x="0" y="0" width="40" height="40" fill="#ff0000"/>
+            <rect x="5" y="5" width="30" height="30" fill="#ff0000"/>
+            <circle cx="20" cy="20" r="10" fill="#0000ff"/>
+            <rect x="15" y="15" width="10" height="10" fill="#ff0000"/>
+        </svg>"##;
+        let events = import_svg_to_ass_events(svg, &SvgImportConfig::default()).expect("svg");
+        assert_eq!(
+            events.len(),
+            3,
+            "adjacent red pair merges, but interleaved red after blue stays on top: {events:?}"
+        );
+        assert!(events[0].text().contains(r"\1c&H0000FF&"));
+        assert!(events[0].text().contains("m 0 0"));
+        assert!(events[0].text().contains("m 5 5"));
+        assert!(!events[0].text().contains("m 15 15"));
+        assert!(events[1].text().contains(r"\1c&HFF0000&"));
+        assert!(events[2].text().contains(r"\1c&H0000FF&"));
+        assert!(events[2].text().contains("m 15 15"));
     }
 }

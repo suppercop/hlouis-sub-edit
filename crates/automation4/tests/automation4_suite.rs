@@ -2794,3 +2794,102 @@ fn opus_26_bg_runner_reaps_worker_handle_and_drops_cleanly() {
     drop(busy_runner);
     assert!(cancel_flag.load(std::sync::atomic::Ordering::Relaxed));
 }
+
+#[test]
+fn auto09_reload_script_invalidates_validation_vm_cache_for_include_helpers() {
+    let tmp = TempDir::new().expect("tempdir");
+    let autoload = tmp.path().join("autoload");
+    let include = tmp.path().join("include");
+    fs::create_dir_all(&autoload).expect("mkdir autoload");
+    fs::create_dir_all(&include).expect("mkdir include");
+
+    let helper_path = include.join("helper.lua");
+    fs::write(&helper_path, "ALLOW_MACRO = false\n").expect("write helper false");
+
+    let script_path = autoload.join("inc_val.lua");
+    fs::write(
+        &script_path,
+        r#"
+script_name = "IncludeValidation"
+include("helper.lua")
+local function run_it(subs, sel) end
+local function can_run(subs, sel) return ALLOW_MACRO end
+aegisub.register_macro("IncVal/Run", "desc", run_it, can_run)
+"#,
+    )
+    .expect("write main script");
+
+    let mut host = isolated_host(&[&autoload], AutomationSandboxPolicy::default());
+    let sid = host.scripts()[0].script_id.clone();
+    let mid = host.macros()[0].macro_id.clone();
+    let script = sample_script();
+
+    let vals1 = host.validate_all_macros(&script, &[0], Some(0));
+    assert_eq!(vals1.get(&mid).copied(), Some(false));
+
+    // Modify only the included helper while main script source hash/length remains identical.
+    fs::write(&helper_path, "ALLOW_MACRO = true\n").expect("write helper true");
+    host.reload_script(&sid).expect("reload_script");
+    let mid2 = host.macros()[0].macro_id.clone();
+    let vals2 = host.validate_all_macros(&script, &[0], Some(0));
+    assert_eq!(
+        vals2.get(&mid2).copied(),
+        Some(true),
+        "reload_script must evict stale validation VM cache when included helper changes"
+    );
+
+    // remove_script + load_script must likewise not reuse stale cached validation VM.
+    fs::write(&helper_path, "ALLOW_MACRO = false\n").expect("write helper false again");
+    assert!(host.remove_script(&sid));
+    host.load_script(&script_path)
+        .expect("reload via load_script");
+    let mid3 = host.macros()[0].macro_id.clone();
+    let vals3 = host.validate_all_macros(&script, &[0], Some(0));
+    assert_eq!(vals3.get(&mid3).copied(), Some(false));
+}
+
+#[test]
+fn auto09_reload_all_surfaces_read_dir_error_and_preserves_prior_registry() {
+    let tmp = TempDir::new().expect("tempdir");
+    let autoload_good = tmp.path().join("autoload_good");
+    fs::create_dir_all(&autoload_good).expect("mkdir good");
+    fs::write(
+        autoload_good.join("good.lua"),
+        r#"
+script_name = "Good"
+aegisub.register_macro("Good/Macro", "desc", function(subs, sel) end)
+"#,
+    )
+    .expect("write good");
+
+    let missing_dir = tmp.path().join("missing_autoload");
+    let bad_file = tmp.path().join("not_a_directory.txt");
+    fs::write(&bad_file, "not a dir").expect("write bad file");
+
+    // Nonexistent autoload directory is cleanly ignored alongside valid directories.
+    let mut host = isolated_host(
+        &[&autoload_good, &missing_dir],
+        AutomationSandboxPolicy::default(),
+    );
+    assert_eq!(host.scripts().len(), 1);
+    assert_eq!(host.macros().len(), 1);
+    assert_eq!(host.macros()[0].name, "Good/Macro");
+
+    // A regular file (true non-NotFound directory enumeration error) must return Err
+    // and keep previously loaded valid scripts/macros intact.
+    host.set_isolated_dirs(
+        vec![autoload_good.clone(), bad_file],
+        vec![autoload_good],
+        Vec::new(),
+    );
+    let err = host
+        .reload_all()
+        .expect_err("non-directory autoload path must surface Io error");
+    assert!(
+        matches!(err, AutomationError::Io { .. }),
+        "expected AutomationError::Io, got {err:?}"
+    );
+    assert_eq!(host.scripts().len(), 1);
+    assert_eq!(host.macros().len(), 1);
+    assert_eq!(host.macros()[0].name, "Good/Macro");
+}

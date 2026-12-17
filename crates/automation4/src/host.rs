@@ -1075,6 +1075,14 @@ fn clear_validation_cache_for_host(host_id: u64) {
     });
 }
 
+fn clear_validation_cache_for_script(host_id: u64, script_id: &str) {
+    VALIDATION_VM_CACHE.with(|cache| {
+        cache
+            .borrow_mut()
+            .retain(|(hid, sid), _| !(*hid == host_id && sid == script_id));
+    });
+}
+
 /// Central host managing discovered Lua Automation 4 scripts, macros, filters, and execution.
 pub struct AutomationHost {
     host_id: u64,
@@ -1211,11 +1219,12 @@ impl AutomationHost {
 
     /// Clears and reloads all bundled, autoload, and explicit `.lua` scripts cleanly.
     pub fn reload_all(&mut self) -> Result<usize, AutomationError> {
-        self.scripts.clear();
-        self.macros.clear();
-        self.filters.clear();
-        self.validation_cache.clear();
-        clear_validation_cache_for_host(self.host_id);
+        // Stage into cleared vectors while retaining the prior registry so any true
+        // autoload `read_dir` / directory-metadata failure restores valid entries intact.
+        let prev_scripts = std::mem::take(&mut self.scripts);
+        let prev_macros = std::mem::take(&mut self.macros);
+        let prev_filters = std::mem::take(&mut self.filters);
+        let prev_validation_cache = std::mem::take(&mut self.validation_cache);
 
         if self.include_bundled {
             let inc_dirs = self.include_dirs.clone();
@@ -1235,8 +1244,16 @@ impl AutomationHost {
         let mut seen_paths = HashSet::new();
         let autoloads = self.autoload_dirs.clone();
         for dir in autoloads {
-            self.scan_autoload_dir(&dir, &mut seen_paths)?;
+            if let Err(err) = self.scan_autoload_dir(&dir, &mut seen_paths) {
+                self.scripts = prev_scripts;
+                self.macros = prev_macros;
+                self.filters = prev_filters;
+                self.validation_cache = prev_validation_cache;
+                return Err(err);
+            }
         }
+
+        clear_validation_cache_for_host(self.host_id);
 
         let explicit = self.explicit_scripts.clone();
         for path in explicit {
@@ -1273,6 +1290,9 @@ impl AutomationHost {
             .map(|s| (s.info.path.clone(), s.info.is_autoload));
         match found {
             Some((Some(path), is_autoload)) => {
+                // Evict cached validation VMs across the host because included helper files
+                // may have changed without altering the top-level script's source hash.
+                clear_validation_cache_for_host(self.host_id);
                 if let Err(err) = self.load_script_internal(&path, is_autoload) {
                     let _ = self.remove_script_by_id(script_id);
                     let filename = path
@@ -1306,23 +1326,45 @@ impl AutomationHost {
         dir: &Path,
         seen_paths: &mut HashSet<PathBuf>,
     ) -> Result<(), AutomationError> {
-        if !dir.is_dir() {
-            return Ok(());
+        match fs::metadata(dir) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                return Err(AutomationError::Io {
+                    path: dir.to_path_buf(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::NotADirectory,
+                        "autoload path is not a directory",
+                    ),
+                });
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => {
+                return Err(AutomationError::Io {
+                    path: dir.to_path_buf(),
+                    source: err,
+                });
+            }
         }
-        let mut entries: Vec<PathBuf> = fs::read_dir(dir)
-            .map_err(|source| AutomationError::Io {
+        let mut entries = Vec::new();
+        let read_dir = fs::read_dir(dir).map_err(|source| AutomationError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+        for entry_res in read_dir {
+            let entry = entry_res.map_err(|source| AutomationError::Io {
                 path: dir.to_path_buf(),
                 source,
-            })?
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .filter(|p| {
-                p.is_file()
-                    && p.extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| e.eq_ignore_ascii_case("lua"))
-            })
-            .collect();
+            })?;
+            let path = entry.path();
+            if path.is_file()
+                && path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("lua"))
+            {
+                entries.push(path);
+            }
+        }
         entries.sort();
         let mut dirs_for_script = self.include_dirs.clone();
         dirs_for_script.push(dir.to_path_buf());
@@ -1465,6 +1507,7 @@ impl AutomationHost {
         self.macros.retain(|m| m.script_id != script_id);
         self.filters.retain(|f| f.script_id != script_id);
         self.validation_cache.clear();
+        clear_validation_cache_for_script(self.host_id, script_id);
         self.scripts.len() < before
     }
 
