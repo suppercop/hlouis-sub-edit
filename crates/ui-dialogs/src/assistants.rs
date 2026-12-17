@@ -192,6 +192,7 @@ pub struct StylingAssistantState {
     pub set_style_buf: String,
     pub seek_to_line: bool,
     pub request_focus: bool,
+    pub error_message: Option<String>,
     counter_key: Option<(usize, usize, i18n_catalog::Locale)>,
     counter_buf: String,
     hint_buf: String,
@@ -207,6 +208,7 @@ impl PartialEq for StylingAssistantState {
             && self.set_style_buf == other.set_style_buf
             && self.seek_to_line == other.seek_to_line
             && self.request_focus == other.request_focus
+            && self.error_message == other.error_message
     }
 }
 
@@ -223,6 +225,7 @@ impl Default for StylingAssistantState {
             set_style_buf: "Default".to_owned(),
             seek_to_line: true,
             request_focus: false,
+            error_message: None,
             counter_key: None,
             counter_buf: String::with_capacity(16),
             hint_buf: String::with_capacity(32),
@@ -715,7 +718,7 @@ pub(crate) fn show_find_or_replace_dialog(
                 ui.add_space(3.0);
                 let rep_lbl = catalog
                     .get("dlg-find-replace-next")
-                    .unwrap_or("Replace next");
+                    .unwrap_or("Replace Next");
                 if ui
                     .add_enabled(valid, egui::Button::new(rep_lbl).min_size(btn_size))
                     .clicked()
@@ -1306,6 +1309,18 @@ pub(crate) fn show_styling_assistant_dialog(
 ) -> Option<DialogAction> {
     let mut out = None;
     let sa = &mut host.styling_assistant;
+    let (pre_ctrl_home, pre_ctrl_end, pre_f8, pre_f9) = if ui.is_enabled() {
+        ui.input_mut(|i| {
+            (
+                i.consume_key(Modifiers::CTRL, Key::Home),
+                i.consume_key(Modifiers::CTRL, Key::End),
+                i.consume_key(Modifiers::NONE, Key::F8),
+                i.consume_key(Modifiers::NONE, Key::F9),
+            )
+        })
+    } else {
+        (false, false, false, false)
+    };
 
     cyber_card_tight(
         ui,
@@ -1374,11 +1389,13 @@ pub(crate) fn show_styling_assistant_dialog(
                                 && let Some(st) = sa.available_styles.get(idx)
                             {
                                 sa.set_style_buf.clone_from(st);
+                                sa.error_message = None;
                                 out = Some(DialogAction::StylingSetStyle(st.clone()));
                             } else if let Some(idx) = clicked_idx
                                 && let Some(st) = sa.available_styles.get(idx)
                             {
                                 sa.set_style_buf.clone_from(st);
+                                sa.error_message = None;
                                 sa.request_focus = true;
                             }
                         });
@@ -1398,12 +1415,20 @@ pub(crate) fn show_styling_assistant_dialog(
                             .id(set_id)
                             .desired_width(ui.available_width()),
                     );
+                    if set_resp.changed() {
+                        sa.error_message = None;
+                    }
                     focus_first_on_open(ui, ActiveDialog::StylingAssistant, &set_resp);
                     if sa.request_focus {
                         set_resp.request_focus();
                         sa.request_focus = false;
                     }
-                    if let Some(matched) =
+                    if let Some(err) = sa.error_message.as_deref() {
+                        ui.add(
+                            egui::Label::new(RichText::new(err).small().color(rgba(palette.error)))
+                                .wrap(),
+                        );
+                    } else if let Some(matched) =
                         match_style_completion(&sa.available_styles, &sa.set_style_buf)
                         && !sa.set_style_buf.trim().is_empty()
                         && !matched.eq_ignore_ascii_case(sa.set_style_buf.trim())
@@ -1503,7 +1528,6 @@ pub(crate) fn show_styling_assistant_dialog(
             !non_text_focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
         let pgup = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageUp));
         let pgdn = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageDown));
-        let f8 = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F8));
         let text_focused = ui.ctx().memory(|m| m.has_focus(sa_style_id));
         let home = !text_focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Home));
         let end = !text_focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::End));
@@ -1519,9 +1543,9 @@ pub(crate) fn show_styling_assistant_dialog(
             out = Some(DialogAction::StylingPrevLine);
         } else if pgdn {
             out = Some(DialogAction::StylingNextLine);
-        } else if f8 || home {
+        } else if pre_f8 || pre_ctrl_home || home {
             out = Some(DialogAction::StylingPlayVideo);
-        } else if end {
+        } else if pre_f9 || pre_ctrl_end || end {
             out = Some(DialogAction::StylingPlayAudio);
         }
     }
@@ -1722,7 +1746,18 @@ pub(crate) fn show_translation_assistant_dialog(
     // Intercept keyboard shortcuts before TextEdit::multiline consumes Enter / Shift+Enter,
     // unless a non-text button/control currently holds keyboard focus.
     // Disabled assistant widgets still have access to the viewport's raw key events.
-    let (shift_enter, plain_enter, insert_key, ctrl_delete, pgup, pgdn, f8) = if ui.is_enabled() {
+    let (
+        shift_enter,
+        plain_enter,
+        insert_key,
+        ctrl_delete,
+        pgup,
+        pgdn,
+        f8,
+        f9,
+        ctrl_home,
+        ctrl_end,
+    ) = if ui.is_enabled() {
         let non_text_focused = ui.ctx().memory(|m| m.focused().is_some_and(|f| f != tr_id));
         ui.input_mut(|i| {
             (
@@ -1733,10 +1768,15 @@ pub(crate) fn show_translation_assistant_dialog(
                 i.consume_key(Modifiers::NONE, Key::PageUp),
                 i.consume_key(Modifiers::NONE, Key::PageDown),
                 i.consume_key(Modifiers::NONE, Key::F8),
+                i.consume_key(Modifiers::NONE, Key::F9),
+                i.consume_key(Modifiers::CTRL, Key::Home),
+                i.consume_key(Modifiers::CTRL, Key::End),
             )
         })
     } else {
-        (false, false, false, false, false, false, false)
+        (
+            false, false, false, false, false, false, false, false, false, false,
+        )
     };
 
     if shift_enter {
@@ -1889,9 +1929,9 @@ pub(crate) fn show_translation_assistant_dialog(
             out = Some(DialogAction::TranslationPrevLine);
         } else if pgdn {
             out = Some(DialogAction::TranslationNextLine);
-        } else if f8 || home {
+        } else if f8 || ctrl_home || home {
             out = Some(DialogAction::TranslationPlayVideo);
-        } else if end {
+        } else if f9 || ctrl_end || end {
             out = Some(DialogAction::TranslationPlayAudio);
         }
     }

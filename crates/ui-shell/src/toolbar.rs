@@ -518,9 +518,14 @@ impl ToolbarStripCache {
                 slot.push_str(catalog.get(state_key).unwrap_or(state_fallback));
             } else if def.icon == ToolbarIcon::Undo && (target_second || undo_desc.is_some()) {
                 if let Some(desc) = undo_desc {
-                    if !catalog.format_into("menu-edit-undo-named", &[("action", desc)], slot) {
+                    let loc = crate::undo_i18n::localize_undo_description(desc, catalog);
+                    if !catalog.format_into(
+                        "menu-edit-undo-named",
+                        &[("action", loc.as_ref())],
+                        slot,
+                    ) {
                         slot.push_str("Undo ");
-                        slot.push_str(desc);
+                        slot.push_str(loc.as_ref());
                     }
                 } else {
                     slot.push_str(catalog.get(def.ftl_key).unwrap_or(def.fallback_en));
@@ -537,9 +542,14 @@ impl ToolbarStripCache {
                 }
             } else if def.icon == ToolbarIcon::Redo && (target_second || redo_desc.is_some()) {
                 if let Some(desc) = redo_desc {
-                    if !catalog.format_into("menu-edit-redo-named", &[("action", desc)], slot) {
+                    let loc = crate::undo_i18n::localize_undo_description(desc, catalog);
+                    if !catalog.format_into(
+                        "menu-edit-redo-named",
+                        &[("action", loc.as_ref())],
+                        slot,
+                    ) {
                         slot.push_str("Redo ");
-                        slot.push_str(desc);
+                        slot.push_str(loc.as_ref());
                     }
                 } else {
                     slot.push_str(catalog.get(def.ftl_key).unwrap_or(def.fallback_en));

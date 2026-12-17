@@ -415,6 +415,9 @@ pub struct SecondSubController {
     active_filter: LineFilter,
     /// Last `(commit_id, non_text_revision, amend_text_active)` synchronized into `index`.
     last_indexed_state: (u64, u64, bool),
+    /// Monotonic revision counter bumped whenever the second-subtitle content or index is updated,
+    /// used by [`SecondSubPanelCache`] so consecutive keystrokes never freeze the preview (`[C3]`).
+    amend_revision: u64,
     /// Reusable scratch vector for zero-alloc queries.
     match_scratch: Vec<MatchHit>,
     /// Last commit ID enqueued for background autosave.
@@ -448,6 +451,7 @@ impl SecondSubController {
             main_classes_rev: None,
             active_filter: LineFilter::All,
             last_indexed_state: sync_state,
+            amend_revision: 0,
             match_scratch: Vec::with_capacity(8),
             autosave_enqueued_commit: None,
             show_grid_column: false,
@@ -480,6 +484,7 @@ impl SecondSubController {
             main_classes_rev: None,
             active_filter: LineFilter::All,
             last_indexed_state: sync_state,
+            amend_revision: 0,
             match_scratch: Vec::with_capacity(8),
             autosave_enqueued_commit: None,
             show_grid_column: false,
@@ -641,6 +646,14 @@ impl SecondSubController {
             self.index.update_row(row, start_cs, end_cs, None);
         }
         self.last_indexed_state = index_sync_key(&self.doc);
+        self.amend_revision = self.amend_revision.wrapping_add(1);
+    }
+
+    /// Monotonic revision counter incremented on every second-subtitle mutation or index sync.
+    #[inline]
+    #[must_use]
+    pub const fn amend_revision(&self) -> u64 {
+        self.amend_revision
     }
 
     /// Sets the active grid [`LineFilter`] (`All` / `Dialogue` / `Karaoke`) scoping panel and
@@ -798,6 +811,7 @@ impl SecondSubController {
             self.index.rebuild_from_script(self.doc.script());
         }
         self.last_indexed_state = state;
+        self.amend_revision = self.amend_revision.wrapping_add(1);
     }
 
     /// Queries all matching second-subtitle lines for `main_ev` at `main_row`, sorted by
@@ -961,6 +975,62 @@ impl SecondSubController {
         )?;
         self.update_second_row(sec_row);
         Ok(Some(sec_row))
+    }
+
+    /// Multi-row variant of [`Self::apply_main_timing_to_second`] (`[H6]`): applies each selected
+    /// main row's timing to its best-matched second-subtitle row in a single atomic undo step on
+    /// the second undo stack (deduplicating repeated matches to the same second row).
+    pub fn apply_main_timings_to_second(
+        &mut self,
+        main_script: &ScriptFile,
+        main_rows: &[usize],
+    ) -> Result<Vec<usize>, SecondSubError> {
+        if self.mode != SecondSubMode::Editable {
+            return Err(SecondSubError::ReadOnly);
+        }
+        self.sync_index();
+        let mut seen_sec: Vec<usize> = Vec::with_capacity(main_rows.len());
+        let mut cmds: Vec<EditCommand> = Vec::with_capacity(main_rows.len());
+        for &main_row in main_rows {
+            let Some(main_ev) = script_get_event(main_script, main_row) else {
+                continue;
+            };
+            let Some(hit) = self.best_match_for_main_event(main_row, main_ev) else {
+                continue;
+            };
+            if seen_sec.contains(&hit.second_row) {
+                continue;
+            }
+            let Some(sec_ev) = script_get_event(self.doc.script(), hit.second_row) else {
+                continue;
+            };
+            seen_sec.push(hit.second_row);
+            cmds.push(build_use_timing_command(
+                hit.second_row,
+                sec_ev,
+                main_ev.start(),
+                main_ev.end(),
+            ));
+        }
+        if cmds.is_empty() {
+            return Ok(Vec::new());
+        }
+        let batch = if cmds.len() == 1 {
+            cmds.remove(0)
+        } else {
+            EditCommand::Batch(cmds)
+        };
+        self.doc.commit(
+            "Use main timing",
+            batch,
+            CommitType::TIMES.union(CommitType::TEXT),
+        )?;
+        if seen_sec.len() == 1 {
+            self.update_second_row(seen_sec[0]);
+        } else {
+            self.sync_index();
+        }
+        Ok(seen_sec)
     }
 
     /// Applies an edit command to the second subtitle (rejected in `ReferenceOnly` mode).
@@ -1877,5 +1947,50 @@ mod tests {
             opened.doc.script().events().next().expect("cue").text(),
             "Xin chào"
         );
+    }
+
+    #[test]
+    fn w24_h6_apply_main_timings_to_second_supports_multi_selection_and_undo() {
+        let mut main = ScriptFile::new_default();
+        let msec = main.ensure_events_section_mut();
+        msec.push_event(AssEvent::dialogue(
+            AssTime::from_cs(100),
+            AssTime::from_cs(250),
+            "M1",
+        ));
+        msec.push_event(AssEvent::dialogue(
+            AssTime::from_cs(400),
+            AssTime::from_cs(550),
+            "M2",
+        ));
+
+        let mut second = ScriptFile::new_default();
+        let ssec = second.ensure_events_section_mut();
+        ssec.push_event(AssEvent::dialogue(
+            AssTime::from_cs(120),
+            AssTime::from_cs(280),
+            "S1",
+        ));
+        ssec.push_event(AssEvent::dialogue(
+            AssTime::from_cs(420),
+            AssTime::from_cs(580),
+            "S2",
+        ));
+
+        let mut ctrl = SecondSubController::from_script(second, None, SecondSubFormat::Ass);
+        ctrl.set_mode(SecondSubMode::Editable);
+        let updated = ctrl
+            .apply_main_timings_to_second(&main, &[0, 1])
+            .expect("multi-row apply");
+        assert_eq!(updated, vec![0, 1]);
+        let evs: Vec<_> = ctrl.doc.script().events().collect();
+        assert_eq!((evs[0].start().as_cs(), evs[0].end().as_cs()), (100, 250));
+        assert_eq!((evs[1].start().as_cs(), evs[1].end().as_cs()), (400, 550));
+
+        // Single undo restores both rows atomically.
+        assert!(ctrl.undo().expect("undo"));
+        let evs: Vec<_> = ctrl.doc.script().events().collect();
+        assert_eq!((evs[0].start().as_cs(), evs[0].end().as_cs()), (120, 280));
+        assert_eq!((evs[1].start().as_cs(), evs[1].end().as_cs()), (420, 580));
     }
 }

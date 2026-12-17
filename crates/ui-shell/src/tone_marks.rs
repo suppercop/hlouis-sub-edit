@@ -98,10 +98,15 @@ impl AppShell {
                 self.doc.commit(desc, cmd, CommitType::TEXT)?;
                 self.sync_grid_after_structural_edit();
             }
-            let style = target.as_code();
+            let style_code = target.as_code();
+            let style_key = match target {
+                ToneStyle::Modern => "tone-style-modern",
+                _ => "tone-style-traditional",
+            };
+            let style = self.catalog.get(style_key).unwrap_or(style_code).to_owned();
             self.set_status_localized(
                 "status-tone-marks-normalized",
-                &[("count", &count.to_string()), ("style", style)],
+                &[("count", &count.to_string()), ("style", &style)],
                 &format!("Normalized tone marks in {count} line(s) ({style})"),
             );
         }

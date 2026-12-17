@@ -337,6 +337,7 @@ pub fn show_paste_over(
         let mut action = PasteOverAction::None;
         let weak_color = ui.visuals().weak_text_color();
         let hud_colors = crate::hud::hud_colors_from_visuals(ui.visuals());
+        let popup_was_open = egui::Popup::is_any_open(ui.ctx());
         let a11y = cfg!(debug_assertions) || ui.ctx().has_accesskit_node(egui::accesskit_root_id());
         let avail_w = ui.available_width();
 
@@ -381,6 +382,16 @@ pub fn show_paste_over(
                 action = PasteOverAction::Cancel;
             }
         });
+
+        if action == PasteOverAction::None && can_apply {
+            let non_text_focused =
+                ui.ctx().memory(|m| m.focused().is_some()) && !ui.ctx().egui_wants_keyboard_input();
+            if !non_text_focused
+                && ui_theme::modal::consume_dialog_key(ui, popup_was_open, egui::Key::Enter)
+            {
+                action = PasteOverAction::Apply(state.mask);
+            }
+        }
 
         action
     })

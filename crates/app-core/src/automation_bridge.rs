@@ -125,22 +125,35 @@ fn configure_host_paths_and_policy(app: &mut EditorApp) {
 
 /// Ensures bundled/autoload/extra `.lua` scripts have been loaded cleanly at least once.
 pub fn ensure_loaded(app: &mut EditorApp) {
+    let _ = ensure_loaded_checked(app);
+}
+
+fn ensure_loaded_checked(app: &mut EditorApp) -> Result<(), String> {
     if app.automation.initialized {
-        return;
+        return Ok(());
     }
     configure_host_paths_and_policy(app);
-    if let Err(err) = app.automation.host.reload_all() {
-        app.shell.ring_log.push(LogRecord {
-            timestamp_ms: now_millis(),
-            level: LogLevel::Error,
-            target: "automation".to_owned(),
-            message: err.to_string(),
-        });
-    }
+    let reload_err = match app.automation.host.reload_all() {
+        Ok(_) => None,
+        Err(err) => {
+            let msg = err.to_string();
+            app.shell.ring_log.push(LogRecord {
+                timestamp_ms: now_millis(),
+                level: LogLevel::Error,
+                target: "automation".to_owned(),
+                message: msg.clone(),
+            });
+            Some(msg)
+        }
+    };
     log_script_load_errors(&app.shell.ring_log, &app.automation.host.scripts());
     sync_ui_state(app);
     app.automation.initialized = true;
     app.automation.last_validation_key = None;
+    match reload_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 /// Synchronizes `ui-shell`'s dynamic Automation menu entries and Manager dialog tables.
@@ -230,6 +243,38 @@ pub fn on_automation_menu_open(app: &mut EditorApp) {
     app.automation.last_validation_key = Some(key);
 }
 
+fn run_automation_reload_all(app: &mut EditorApp) -> Result<bool, AppError> {
+    app.automation.initialized = false;
+    app.automation.last_validation_key = None;
+    app.automation.cached_script = None;
+    if let Err(err_str) = ensure_loaded_checked(app) {
+        let msg = app.fmt_msg(
+            "err-auto-reload-failed",
+            &[("error", &err_str)],
+            &format!("Failed to reload Automation scripts: {err_str}"),
+        );
+        app.shell.dialogs.automation_mgr.status_msg = Some(msg.clone());
+        if app.shell.dialogs.open == Some(ActiveDialog::AutomationManager) {
+            app.notify_dialog_inline_error(msg);
+            return Ok(true);
+        }
+        app.notify_error(msg.clone());
+        return Err(AppError::Edit(msg));
+    }
+    let count_s = app.automation.host.scripts().len().to_string();
+    let mut msg = String::new();
+    if !app
+        .shell
+        .catalog
+        .format_into("status-auto-reloaded", &[("count", &count_s)], &mut msg)
+    {
+        msg = format!("Reloaded {count_s} Automation script(s)");
+    }
+    app.shell.dialogs.automation_mgr.status_msg = Some(msg.clone());
+    app.notify_status(msg);
+    Ok(true)
+}
+
 /// Handles Automation host/dialog commands (`Ok(true)` if handled).
 pub(crate) fn try_run_command(app: &mut EditorApp, cmd_id: &str) -> Result<bool, AppError> {
     match cmd_id {
@@ -241,24 +286,7 @@ pub(crate) fn try_run_command(app: &mut EditorApp, cmd_id: &str) -> Result<bool,
             app.last_open_dialog = app.shell.dialogs.open;
             Ok(true)
         }
-        "automation/reload" => {
-            app.automation.initialized = false;
-            app.automation.last_validation_key = None;
-            app.automation.cached_script = None;
-            ensure_loaded(app);
-            let count_s = app.automation.host.scripts().len().to_string();
-            let mut msg = String::new();
-            if !app.shell.catalog.format_into(
-                "status-auto-reloaded",
-                &[("count", &count_s)],
-                &mut msg,
-            ) {
-                msg = format!("Reloaded {count_s} Automation script(s)");
-            }
-            app.shell.dialogs.automation_mgr.status_msg = Some(msg.clone());
-            app.notify_status(msg);
-            Ok(true)
-        }
+        "automation/reload" => run_automation_reload_all(app),
         "dialog/automation/open_folder" => {
             ensure_loaded(app);
             if let Some(dir) = app.automation.host.autoload_dirs().first().cloned() {

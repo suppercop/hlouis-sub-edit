@@ -405,12 +405,25 @@ fn render_dummy_video_grid(ui: &mut Ui, state: &mut DummyVideoDialogState, catal
             ui.label(color_lbl);
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    ui_theme::exact_color_edit_button_srgb_localized(
+                    let color_resp = ui_theme::exact_color_edit_button_srgb_localized(
                         ui,
                         "dummy_vid_color",
                         &mut state.config.color_rgb,
                         catalog,
                     );
+                    let a11y_lbl = catalog
+                        .get("dlg-dummy-color-a11y")
+                        .unwrap_or("Dummy video color");
+                    let [cr, cg, cb] = state.config.color_rgb;
+                    color_resp.widget_info(|| {
+                        let mut info = egui::WidgetInfo::labeled(
+                            egui::Role::ColorWell,
+                            ui.is_enabled(),
+                            a11y_lbl,
+                        );
+                        info.current_text_value = Some(format!("#{cr:02x}{cg:02x}{cb:02x}ff"));
+                        info
+                    });
                     ui.add_space(4.0);
                     ui.checkbox(&mut state.config.checkerboard, chk_lbl);
                 });

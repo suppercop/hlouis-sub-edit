@@ -2200,6 +2200,10 @@ pub(crate) fn run_unsaved_save_and_continue(
     skip_main_save: bool,
     skip_second_save: bool,
 ) -> Result<(), AppError> {
+    let revert_main_only = matches!(
+        app.shell.file_menu.pending_unsaved_action.as_ref(),
+        Some(UnsavedPendingAction::Revert)
+    );
     let mkv_targets = match app.shell.file_menu.pending_unsaved_action.as_ref() {
         Some(UnsavedPendingAction::ApplyMkvReplacement { main, second }) => Some((*main, *second)),
         _ => None,
@@ -2232,14 +2236,18 @@ pub(crate) fn run_unsaved_save_and_continue(
             Err(e) => return Err(e),
         }
     }
-    let save_second = mkv_targets.map_or_else(
-        || {
-            app.second_sub
-                .as_ref()
-                .is_some_and(crate::second_sub_bridge::second_sub_has_unsaved_changes)
-        },
-        |(_, second)| second,
-    );
+    let save_second = if revert_main_only {
+        false
+    } else {
+        mkv_targets.map_or_else(
+            || {
+                app.second_sub
+                    .as_ref()
+                    .is_some_and(crate::second_sub_bridge::second_sub_has_unsaved_changes)
+            },
+            |(_, second)| second,
+        )
+    };
     if !skip_second_save && save_second {
         match app.save_second_subtitle_or_save_as() {
             Ok(true) => {}
@@ -2303,6 +2311,9 @@ fn run_pending_unsaved_action(
         }
         UnsavedPendingAction::OpenRecent(path) => {
             open_recent_or_drop_batch(app, &path, ctx)?;
+        }
+        UnsavedPendingAction::Revert => {
+            app.execute_command("edit/revert_confirmed")?;
         }
         UnsavedPendingAction::Exit => {
             app.close_confirmed = true;

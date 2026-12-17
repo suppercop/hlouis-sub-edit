@@ -23,7 +23,8 @@ struct PanelCacheKey {
     main_non_text_rev: u64,
     second_commit_id: u64,
     second_non_text_rev: u64,
-    second_amend_active: bool,
+    second_amend_rev: u64,
+    second_ctrl_rev: u64,
     index_rev: u64,
     mode: SecondSubMode,
     edit_target: EditTarget,
@@ -77,12 +78,30 @@ impl SecondSubPanelCache {
         main_non_text_rev: u64,
         second: &SecondSubController,
     ) {
+        // Monotonic non-zero tag while an un-flushed amend is active (incorporating commit_id,
+        // line index, and zero-alloc 64-bit FNV-1a content hash) vs 0 when settled so every
+        // keystroke — including same-length replacements — invalidates cleanly (`[C3]`).
+        let second_amend_rev = match second.doc.amended_text_line() {
+            Some((line_idx, txt)) => {
+                let mut text_hash: u64 = 0xcbf2_9ce4_8422_2325;
+                for &b in txt.as_bytes() {
+                    text_hash ^= u64::from(b);
+                    text_hash = text_hash.wrapping_mul(0x0100_0000_01b3);
+                }
+                (second.doc.commit_id().wrapping_add(1).rotate_left(17)
+                    ^ ((line_idx as u64).wrapping_add(1).rotate_left(37))
+                    ^ text_hash)
+                    | 1
+            }
+            None => 0,
+        };
         let key = PanelCacheKey {
             main_row,
             main_non_text_rev,
             second_commit_id: second.doc.commit_id(),
             second_non_text_rev: second.doc.non_text_revision(),
-            second_amend_active: second.doc.amended_text_line().is_some(),
+            second_amend_rev,
+            second_ctrl_rev: second.amend_revision(),
             index_rev: second.index.revision(),
             mode: second.mode,
             edit_target: second.edit_target,
@@ -310,5 +329,38 @@ mod tests {
             gen0,
             "panel cache must not rebuild when main_non_text_rev is unchanged"
         );
+    }
+
+    #[test]
+    fn w24_c3_panel_cache_updates_on_every_consecutive_amend_keystroke() {
+        let main = make_script(&[(100, 300, "Main")]);
+        let second = make_script(&[(100, 300, "Start")]);
+        let mut ctrl = SecondSubController::from_script(second, None, SecondSubFormat::Ass);
+        ctrl.set_mode(crate::SecondSubMode::Editable);
+        ctrl.set_edit_target(EditTarget::Second);
+
+        let mut cache = SecondSubPanelCache::new();
+        cache.refresh(&main, Some(0), 0, &ctrl);
+        assert_eq!(cache.rows()[0].text, "Start");
+
+        for (step, next) in ["A", "AB", "ABC", "ABCD", "ABC", "Start", "Xtart", "XtarZ"]
+            .iter()
+            .enumerate()
+        {
+            ctrl.doc.amend_text(0, "typing", next).expect("amend_text");
+            let gen_before = cache.generation();
+            cache.refresh(&main, Some(0), 0, &ctrl);
+            assert_ne!(
+                cache.generation(),
+                gen_before,
+                "step {step} ({next:?}): panel cache must refresh on every keystroke"
+            );
+            assert_eq!(cache.rows()[0].text, *next);
+        }
+
+        // Steady-state re-refresh with zero edits must NOT rebuild.
+        let gen_steady = cache.generation();
+        cache.refresh(&main, Some(0), 0, &ctrl);
+        assert_eq!(cache.generation(), gen_steady);
     }
 }

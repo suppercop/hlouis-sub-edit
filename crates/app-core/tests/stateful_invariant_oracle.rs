@@ -781,8 +781,7 @@ fn vector2_stateful_invariant_monkey_oracle_25_seeds_x_150_steps() {
                     2 => {
                         op_name = "hlouis/clean_whitespace";
                         app.shell.execute_command("hlouis/clean_whitespace");
-                        app.shell.dialogs.open = None;
-                        let _ = app.execute_command("hlouis/clean_whitespace");
+                        let _ = app.execute_command("dialog/hlouis_clean/apply");
                         expect_undo_roundtrip = true;
                     }
                     3 => {

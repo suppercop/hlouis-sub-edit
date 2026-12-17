@@ -644,13 +644,26 @@ fn apply_row_primary_click(
     row_idx: usize,
     row_rect: Rect,
     pointer_pos: Option<Pos2>,
+    text_col_bounds: Option<(f32, f32)>,
+    ppp: f32,
     shift_down: bool,
     ctrl_down: bool,
     action: &mut Option<GridAction>,
 ) {
-    let clicked_fold = state.model.fold_header_at(row_idx).is_some()
-        && pointer_pos.is_some_and(|p| p.x <= row_rect.left() + 14.0);
-    if clicked_fold {
+    let fold_hdr = state.model.fold_header_at(row_idx);
+    let clicked_gutter =
+        fold_hdr.is_some() && pointer_pos.is_some_and(|p| p.x <= row_rect.left() + 14.0);
+    let clicked_pill = if let (Some((true, total_cnt)), Some(p), Some((col_cx, col_w))) =
+        (fold_hdr, pointer_pos, text_col_bounds)
+    {
+        state
+            .ascii_galleys
+            .fold_badge_x_range(total_cnt.saturating_sub(1), col_cx, col_w, ppp)
+            .is_some_and(|(left, right)| p.x >= left && p.x <= right)
+    } else {
+        false
+    };
+    if clicked_gutter || clicked_pill {
         if state.model.toggle_fold_at(row_idx) {
             *action = Some(GridAction::FoldChanged);
         }
@@ -884,114 +897,190 @@ pub fn show_subtitle_grid_with_second_sub(
     let ppp = ui.ctx().pixels_per_point();
     if state.filter.open {
         let mut changed = false;
-        let mut any_filter_focus = false;
-        let qf_resp = ui_theme::cyber_well_frame(palette)
-            .inner_margin(egui::Margin::symmetric(6, 2))
-            .show(ui, |ui| {
-                ui.visuals_mut().extreme_bg_color = rgba(palette.panel_bg);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    let filter_lbl = ui.label(
-                        egui::RichText::new(catalog.get("grid-filter-label").unwrap_or("Filter:"))
+        let id_style = ui.make_persistent_id("grid_qf_style");
+        let id_actor = ui.make_persistent_id("grid_qf_actor");
+        let id_effect = ui.make_persistent_id("grid_qf_effect");
+        let id_text = ui.make_persistent_id("grid_qf_text");
+        let prev_focused = ui.ctx().memory(egui::Memory::focused);
+        let prev_filter_focus = prev_focused
+            .is_some_and(|f| f == id_style || f == id_actor || f == id_effect || f == id_text);
+        let mut esc_closed = false;
+        let mut step_dir: Option<isize> = None;
+        if ui.is_enabled() && prev_filter_focus {
+            if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                esc_closed = true;
+            } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Enter)) {
+                step_dir = Some(-1);
+            } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
+                step_dir = Some(1);
+            }
+        }
+        if esc_closed {
+            let was_active = state.filter.is_active();
+            state.filter.clear();
+            state.filter.open = false;
+            if let Some(f) = prev_focused {
+                ui.ctx().memory_mut(|m| m.surrender_focus(f));
+            }
+            if was_active {
+                state.apply_quick_filter(script);
+                action = Some(GridAction::SelectionChanged {
+                    active: state.model.active_row(),
+                });
+            }
+        } else {
+            let mut any_filter_focus = false;
+            let qf_resp = ui_theme::cyber_well_frame(palette)
+                .inner_margin(egui::Margin::symmetric(6, 2))
+                .show(ui, |ui| {
+                    ui.visuals_mut().extreme_bg_color = rgba(palette.panel_bg);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let filter_lbl = ui.label(
+                            egui::RichText::new(
+                                catalog.get("grid-filter-label").unwrap_or("Filter:"),
+                            )
                             .small()
                             .strong(),
-                    );
-                    let r_style = ui
-                        .add(
-                            egui::TextEdit::singleline(&mut state.filter.style)
+                        );
+                        let r_style = ui
+                            .add(
+                                egui::TextEdit::singleline(&mut state.filter.style)
+                                    .id(id_style)
+                                    .desired_width(72.0)
+                                    .hint_text(catalog.get("grid-col-style").unwrap_or("Style")),
+                            )
+                            .labelled_by(filter_lbl.id);
+                        let r_actor = ui.add(
+                            egui::TextEdit::singleline(&mut state.filter.actor)
+                                .id(id_actor)
                                 .desired_width(72.0)
-                                .hint_text(catalog.get("grid-col-style").unwrap_or("Style")),
-                        )
-                        .labelled_by(filter_lbl.id);
-                    let r_actor = ui.add(
-                        egui::TextEdit::singleline(&mut state.filter.actor)
-                            .desired_width(72.0)
-                            .hint_text(catalog.get("grid-col-actor").unwrap_or("Actor")),
-                    );
-                    let r_effect = ui.add(
-                        egui::TextEdit::singleline(&mut state.filter.effect)
-                            .desired_width(72.0)
-                            .hint_text(catalog.get("grid-col-effect").unwrap_or("Effect")),
-                    );
-                    let r_text = ui.add(
-                        egui::TextEdit::singleline(&mut state.filter.text)
-                            .desired_width(130.0)
-                            .hint_text(catalog.get("grid-col-text").unwrap_or("Text")),
-                    );
-                    any_filter_focus = r_style.has_focus()
-                        || r_actor.has_focus()
-                        || r_effect.has_focus()
-                        || r_text.has_focus();
-                    changed |= r_style.changed()
-                        || r_actor.changed()
-                        || r_effect.changed()
-                        || r_text.changed();
-                    if ui
-                        .selectable_label(
-                            state.filter.overlaps_only,
-                            catalog.get("grid-filter-overlaps").unwrap_or("Overlaps"),
-                        )
-                        .on_hover_text(
-                            catalog
-                                .get("grid-filter-overlaps-tip")
-                                .unwrap_or("Show only overlapping lines"),
-                        )
-                        .clicked()
-                    {
-                        state.filter.overlaps_only = !state.filter.overlaps_only;
-                        changed = true;
-                    }
-                    if ui
-                        .add_enabled(
-                            state.filter.is_active(),
-                            egui::Button::new(catalog.get("grid-filter-clear").unwrap_or("Clear"))
+                                .hint_text(catalog.get("grid-col-actor").unwrap_or("Actor")),
+                        );
+                        let r_effect = ui.add(
+                            egui::TextEdit::singleline(&mut state.filter.effect)
+                                .id(id_effect)
+                                .desired_width(72.0)
+                                .hint_text(catalog.get("grid-col-effect").unwrap_or("Effect")),
+                        );
+                        let r_text = ui.add(
+                            egui::TextEdit::singleline(&mut state.filter.text)
+                                .id(id_text)
+                                .desired_width(130.0)
+                                .hint_text(catalog.get("grid-col-text").unwrap_or("Text")),
+                        );
+                        any_filter_focus = r_style.has_focus()
+                            || r_actor.has_focus()
+                            || r_effect.has_focus()
+                            || r_text.has_focus();
+                        changed |= r_style.changed()
+                            || r_actor.changed()
+                            || r_effect.changed()
+                            || r_text.changed();
+                        if ui
+                            .selectable_label(
+                                state.filter.overlaps_only,
+                                catalog.get("grid-filter-overlaps").unwrap_or("Overlaps"),
+                            )
+                            .on_hover_text(
+                                catalog
+                                    .get("grid-filter-overlaps-tip")
+                                    .unwrap_or("Show only overlapping lines"),
+                            )
+                            .clicked()
+                        {
+                            state.filter.overlaps_only = !state.filter.overlaps_only;
+                            changed = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                state.filter.is_active(),
+                                egui::Button::new(
+                                    catalog.get("grid-filter-clear").unwrap_or("Clear"),
+                                )
                                 .small(),
-                        )
-                        .clicked()
-                    {
-                        state.filter.clear();
-                        changed = true;
-                    }
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{}/{}",
-                            state.model.visible_row_count(),
-                            state.model.row_count()
-                        ))
-                        .small()
-                        .weak(),
-                    );
-                    if ui
-                        .small_button("×")
-                        .on_hover_text(
-                            catalog
-                                .get("grid-filter-close-tip")
-                                .unwrap_or("Close filter bar"),
-                        )
-                        .clicked()
-                    {
-                        state.filter.open = false;
-                    }
+                            )
+                            .clicked()
+                        {
+                            state.filter.clear();
+                            changed = true;
+                        }
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{}/{}",
+                                state.model.visible_row_count(),
+                                state.model.row_count()
+                            ))
+                            .small()
+                            .weak(),
+                        );
+                        if ui
+                            .small_button("×")
+                            .on_hover_text(
+                                catalog
+                                    .get("grid-filter-close-tip")
+                                    .unwrap_or("Close filter bar"),
+                            )
+                            .clicked()
+                        {
+                            state.filter.open = false;
+                        }
+                    });
                 });
-            });
-        ui_theme::paint_cyber_elevation_edges(
-            ui.painter(),
-            snap_rect_px(qf_resp.response.rect, ppp),
-            palette,
-            0,
-            3.0,
-        );
-        if ui.is_enabled()
-            && any_filter_focus
-            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-        {
-            state.filter.open = false;
-        }
-        if changed {
-            state.apply_quick_filter(script);
-            action = Some(GridAction::SelectionChanged {
-                active: state.model.active_row(),
-            });
+            ui_theme::paint_cyber_elevation_edges(
+                ui.painter(),
+                snap_rect_px(qf_resp.response.rect, ppp),
+                palette,
+                0,
+                3.0,
+            );
+            if ui.is_enabled()
+                && (any_filter_focus || !ui.ctx().egui_wants_keyboard_input())
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                let was_active = state.filter.is_active();
+                state.filter.clear();
+                state.filter.open = false;
+                if was_active {
+                    changed = true;
+                }
+            }
+            if changed {
+                state.apply_quick_filter(script);
+                action = Some(GridAction::SelectionChanged {
+                    active: state.model.active_row(),
+                });
+            } else if let Some(dir) = step_dir {
+                let vis_len = state.model.visible_row_count();
+                if vis_len > 0 {
+                    let cur_vis = state
+                        .model
+                        .active_row()
+                        .and_then(|r| state.model.visible_index_of(r));
+                    let next_vis = match (cur_vis, dir >= 0) {
+                        (Some(v), true) => (v + 1) % vis_len,
+                        (Some(v), false) => {
+                            if v == 0 {
+                                vis_len - 1
+                            } else {
+                                v - 1
+                            }
+                        }
+                        (None, true) => 0,
+                        (None, false) => vis_len - 1,
+                    };
+                    if let Some(target_row) = state.model.logical_row_at_visible(next_vis) {
+                        state.model.click(target_row);
+                        state.scroll_to_active_requested = true;
+                        action = Some(GridAction::SelectionChanged {
+                            active: state.model.active_row(),
+                        });
+                    }
+                }
+                if let Some(f) = prev_focused {
+                    ui.ctx().memory_mut(|m| m.request_focus(f));
+                }
+            }
         }
     }
     if state.model.line_filter() != LineFilter::All && state.model.is_line_class_dirty() {
@@ -3038,12 +3127,18 @@ pub fn show_subtitle_grid_with_second_sub(
                 }
                 if resp.clicked() {
                     ctx_menu_close = true;
+                    let text_col_bounds = active_cols
+                        .iter()
+                        .find(|c| c.0 == GridColumn::Text)
+                        .map(|&(_, _, tx_rel, tx_w)| (body_left + tx_rel, tx_w));
                     apply_row_primary_click(
                         ui,
                         state,
                         row_idx,
                         row_rect,
                         resp.interact_pointer_pos(),
+                        text_col_bounds,
+                        ppp,
                         shift_down,
                         ctrl_down,
                         &mut action,
@@ -3112,6 +3207,10 @@ pub fn show_subtitle_grid_with_second_sub(
                         Pos2::new(batch_rect.left(), top),
                         Pos2::new(batch_rect.right(), top + row_height),
                     );
+                    let text_col_bounds = active_cols
+                        .iter()
+                        .find(|c| c.0 == GridColumn::Text)
+                        .map(|&(_, _, tx_rel, tx_w)| (body_left + tx_rel, tx_w));
                     ctx_menu_close = true;
                     apply_row_primary_click(
                         ui,
@@ -3119,6 +3218,8 @@ pub fn show_subtitle_grid_with_second_sub(
                         row_idx,
                         row_rect,
                         Some(pos),
+                        text_col_bounds,
+                        ppp,
                         shift_down,
                         ctrl_down,
                         &mut action,

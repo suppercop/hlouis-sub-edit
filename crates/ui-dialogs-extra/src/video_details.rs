@@ -147,7 +147,21 @@ fn readonly_detail_row(ui: &mut Ui, label: &str, value: &str, field_w: f32) {
             .desired_width(field_w)
             .clip_text(true),
     )
-    .labelled_by(lbl.id);
+    .labelled_by(lbl.id)
+    .on_hover_text(value);
+    ui.end_row();
+}
+
+fn readonly_wrapped_detail_row(ui: &mut Ui, label: &str, value: &str, field_w: f32) {
+    let lbl = ui.label(label);
+    let mut ro = value;
+    ui.add(
+        TextEdit::multiline(&mut ro)
+            .desired_width(field_w)
+            .desired_rows(1),
+    )
+    .labelled_by(lbl.id)
+    .on_hover_text(value);
     ui.end_row();
 }
 
@@ -250,8 +264,17 @@ fn paint_video_details_core_group(
         .num_columns(2)
         .spacing([10.0, 5.0])
         .show(ui, |ui| {
-            for (key, fallback, value) in rows {
-                readonly_detail_row(ui, catalog.get(key).unwrap_or(fallback), value, field_w);
+            for (idx, (key, fallback, value)) in rows.into_iter().enumerate() {
+                if idx == 0 {
+                    readonly_wrapped_detail_row(
+                        ui,
+                        catalog.get(key).unwrap_or(fallback),
+                        value,
+                        field_w,
+                    );
+                } else {
+                    readonly_detail_row(ui, catalog.get(key).unwrap_or(fallback), value, field_w);
+                }
             }
         });
 }
@@ -340,12 +363,12 @@ fn paint_video_details_tech_group(
 /// Renders the Video Details dialog into `ui`. Returns `true` when `OK` is clicked or Escape/Enter pressed.
 pub fn show_video_details(ui: &mut Ui, info: &VideoDetailsInfo, catalog: &Catalog) -> bool {
     let popup_was_open = egui::Popup::is_any_open(ui.ctx());
-    let field_w = (ui.available_width() - 165.0).max(180.0);
 
     let video_title = catalog.get("dlg-vdetails-group-video").unwrap_or("Video");
     crate::hud::cyber_card_visuals(ui, video_title, |ui| {
         crate::hud::cyber_well_visuals(ui, |ui| {
-            paint_video_details_core_group(ui, info, catalog, field_w);
+            let inner_field_w = (ui.available_width() - 165.0).max(140.0);
+            paint_video_details_core_group(ui, info, catalog, inner_field_w);
         });
     });
 
@@ -355,7 +378,8 @@ pub fn show_video_details(ui: &mut Ui, info: &VideoDetailsInfo, catalog: &Catalo
         .unwrap_or("Technical Details");
     crate::hud::cyber_card_visuals(ui, tech_title, |ui| {
         crate::hud::cyber_well_visuals(ui, |ui| {
-            paint_video_details_tech_group(ui, info, catalog, field_w);
+            let inner_field_w = (ui.available_width() - 165.0).max(140.0);
+            paint_video_details_tech_group(ui, info, catalog, inner_field_w);
         });
     });
 

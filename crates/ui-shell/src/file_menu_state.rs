@@ -57,6 +57,7 @@ pub enum UnsavedPendingAction {
     OpenAutosaved,
     ApplyMkvReplacement { main: bool, second: bool },
     OpenRecent(PathBuf),
+    Revert,
     Exit,
 }
 
@@ -1017,6 +1018,23 @@ impl AppShell {
         self.dialogs.open = Some(ActiveDialog::FontsCheck);
     }
 
+    fn queue_or_prompt_unsaved(
+        &mut self,
+        any_dirty: bool,
+        action: UnsavedPendingAction,
+        clean_cmd: &str,
+        dedup: bool,
+    ) {
+        if any_dirty {
+            self.file_menu.pending_unsaved_action = Some(action);
+            self.dialogs.open = Some(ActiveDialog::UnsavedChangesPrompt);
+        } else if dedup {
+            self.push_pending_command_dedup(clean_cmd);
+        } else {
+            self.pending_commands.push(clean_cmd.to_owned());
+        }
+    }
+
     /// Handles File menu commands that manage shell-side prompts or dialogs, returning `true` if
     /// handled.
     pub(crate) fn try_handle_file_menu_command(&mut self, cmd_id: &str) -> bool {
@@ -1024,32 +1042,30 @@ impl AppShell {
             self.doc.is_dirty() || self.file_menu.second_sub_dirty || self.has_unsaved_draft();
         match cmd_id {
             "subtitle/new" | "file/new" => {
-                if any_dirty {
-                    self.file_menu.pending_unsaved_action =
-                        Some(UnsavedPendingAction::NewSubtitles);
-                    self.dialogs.open = Some(ActiveDialog::UnsavedChangesPrompt);
-                } else {
-                    self.pending_commands.push("subtitle/new".to_owned());
-                }
+                self.queue_or_prompt_unsaved(
+                    any_dirty,
+                    UnsavedPendingAction::NewSubtitles,
+                    "subtitle/new",
+                    false,
+                );
                 true
             }
             "subtitle/open" | "file/open" => {
-                if any_dirty {
-                    self.file_menu.pending_unsaved_action =
-                        Some(UnsavedPendingAction::OpenSubtitles);
-                    self.dialogs.open = Some(ActiveDialog::UnsavedChangesPrompt);
-                } else {
-                    self.push_pending_command_dedup("subtitle/open");
-                }
+                self.queue_or_prompt_unsaved(
+                    any_dirty,
+                    UnsavedPendingAction::OpenSubtitles,
+                    "subtitle/open",
+                    true,
+                );
                 true
             }
             "subtitle/open/charset" => {
-                if any_dirty {
-                    self.file_menu.pending_unsaved_action = Some(UnsavedPendingAction::OpenCharset);
-                    self.dialogs.open = Some(ActiveDialog::UnsavedChangesPrompt);
-                } else {
-                    self.push_pending_command_dedup("subtitle/open/charset");
-                }
+                self.queue_or_prompt_unsaved(
+                    any_dirty,
+                    UnsavedPendingAction::OpenCharset,
+                    "subtitle/open/charset",
+                    true,
+                );
                 true
             }
             "subtitle/open/autosave" => {
@@ -1073,19 +1089,20 @@ impl AppShell {
                 true
             }
             "subtitle/open/recent" => {
-                if any_dirty {
-                    let path = self
-                        .file_menu
+                let path = if any_dirty {
+                    self.file_menu
                         .pending_recent_open
                         .take()
-                        .unwrap_or_default();
-                    self.file_menu.pending_unsaved_action =
-                        Some(UnsavedPendingAction::OpenRecent(path));
-                    self.dialogs.open = Some(ActiveDialog::UnsavedChangesPrompt);
+                        .unwrap_or_default()
                 } else {
-                    self.pending_commands
-                        .push("subtitle/open/recent".to_owned());
-                }
+                    PathBuf::new()
+                };
+                self.queue_or_prompt_unsaved(
+                    any_dirty,
+                    UnsavedPendingAction::OpenRecent(path),
+                    "subtitle/open/recent",
+                    false,
+                );
                 true
             }
             "app/exit" => {
@@ -1097,12 +1114,23 @@ impl AppShell {
                     self.settings.general.save_on_close && self.file_menu.second_sub_has_path;
                 let must_prompt =
                     (main_dirty && !auto_saved_main) || (sec_dirty && !auto_saved_second);
-                if must_prompt {
-                    self.file_menu.pending_unsaved_action = Some(UnsavedPendingAction::Exit);
-                    self.dialogs.open = Some(ActiveDialog::UnsavedChangesPrompt);
-                } else {
-                    self.pending_commands.push("app/exit".to_owned());
-                }
+                self.queue_or_prompt_unsaved(
+                    must_prompt,
+                    UnsavedPendingAction::Exit,
+                    "app/exit",
+                    false,
+                );
+                true
+            }
+            "edit/revert" => {
+                let main_dirty =
+                    (self.doc.is_dirty() || self.has_unsaved_draft()) && self.doc.path().is_some();
+                self.queue_or_prompt_unsaved(
+                    main_dirty,
+                    UnsavedPendingAction::Revert,
+                    "edit/revert_confirmed",
+                    false,
+                );
                 true
             }
             "app/new_window" => {
@@ -1117,6 +1145,9 @@ impl AppShell {
     pub(crate) fn show_unsaved_prompt_in_shell(&mut self, ui: &mut Ui) -> Option<DialogAction> {
         let (main_dirty, sec_dirty) = match self.file_menu.pending_unsaved_action.as_ref() {
             Some(UnsavedPendingAction::ApplyMkvReplacement { main, second }) => (*main, *second),
+            Some(UnsavedPendingAction::Revert) => {
+                (self.doc.is_dirty() || self.has_unsaved_draft(), false)
+            }
             _ => (
                 self.doc.is_dirty() || self.has_unsaved_draft(),
                 self.file_menu.second_sub_dirty,
