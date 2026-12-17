@@ -83,6 +83,18 @@ pub fn open_txt_with_options(
     if text.is_empty() {
         return Err(SubtitleFormatError::EmptyInput);
     }
+    let has_cr = crate::validate_decoded_subtitle_text_with_cr(text, false)?;
+    open_txt_with_options_unchecked(text, opts, Some(has_cr))
+}
+
+pub(crate) fn open_txt_with_options_unchecked(
+    text: &str,
+    opts: &TxtImportOptions,
+    known_has_cr: Option<bool>,
+) -> Result<(ScriptFile, Vec<String>), SubtitleFormatError> {
+    if text.is_empty() {
+        return Err(SubtitleFormatError::EmptyInput);
+    }
 
     // Only a header identifies an auxiliary file. Later lines may be real comments
     // (including continuation lines produced by our own TXT exporter).
@@ -92,7 +104,9 @@ pub fn open_txt_with_options(
         ));
     }
 
-    let (has_bom, line_ending, body) = crate::strip_bom_and_detect_line_ending(text);
+    let (has_bom, line_ending, body) =
+        crate::strip_bom_and_detect_line_ending_known_cr(text, known_has_cr);
+    let has_cr = known_has_cr.unwrap_or_else(|| body.contains('\r'));
     let mut script = ScriptFile::new_default();
     script.has_bom = has_bom;
     script.line_ending = line_ending;
@@ -100,7 +114,7 @@ pub fn open_txt_with_options(
     let mut current_actor = String::new();
     let sec = script.ensure_events_section_mut();
 
-    for mut value in crate::split_lines_any(body) {
+    for mut value in crate::split_lines_any_known_cr(body, has_cr) {
         if value.is_empty() {
             if opts.include_blank_lines {
                 sec.push_event(AssEvent::dialogue(AssTime::ZERO, AssTime::ZERO, ""));

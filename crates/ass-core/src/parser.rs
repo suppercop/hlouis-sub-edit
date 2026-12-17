@@ -14,7 +14,7 @@ use std::sync::Arc;
 #[must_use]
 pub fn parse_ass_bytes(bytes: &[u8]) -> (ParseOutcome<ScriptFile>, DetectedEncoding) {
     let (text, encoding) = decode_bytes_cow(bytes);
-    let mut outcome = parse_ass_inner(&text, !encoding.has_bom);
+    let mut outcome = parse_ass_inner(&text, !encoding.has_bom, None);
     outcome.value.has_bom = encoding.has_bom;
     if encoding.had_errors {
         outcome.warnings.push(ParseWarning {
@@ -31,7 +31,14 @@ pub fn parse_ass_bytes(bytes: &[u8]) -> (ParseOutcome<ScriptFile>, DetectedEncod
 /// Parses an ASS script string losslessly while tolerating malformed lines and collecting warnings.
 #[must_use]
 pub fn parse_ass(input: &str) -> ParseOutcome<ScriptFile> {
-    parse_ass_inner(input, true)
+    parse_ass_inner(input, true, None)
+}
+
+/// Parses an ASS script string losslessly when the caller already knows whether `input`
+/// contains any `'\r'` bytes, avoiding a redundant full-buffer scan on LF-only files.
+#[must_use]
+pub fn parse_ass_with_known_cr(input: &str, has_cr: bool) -> ParseOutcome<ScriptFile> {
+    parse_ass_inner(input, true, Some(has_cr))
 }
 
 struct EventIdBatch {
@@ -107,7 +114,59 @@ fn maybe_section_header(raw_line: &str, current: Option<&Section>) -> Option<Sec
     valid_header.then(|| start_section(raw_line, trimmed))
 }
 
-fn parse_ass_inner(input: &str, strip_bom: bool) -> ParseOutcome<ScriptFile> {
+#[derive(Default)]
+struct SeenSections {
+    events: bool,
+    styles: bool,
+}
+
+#[inline]
+fn handle_section_header(
+    next_sec: &Section,
+    seen: &mut SeenSections,
+    ev_default_fmt: &mut bool,
+    ev_cols: &mut CustomEventColumns,
+    style_cols: &mut Vec<StyleCol>,
+    line_no: usize,
+    warnings: &mut Vec<ParseWarning>,
+) {
+    match next_sec {
+        Section::Events(ev_sec) => {
+            if seen.events {
+                warnings.push(ParseWarning {
+                    line: line_no,
+                    message: format!(
+                        "Duplicate {} section header; earlier events section will be shadowed",
+                        ev_sec.header.trim()
+                    ),
+                });
+            }
+            seen.events = true;
+            *ev_default_fmt = true;
+            ev_cols.reset();
+        }
+        Section::Styles(styles_sec) => {
+            if seen.styles {
+                warnings.push(ParseWarning {
+                    line: line_no,
+                    message: format!(
+                        "Duplicate {} section header; earlier styles section will be shadowed",
+                        styles_sec.header.trim()
+                    ),
+                });
+            }
+            seen.styles = true;
+            style_cols.clear();
+        }
+        _ => {}
+    }
+}
+
+fn parse_ass_inner(
+    input: &str,
+    strip_bom: bool,
+    known_has_cr: Option<bool>,
+) -> ParseOutcome<ScriptFile> {
     let (has_bom, body) = if strip_bom {
         match input.strip_prefix('\u{FEFF}') {
             Some(rest) => (true, rest),
@@ -119,7 +178,8 @@ fn parse_ass_inner(input: &str, strip_bom: bool) -> ParseOutcome<ScriptFile> {
 
     let line_ending = detect_line_ending(body);
     let trailing_newline = body.ends_with('\n') || body.ends_with('\r');
-    let no_cr_in_file = line_ending == LineEnding::Lf && !has_cr(body.as_bytes());
+    let no_cr_in_file =
+        line_ending == LineEnding::Lf && !known_has_cr.unwrap_or_else(|| has_cr(body.as_bytes()));
 
     let mut warnings = Vec::new();
     let mut sections: Vec<Section> = Vec::new();
@@ -128,6 +188,7 @@ fn parse_ass_inner(input: &str, strip_bom: bool) -> ParseOutcome<ScriptFile> {
     let mut ev_default_fmt = true;
     let mut ev_cols = CustomEventColumns::default();
     let mut style_cols: Vec<StyleCol> = Vec::new();
+    let mut seen_sections = SeenSections::default();
     let mut events_reserve_budget = (body.len() / 100).saturating_add(8);
     let mut id_batch = EventIdBatch::new();
 
@@ -146,12 +207,15 @@ fn parse_ass_inner(input: &str, strip_bom: bool) -> ParseOutcome<ScriptFile> {
             if let Some(sec) = current.take() {
                 sections.push(sec);
             }
-            if matches!(next_sec, Section::Events(_)) {
-                ev_default_fmt = true;
-                ev_cols.reset();
-            } else if matches!(next_sec, Section::Styles(_)) {
-                style_cols.clear();
-            }
+            handle_section_header(
+                &next_sec,
+                &mut seen_sections,
+                &mut ev_default_fmt,
+                &mut ev_cols,
+                &mut style_cols,
+                line_no,
+                &mut warnings,
+            );
             current = Some(next_sec);
             continue;
         }

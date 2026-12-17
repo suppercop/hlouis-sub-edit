@@ -88,40 +88,122 @@ fn bomless_utf32_is_le(bytes: &[u8], sample: &[u8]) -> Option<bool> {
     (le != be).then_some(le)
 }
 
-fn detect_bomless_utf16_endianness(bytes: &[u8], sample: &[u8]) -> Option<bool> {
-    let sample_pairs = sample.as_chunks::<2>().0;
-    let pairs = sample_pairs.len();
-    let mut even_nul = 0usize;
-    let mut odd_nul = 0usize;
-    for &pair in sample_pairs {
-        if pair[0] == 0 && pair[1] != 0 {
-            even_nul += 1;
-        } else if pair[1] == 0 && pair[0] != 0 {
-            odd_nul += 1;
+#[derive(Clone, Copy)]
+struct BomlessPairStats {
+    even_nul: usize,
+    odd_nul: usize,
+    both_ascii: usize,
+    high_non_nul: usize,
+    all_lt_80: bool,
+}
+
+fn is_valid_bomless_utf16_sample(even_bytes: &[u8], sample_pairs: &[[u8; 2]], is_be: bool) -> bool {
+    let check_pairs = if sample_pairs.len() * 2 < even_bytes.len() && !sample_pairs.is_empty() {
+        let last = sample_pairs[sample_pairs.len() - 1];
+        let unit = if is_be {
+            u16::from_be_bytes(last)
+        } else {
+            u16::from_le_bytes(last)
+        };
+        if (0xD800..=0xDBFF).contains(&unit) {
+            &sample_pairs[..sample_pairs.len() - 1]
+        } else {
+            sample_pairs
         }
+    } else {
+        sample_pairs
+    };
+    let units = check_pairs.iter().map(|&pair| {
+        if is_be {
+            u16::from_be_bytes(pair)
+        } else {
+            u16::from_le_bytes(pair)
+        }
+    });
+    char::decode_utf16(units).all(|res| {
+        res.is_ok_and(|ch| {
+            (!ch.is_control() || matches!(ch, '\t' | '\n' | '\r'))
+                && !matches!(ch, '\u{FFFE}' | '\u{FFFF}')
+        })
+    })
+}
+
+fn matches_bomless_utf16_direction(
+    bytes: &[u8],
+    even_bytes: &[u8],
+    sample_pairs: &[[u8; 2]],
+    stats: BomlessPairStats,
+    is_be: bool,
+) -> bool {
+    let pairs = sample_pairs.len();
+    let (expected_nul, other_nul) = if is_be {
+        (stats.even_nul, stats.odd_nul)
+    } else {
+        (stats.odd_nul, stats.even_nul)
+    };
+    let min_nuls = if pairs >= 4 { 2 } else { 1 };
+    if expected_nul < min_nuls || other_nul * 10 > expected_nul {
+        return false;
     }
-    let even_len = bytes.len().is_multiple_of(2);
-    if even_len && odd_nul * 3 >= pairs && even_nul * 10 <= pairs {
-        return Some(false);
+    let strong_nul_density = if stats.all_lt_80 {
+        (pairs >= 4 && expected_nul * 4 >= pairs * 3) || expected_nul == pairs
+    } else {
+        expected_nul * 4 >= pairs
+    };
+    let cjk_heavy_density = !stats.all_lt_80
+        && expected_nul >= 2
+        && expected_nul * 16 >= pairs
+        && stats.high_non_nul > stats.both_ascii.saturating_mul(2)
+        && std::str::from_utf8(bytes).is_err();
+    if !strong_nul_density && !cjk_heavy_density {
+        return false;
     }
-    if even_len && even_nul * 3 >= pairs && odd_nul * 10 <= pairs {
-        return Some(true);
-    }
-    if std::str::from_utf8(bytes).is_ok() {
+    is_valid_bomless_utf16_sample(even_bytes, sample_pairs, is_be)
+}
+
+fn detect_bomless_utf16_endianness(bytes: &[u8], sample: &[u8]) -> Option<bool> {
+    let even_len = bytes.len() & !1;
+    if even_len < 4 {
         return None;
     }
-    let even_prefix = &bytes[..bytes.len() & !1];
-    if ((odd_nul >= 2 && even_nul * 10 <= odd_nul) || (odd_nul == 1 && even_nul == 0))
-        && (even_len || !UTF_16LE.decode_without_bom_handling(even_prefix).1)
-    {
-        return Some(false);
+    let even_bytes = &bytes[..even_len];
+    let sample_pairs = sample.as_chunks::<2>().0;
+    let pairs = sample_pairs.len();
+    if pairs < 2 {
+        return None;
     }
-    if ((even_nul >= 2 && odd_nul * 10 <= even_nul) || (even_nul == 1 && odd_nul == 0))
-        && (even_len || !UTF_16BE.decode_without_bom_handling(even_prefix).1)
-    {
-        return Some(true);
+    let mut stats = BomlessPairStats {
+        even_nul: 0,
+        odd_nul: 0,
+        both_ascii: 0,
+        high_non_nul: 0,
+        all_lt_80: true,
+    };
+    for &pair in sample_pairs {
+        if pair[0] == 0 && pair[1] == 0 {
+            return None;
+        }
+        if pair[0] >= 0x80 || pair[1] >= 0x80 {
+            stats.all_lt_80 = false;
+        }
+        if pair[0] == 0 {
+            stats.even_nul += 1;
+        } else if pair[1] == 0 {
+            stats.odd_nul += 1;
+        } else if pair[0] < 0x80 && pair[1] < 0x80 {
+            stats.both_ascii += 1;
+        } else {
+            stats.high_non_nul += 1;
+        }
     }
-    None
+
+    let little = matches_bomless_utf16_direction(bytes, even_bytes, sample_pairs, stats, false);
+    let big = matches_bomless_utf16_direction(bytes, even_bytes, sample_pairs, stats, true);
+    match (little, big) {
+        (true, false) => Some(false),
+        (false, true) => Some(true),
+        _ => None,
+    }
 }
 
 /// Decodes BOM-less UTF-32 or UTF-16 with characteristic NUL padding.
@@ -874,6 +956,85 @@ mod tests {
                 enc.name, "windows-1258",
                 "misclassified CP1252 sample `{sample}` as windows-1258"
             );
+        }
+    }
+
+    #[test]
+    fn bomless_utf16_rejects_sparse_stray_nuls_and_preserves_real_wide_files() {
+        // Reproduces real-app QA bug (`fake-vtt-mixed.vtt`): 82 bytes of ASCII WebVTT text with
+        // 1 stray odd-offset NUL byte (1/41 pairs) and non-UTF-8 tail bytes.
+        let mut fake_vtt_odd = Vec::from(&b"WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n"[..]);
+        fake_vtt_odd
+            .extend_from_slice(b"Hello\x00world\n\nTrailing mixed text \x80\x81\x82\x83 tail!\n");
+        assert_eq!(fake_vtt_odd.len(), 82);
+        assert_eq!(
+            decode_bomless_wide(&fake_vtt_odd),
+            None,
+            "single odd NUL in 82-byte ASCII+binary file must not match UTF-16LE"
+        );
+        let (_, enc_odd) = decode_bytes(&fake_vtt_odd);
+        assert!(
+            !enc_odd.name.starts_with("UTF-16"),
+            "decoded as unexpected wide encoding: {enc_odd:?}"
+        );
+
+        // Even-offset single stray NUL in 82-byte non-UTF-8 VTT must not match UTF-16BE.
+        let mut fake_vtt_even = Vec::from(&b"WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n"[..]);
+        fake_vtt_even
+            .extend_from_slice(b"Hell\x00oworld\n\nTrailing mixed text \x80\x81\x82\x83 tail!\n");
+        assert_eq!(fake_vtt_even.len(), 82);
+        assert_eq!(
+            decode_bomless_wide(&fake_vtt_even),
+            None,
+            "single even NUL in 82-byte ASCII+binary file must not match UTF-16BE"
+        );
+
+        // Sparse NULs (<25%) and pure-ASCII C-string NUL padding must not match UTF-16.
+        for sparse in [
+            &b"Hi!\0"[..],
+            &b"ABC\0DEF\0"[..],
+            &b"WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nA\0B\0C\0\x80\x81trailing ASCII payload!\n"
+                [..],
+        ] {
+            assert_eq!(
+                decode_bomless_wide(sparse),
+                None,
+                "sparse NUL payload {sparse:?} must not match BOM-less wide"
+            );
+        }
+
+        // Valid BOM-less UTF-16LE/BE cases (short, CJK+U+3000/U+4E00, emoji straddling 4096 bytes).
+        let encode_16 = |s: &str, be: bool| -> Vec<u8> {
+            s.encode_utf16()
+                .flat_map(|u| if be { u.to_be_bytes() } else { u.to_le_bytes() })
+                .collect()
+        };
+        for be in [false, true] {
+            let expected = if be { "UTF-16BE" } else { "UTF-16LE" };
+            for short in [
+                "AB",
+                "A\u{65E5}",
+                "A\u{1F642}",
+                "Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,\u{3000}\u{4E00}日本語\n",
+            ] {
+                let bytes = encode_16(short, be);
+                let (decoded, enc) = decode_bomless_wide(&bytes)
+                    .unwrap_or_else(|| panic!("expected {expected} for {short:?}"));
+                assert_eq!(enc.name, expected);
+                assert!(!enc.has_bom);
+                assert_eq!(decoded, short);
+            }
+
+            // Emoji surrogate pair intentionally spanning sample offset 4096 (2047 ASCII chars + 🙂).
+            let mut prefix = "A".repeat(2047);
+            prefix.push('\u{1F642}');
+            prefix.push_str("\nEnd");
+            let boundary_bytes = encode_16(&prefix, be);
+            let (decoded, enc) = decode_bomless_wide(&boundary_bytes)
+                .unwrap_or_else(|| panic!("expected {expected} across 4096 boundary"));
+            assert_eq!(enc.name, expected);
+            assert!(!enc.had_errors);
+            assert_eq!(decoded, prefix);
         }
     }
 }

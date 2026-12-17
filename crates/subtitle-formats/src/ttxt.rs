@@ -238,11 +238,20 @@ fn find_tag_end(s: &str, start: usize) -> Option<usize> {
 /// Parses a GPAC MPEG-4 Timed Text (`.ttxt`) XML document into an ASS [`ScriptFile`].
 #[allow(clippy::too_many_lines)]
 pub fn open_ttxt(text: &str) -> Result<(ScriptFile, Vec<String>), SubtitleFormatError> {
+    open_ttxt_with_known_cr(text, None)
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn open_ttxt_with_known_cr(
+    text: &str,
+    known_has_cr: Option<bool>,
+) -> Result<(ScriptFile, Vec<String>), SubtitleFormatError> {
     if text.is_empty() {
         return Err(SubtitleFormatError::EmptyInput);
     }
 
-    let (has_bom, line_ending, body) = crate::strip_bom_and_detect_line_ending(text);
+    let (has_bom, line_ending, body) =
+        crate::strip_bom_and_detect_line_ending_known_cr(text, known_has_cr);
     let mut script = ScriptFile::new_default();
     script.has_bom = has_bom;
     script.line_ending = line_ending;

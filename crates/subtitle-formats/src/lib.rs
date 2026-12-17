@@ -537,6 +537,282 @@ fn decode_with_options<'a>(
     }
 }
 
+fn has_unambiguous_binary_magic(bytes: &[u8]) -> bool {
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    match first {
+        0x00 | 0x1A | 0x1F | 0x25 | 0x28 | 0x37 | 0x42 | 0x47 | 0x49 | 0x4D | 0x4F | 0x50
+        | 0x52 | 0x53 | 0x66 | 0x7F | 0x89 | 0xFD | 0xFF => {
+            has_unambiguous_binary_magic_slow(bytes)
+        }
+        _ => false,
+    }
+}
+
+#[cold]
+fn has_unambiguous_binary_magic_slow(bytes: &[u8]) -> bool {
+    if bytes.starts_with(b"\x7FELF")
+        || bytes.starts_with(b"\x89PNG\r\n\x1A\n")
+        || bytes.starts_with(b"PK\x03\x04")
+        || bytes.starts_with(b"PK\x05\x06")
+        || bytes.starts_with(b"PK\x07\x08")
+        || bytes.starts_with(b"7z\xBC\xAF\x27\x1C")
+        || bytes.starts_with(b"Rar!\x1A\x07")
+        || bytes.starts_with(b"\x1F\x8B\x08")
+        || bytes.starts_with(b"\xFD7zXZ\x00")
+        || bytes.starts_with(b"\x28\xB5\x2F\xFD")
+        || bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3])
+        || bytes.starts_with(b"OggS\x00")
+        || bytes.starts_with(b"SQLite format 3\0")
+        || bytes.starts_with(b"\x00asm")
+        || bytes.starts_with(b"%PDF-1.")
+        || bytes.starts_with(b"%PDF-2.")
+    {
+        return true;
+    }
+    if bytes.len() >= 4
+        && bytes.starts_with(&[0xFF, 0xD8, 0xFF])
+        && matches!(bytes[3], 0xDB | 0xE0..=0xEF | 0xC0..=0xC4 | 0xFE)
+    {
+        return true;
+    }
+    if (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"))
+        && bytes[6..bytes.len().min(64)]
+            .iter()
+            .any(|&b| b == 0 || (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r')))
+    {
+        return true;
+    }
+    if bytes.starts_with(b"BZh")
+        && bytes.get(3).is_some_and(u8::is_ascii_digit)
+        && bytes.get(4..10) == Some(b"\x31\x41\x59\x26\x53\x59")
+    {
+        return true;
+    }
+    if bytes.starts_with(b"fLaC")
+        && bytes.len() >= 16
+        && bytes.get(4).is_some_and(|&b| matches!(b, 0x00 | 0x80))
+    {
+        return true;
+    }
+    if bytes.len() >= 12
+        && &bytes[0..4] == b"RIFF"
+        && matches!(&bytes[8..12], b"WEBP" | b"WAVE" | b"AVI ")
+    {
+        return true;
+    }
+    if bytes.len() >= 12 && bytes[0..3] == [0, 0, 0] && bytes[3] >= 12 && &bytes[4..8] == b"ftyp" {
+        return true;
+    }
+    if bytes.starts_with(b"ID3")
+        && bytes.len() >= 10
+        && matches!(bytes[3], 2..=4)
+        && bytes[4] < 0xFF
+        && (bytes[6] | bytes[7] | bytes[8] | bytes[9]) < 0x80
+        && bytes[..bytes.len().min(64)].contains(&0)
+    {
+        return true;
+    }
+    if bytes.starts_with(b"MZ") {
+        if bytes.len() >= 64 {
+            let pe_off = u32::from_le_bytes([bytes[60], bytes[61], bytes[62], bytes[63]]) as usize;
+            if pe_off.checked_add(4).and_then(|end| bytes.get(pe_off..end)) == Some(b"PE\x00\x00") {
+                return true;
+            }
+        }
+        if bytes[..bytes.len().min(64)]
+            .iter()
+            .any(|&b| b == 0 || (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r')))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn classify_utf8_byte(b: u8) -> (u8, u8) {
+    let low = u8::from((b & 0xE0) == 0);
+    let is_cr = u8::from(b == b'\r');
+    let allowed_ws = u8::from(b == b'\t') | u8::from(b == b'\n') | is_cr;
+    let bad =
+        (low & (allowed_ws ^ 1)) | u8::from(b == 0x7F) | u8::from(b == 0xC2) | u8::from(b == 0xEF);
+    (bad, is_cr)
+}
+
+#[inline]
+fn validate_utf8_fast_with_cr(bytes: &[u8]) -> (bool, bool) {
+    let mut v_bad = [0u8; 32];
+    let mut v_cr = [0u8; 32];
+    let (chunks, remainder) = bytes.as_chunks::<32>();
+    for chunk in chunks {
+        for j in 0..32 {
+            let (bad, is_cr) = classify_utf8_byte(chunk[j]);
+            v_bad[j] |= bad;
+            v_cr[j] |= is_cr;
+        }
+    }
+    let mut acc_bad = 0u8;
+    let mut acc_cr = 0u8;
+    for j in 0..32 {
+        acc_bad |= v_bad[j];
+        acc_cr |= v_cr[j];
+    }
+    for &b in remainder {
+        let (bad, is_cr) = classify_utf8_byte(b);
+        acc_bad |= bad;
+        acc_cr |= is_cr;
+    }
+    (acc_bad != 0, acc_cr != 0)
+}
+
+#[inline]
+fn scan_utf8_chunk32(chunk: &[u8; 32]) -> (bool, bool) {
+    let mut acc_bad = 0u8;
+    let mut acc_cr = 0u8;
+    for &b in chunk {
+        let (bad, is_cr) = classify_utf8_byte(b);
+        acc_bad |= bad;
+        acc_cr |= is_cr;
+    }
+    (acc_bad != 0, acc_cr != 0)
+}
+
+#[inline]
+pub(crate) fn validate_decoded_subtitle_text(
+    text: &str,
+    check_fffd: bool,
+) -> Result<(), SubtitleFormatError> {
+    validate_decoded_subtitle_text_with_cr(text, check_fffd).map(|_| ())
+}
+
+pub(crate) fn validate_decoded_subtitle_text_with_cr(
+    text: &str,
+    check_fffd: bool,
+) -> Result<bool, SubtitleFormatError> {
+    if !check_fffd {
+        let scan_bytes = text.strip_prefix('\u{FEFF}').unwrap_or(text).as_bytes();
+        let (has_bad, has_cr) = validate_utf8_fast_with_cr(scan_bytes);
+        if !has_bad {
+            return Ok(has_cr);
+        }
+    }
+    validate_decoded_subtitle_text_slow(text, check_fffd)
+}
+
+#[cold]
+fn validate_decoded_subtitle_text_slow(
+    text: &str,
+    check_fffd: bool,
+) -> Result<bool, SubtitleFormatError> {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    let mut has_cr = false;
+    let mut fffd_count = 0usize;
+    let mut non_ws_chars = 0usize;
+    while i < bytes.len() {
+        if !check_fffd {
+            let (chunks, _) = bytes[i..].as_chunks::<32>();
+            for chunk in chunks {
+                let (bad, cr) = scan_utf8_chunk32(chunk);
+                if bad {
+                    break;
+                }
+                has_cr |= cr;
+                i += 32;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+        }
+        let b = bytes[i];
+        if b < 0x80 {
+            if matches!(b, 0x00..=0x08 | 0x0B..=0x0C | 0x0E..=0x1F | 0x7F) {
+                return Err(SubtitleFormatError::ParseError(
+                    "binary or control characters are not valid subtitle text".to_owned(),
+                ));
+            }
+            if b == b'\r' {
+                has_cr = true;
+            }
+            if check_fffd && !matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+                non_ws_chars += 1;
+            }
+            i += 1;
+        } else if b == 0xC2
+            && bytes
+                .get(i + 1)
+                .is_some_and(|&b1| (0x80..=0x9F).contains(&b1))
+        {
+            return Err(SubtitleFormatError::ParseError(
+                "binary or control characters are not valid subtitle text".to_owned(),
+            ));
+        } else if b == 0xEF && bytes.get(i + 1) == Some(&0xBF) {
+            match bytes.get(i + 2).copied() {
+                Some(0xBE | 0xBF) => {
+                    return Err(SubtitleFormatError::ParseError(
+                        "binary or control characters are not valid subtitle text".to_owned(),
+                    ));
+                }
+                Some(0xBD) if check_fffd => {
+                    fffd_count += 1;
+                    non_ws_chars += 1;
+                }
+                _ if check_fffd => {
+                    non_ws_chars += 1;
+                }
+                _ => {}
+            }
+            i = (i + 3).min(bytes.len());
+        } else {
+            let step = match b {
+                0xC2..=0xDF => 2,
+                0xE0..=0xEF => 3,
+                0xF0..=0xF4 => 4,
+                _ => 1,
+            };
+            if check_fffd {
+                non_ws_chars += 1;
+            }
+            i = (i + step).min(bytes.len());
+        }
+    }
+
+    if check_fffd
+        && fffd_count > 0
+        && (fffd_count == non_ws_chars
+            || (non_ws_chars <= 32 && fffd_count * 4 >= non_ws_chars)
+            || (fffd_count >= 4 && fffd_count * 8 >= non_ws_chars))
+    {
+        return Err(SubtitleFormatError::ParseError(
+            "binary data or unrecognized character encoding cannot be loaded as subtitles"
+                .to_owned(),
+        ));
+    }
+    Ok(has_cr)
+}
+
+/// Returns `true` when `bytes` looks like a binary container or decodes into
+/// NUL/control binary payload rather than valid subtitle text.
+///
+/// Valid UTF-16 LE/BE and UTF-32 LE/BE streams (both with and without a BOM)
+/// are decoded before checking for NUL/control bytes so they are never falsely
+/// flagged as binary.
+#[must_use]
+pub fn is_invalid_binary_subtitle(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    if has_unambiguous_binary_magic(bytes) {
+        return true;
+    }
+    let Ok((text, _, _, warn)) = decode_with_options(bytes, None) else {
+        return true;
+    };
+    validate_decoded_subtitle_text(&text, warn.is_some()).is_err()
+}
+
 /// Decodes raw bytes using auto-detection or `opts.encoding` and parses the subtitle file.
 pub fn open_subtitle_bytes(
     bytes: &[u8],
@@ -557,6 +833,11 @@ pub fn open_subtitle_bytes(
             warnings,
         });
     }
+    if has_unambiguous_binary_magic(bytes) {
+        return Err(SubtitleFormatError::ParseError(
+            "binary file cannot be loaded as text subtitles".to_owned(),
+        ));
+    }
 
     let (text, detected_encoding, has_bom, enc_warning) =
         if format == SubtitleFormat::WebVtt && opts.encoding.is_none() {
@@ -572,7 +853,8 @@ pub fn open_subtitle_bytes(
             });
             decode_with_options(bytes, label)?
         };
-    let mut res = open_subtitle_text(&text, format, opts)?;
+    let has_cr = validate_decoded_subtitle_text_with_cr(&text, enc_warning.is_some())?;
+    let mut res = open_subtitle_text_unchecked(&text, Some(has_cr), format, opts)?;
     res.detected_encoding = detected_encoding;
     res.script.has_bom = has_bom;
     if let Some(w) = enc_warning {
@@ -590,11 +872,43 @@ pub fn open_subtitle_text(
     if text.is_empty() {
         return Err(SubtitleFormatError::EmptyInput);
     }
+    let has_cr = validate_decoded_subtitle_text_with_cr(text, false)?;
+    open_subtitle_text_unchecked(text, Some(has_cr), format, opts)
+}
+
+fn open_ass_with_known_cr(
+    text: &str,
+    known_has_cr: Option<bool>,
+) -> Result<(ScriptFile, Vec<String>), SubtitleFormatError> {
+    if text.is_empty() {
+        return Err(SubtitleFormatError::EmptyInput);
+    }
+    let outcome = match known_has_cr {
+        Some(has_cr) => ass_core::parser::parse_ass_with_known_cr(text, has_cr),
+        None => ass_core::parse_ass(text),
+    };
+    let warnings = outcome
+        .warnings
+        .into_iter()
+        .map(|w| format!("line {}: {}", w.line, w.message))
+        .collect();
+    Ok((outcome.value, warnings))
+}
+
+fn open_subtitle_text_unchecked(
+    text: &str,
+    known_has_cr: Option<bool>,
+    format: SubtitleFormat,
+    opts: &OpenOptions,
+) -> Result<OpenResult, SubtitleFormatError> {
+    if text.is_empty() {
+        return Err(SubtitleFormatError::EmptyInput);
+    }
 
     let (script, warnings) = match format {
-        SubtitleFormat::Ass => ass::open_ass(text)?,
-        SubtitleFormat::Ssa => ssa::open_ssa(text)?,
-        SubtitleFormat::Srt => srt::open_srt(text)?,
+        SubtitleFormat::Ass => open_ass_with_known_cr(text, known_has_cr)?,
+        SubtitleFormat::Ssa => ssa::open_ssa_with_known_cr(text, known_has_cr)?,
+        SubtitleFormat::Srt => srt::open_srt_with_known_cr(text, known_has_cr)?,
         SubtitleFormat::MicroDvd => microdvd::open_microdvd(text, opts.microdvd_fps)?,
         SubtitleFormat::PlainText => {
             let mut actor_buf = [0u8; 4];
@@ -610,10 +924,10 @@ pub fn open_subtitle_text(
                     .to_owned(),
                 include_blank_lines: opts.txt_include_blank_lines,
             };
-            txt::open_txt_with_options(text, &txt_opts)?
+            txt::open_txt_with_options_unchecked(text, &txt_opts, known_has_cr)?
         }
-        SubtitleFormat::Ttxt => ttxt::open_ttxt(text)?,
-        SubtitleFormat::WebVtt => vtt::parse_vtt(text),
+        SubtitleFormat::Ttxt => ttxt::open_ttxt_with_known_cr(text, known_has_cr)?,
+        SubtitleFormat::WebVtt => vtt::parse_vtt_known_cr(text, known_has_cr),
         SubtitleFormat::EbuStl | SubtitleFormat::Encore | SubtitleFormat::TranStation => {
             return Err(SubtitleFormatError::UnsupportedFormat(
                 format.extension().to_owned(),
@@ -932,7 +1246,11 @@ fn write_subtitle_bytes_inner(
         )
     });
     if !has_bom && matches!(target, TargetWriteEncoding::Whatwg(enc) if enc == UTF_8) {
-        return Ok(text.into_bytes());
+        let mut bytes = text.into_bytes();
+        if bom_override == Some(false) && bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            bytes.drain(..3);
+        }
+        return Ok(bytes);
     }
     encode_text_with_target(&text, target, has_bom, allow_lossy).map(|(bytes, _)| bytes)
 }
@@ -1148,13 +1466,25 @@ fn compose_vn_tones(text: &str) -> String {
 
 #[inline]
 pub(crate) fn strip_bom_and_detect_line_ending(text: &str) -> (bool, ass_core::LineEnding, &str) {
+    strip_bom_and_detect_line_ending_known_cr(text, None)
+}
+
+#[inline]
+pub(crate) fn strip_bom_and_detect_line_ending_known_cr(
+    text: &str,
+    known_has_cr: Option<bool>,
+) -> (bool, ass_core::LineEnding, &str) {
     let (has_bom, body) = match text.strip_prefix('\u{FEFF}') {
         Some(rest) => (true, rest),
         None => (false, text),
     };
-    let line_ending = match body.find('\n') {
-        Some(pos) if pos > 0 && body.as_bytes()[pos - 1] == b'\r' => ass_core::LineEnding::CrLf,
-        _ => ass_core::LineEnding::Lf,
+    let line_ending = if known_has_cr == Some(false) {
+        ass_core::LineEnding::Lf
+    } else {
+        match body.find('\n') {
+            Some(pos) if pos > 0 && body.as_bytes()[pos - 1] == b'\r' => ass_core::LineEnding::CrLf,
+            _ => ass_core::LineEnding::Lf,
+        }
     };
     (has_bom, line_ending, body)
 }
@@ -1164,6 +1494,10 @@ pub(crate) fn strip_bom_and_detect_line_ending(text: &str) -> (bool, ass_core::L
 /// Fast-paths LF-only inputs directly to `str::lines()` (SIMD `memchr`) and falls back to
 /// `\r`-aware scanning only when `\r` is present in the text.
 pub(crate) fn split_lines_any(text: &str) -> impl Iterator<Item = &str> {
+    split_lines_any_known_cr(text, text.contains('\r'))
+}
+
+pub(crate) fn split_lines_any_known_cr(text: &str, has_cr: bool) -> impl Iterator<Item = &str> {
     enum SplitLinesAny<'a> {
         Lf(std::str::Lines<'a>),
         WithCr(&'a str),
@@ -1213,7 +1547,7 @@ pub(crate) fn split_lines_any(text: &str) -> impl Iterator<Item = &str> {
             }
         }
     }
-    if text.contains('\r') {
+    if has_cr {
         SplitLinesAny::WithCr(text)
     } else {
         SplitLinesAny::Lf(text.lines())

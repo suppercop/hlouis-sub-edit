@@ -140,6 +140,13 @@ fn preprocess_srt_br(input: &str, out: &mut String) {
 
 /// Parses an SRT subtitle string into an ASS [`ScriptFile`] with non-fatal warnings.
 pub fn open_srt(text: &str) -> Result<(ScriptFile, Vec<String>), SubtitleFormatError> {
+    open_srt_with_known_cr(text, None)
+}
+
+pub(crate) fn open_srt_with_known_cr(
+    text: &str,
+    known_has_cr: Option<bool>,
+) -> Result<(ScriptFile, Vec<String>), SubtitleFormatError> {
     if text.is_empty() {
         return Err(SubtitleFormatError::EmptyInput);
     }
@@ -148,13 +155,14 @@ pub fn open_srt(text: &str) -> Result<(ScriptFile, Vec<String>), SubtitleFormatE
         Some(rest) => (true, rest),
         None => (false, text),
     };
-    let line_ending = if body.contains("\r\n") {
+    let has_cr = known_has_cr.unwrap_or_else(|| body.contains('\r'));
+    let line_ending = if has_cr && body.contains("\r\n") {
         LineEnding::CrLf
     } else {
         LineEnding::Lf
     };
 
-    let lines: Vec<&str> = crate::split_lines_any(body).collect();
+    let lines: Vec<&str> = crate::split_lines_any_known_cr(body, has_cr).collect();
 
     let mut script = ScriptFile::new_default();
     script.has_bom = has_bom;
