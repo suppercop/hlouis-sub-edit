@@ -350,12 +350,21 @@ fn parse_vtt_timing_fields<'a>(
 /// non-fatal parse warnings.
 #[must_use]
 pub fn parse_vtt(input: &str) -> (ScriptFile, Vec<String>) {
+    parse_vtt_known_cr(input, None)
+}
+
+pub(crate) fn parse_vtt_known_cr(
+    input: &str,
+    known_has_cr: Option<bool>,
+) -> (ScriptFile, Vec<String>) {
     let mut script = ScriptFile::new_default();
     let mut warnings = Vec::new();
-    let (has_bom, line_ending, text) = crate::strip_bom_and_detect_line_ending(input);
+    let (has_bom, line_ending, text) =
+        crate::strip_bom_and_detect_line_ending_known_cr(input, known_has_cr);
+    let has_cr = known_has_cr.unwrap_or_else(|| text.contains('\r'));
     script.has_bom = has_bom;
     script.line_ending = line_ending;
-    let lines: Vec<&str> = crate::split_lines_any(text).collect();
+    let lines: Vec<&str> = crate::split_lines_any_known_cr(text, has_cr).collect();
     let mut i = 0usize;
     let mut meta = VttMetadataBuilder::default();
     parse_vtt_header(&lines, &mut i, &mut meta, &mut warnings);
@@ -396,7 +405,11 @@ pub fn parse_vtt(input: &str) -> (ScriptFile, Vec<String>) {
         i += 1;
         raw_cue.clear();
         while i < lines.len() && !lines[i].trim().is_empty() {
-            if is_vtt_timing_line(lines[i]) {
+            if matches!(
+                lines[i].as_bytes().first(),
+                Some(b'0'..=b'9' | b' ' | b'\t')
+            ) && is_vtt_timing_line(lines[i])
+            {
                 break;
             }
             if !raw_cue.is_empty() {
@@ -414,7 +427,11 @@ pub fn parse_vtt(input: &str) -> (ScriptFile, Vec<String>) {
         let ev = AssEvent::dialogue(start, end.max(start), ass_buf.clone());
         let stable_id = ev.stable_id();
         sec.push_event(ev);
-        meta.bind_cue(stable_id, cue_id, cue_settings);
+        if !cue_id.is_empty() || !cue_settings.is_empty() || !meta.pending_notes.is_empty() {
+            meta.bind_cue(stable_id, cue_id, cue_settings);
+        } else {
+            meta.seen_any_cue = true;
+        }
     }
 
     if meta.has_any() {

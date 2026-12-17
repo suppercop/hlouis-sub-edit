@@ -256,8 +256,15 @@ fn push_kv_section_line(
 }
 
 /// Parses an SSA v4 script and upgrades it to a V4+ ASS [`ScriptFile`].
-#[allow(clippy::too_many_lines)]
 pub fn open_ssa(text: &str) -> Result<(ScriptFile, Vec<String>), SubtitleFormatError> {
+    open_ssa_with_known_cr(text, None)
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn open_ssa_with_known_cr(
+    text: &str,
+    known_has_cr: Option<bool>,
+) -> Result<(ScriptFile, Vec<String>), SubtitleFormatError> {
     if text.is_empty() {
         return Err(SubtitleFormatError::EmptyInput);
     }
@@ -266,7 +273,8 @@ pub fn open_ssa(text: &str) -> Result<(ScriptFile, Vec<String>), SubtitleFormatE
         Some(rest) => (true, rest),
         None => (false, text),
     };
-    let line_ending = if body.contains("\r\n") {
+    let has_cr = known_has_cr.unwrap_or_else(|| body.contains('\r'));
+    let line_ending = if has_cr && body.contains("\r\n") {
         LineEnding::CrLf
     } else {
         LineEnding::Lf
@@ -300,7 +308,7 @@ pub fn open_ssa(text: &str) -> Result<(ScriptFile, Vec<String>), SubtitleFormatE
 
     let mut sec = SsaSection::None;
 
-    for (idx, raw_line) in crate::split_lines_any(body).enumerate() {
+    for (idx, raw_line) in crate::split_lines_any_known_cr(body, has_cr).enumerate() {
         let line_no = idx + 1;
         let line = raw_line;
         let trimmed = line.trim();

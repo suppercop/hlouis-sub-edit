@@ -14,7 +14,7 @@ use std::sync::Arc;
 #[must_use]
 pub fn parse_ass_bytes(bytes: &[u8]) -> (ParseOutcome<ScriptFile>, DetectedEncoding) {
     let (text, encoding) = decode_bytes_cow(bytes);
-    let mut outcome = parse_ass_inner(&text, !encoding.has_bom);
+    let mut outcome = parse_ass_inner(&text, !encoding.has_bom, None);
     outcome.value.has_bom = encoding.has_bom;
     if encoding.had_errors {
         outcome.warnings.push(ParseWarning {
@@ -31,7 +31,14 @@ pub fn parse_ass_bytes(bytes: &[u8]) -> (ParseOutcome<ScriptFile>, DetectedEncod
 /// Parses an ASS script string losslessly while tolerating malformed lines and collecting warnings.
 #[must_use]
 pub fn parse_ass(input: &str) -> ParseOutcome<ScriptFile> {
-    parse_ass_inner(input, true)
+    parse_ass_inner(input, true, None)
+}
+
+/// Parses an ASS script string losslessly when the caller already knows whether `input`
+/// contains any `'\r'` bytes, avoiding a redundant full-buffer scan on LF-only files.
+#[must_use]
+pub fn parse_ass_with_known_cr(input: &str, has_cr: bool) -> ParseOutcome<ScriptFile> {
+    parse_ass_inner(input, true, Some(has_cr))
 }
 
 struct EventIdBatch {
@@ -155,7 +162,11 @@ fn handle_section_header(
     }
 }
 
-fn parse_ass_inner(input: &str, strip_bom: bool) -> ParseOutcome<ScriptFile> {
+fn parse_ass_inner(
+    input: &str,
+    strip_bom: bool,
+    known_has_cr: Option<bool>,
+) -> ParseOutcome<ScriptFile> {
     let (has_bom, body) = if strip_bom {
         match input.strip_prefix('\u{FEFF}') {
             Some(rest) => (true, rest),
@@ -167,7 +178,8 @@ fn parse_ass_inner(input: &str, strip_bom: bool) -> ParseOutcome<ScriptFile> {
 
     let line_ending = detect_line_ending(body);
     let trailing_newline = body.ends_with('\n') || body.ends_with('\r');
-    let no_cr_in_file = line_ending == LineEnding::Lf && !has_cr(body.as_bytes());
+    let no_cr_in_file =
+        line_ending == LineEnding::Lf && !known_has_cr.unwrap_or_else(|| has_cr(body.as_bytes()));
 
     let mut warnings = Vec::new();
     let mut sections: Vec<Section> = Vec::new();
