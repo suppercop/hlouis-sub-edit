@@ -561,10 +561,10 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering, fence};
         use windows::Win32::Graphics::DirectWrite::{
-            DWRITE_FONT_METRICS, DWRITE_FONT_SIMULATIONS, DWRITE_FONT_STRETCH,
-            DWRITE_FONT_STYLE, DWRITE_FONT_WEIGHT, DWRITE_INFORMATIONAL_STRING_ID, IDWriteFont,
+            DWRITE_FONT_METRICS, DWRITE_FONT_SIMULATIONS, DWRITE_FONT_STRETCH, DWRITE_FONT_STYLE,
+            DWRITE_FONT_WEIGHT, DWRITE_INFORMATIONAL_STRING_ID, IDWriteFont, IDWriteFont_Vtbl,
             IDWriteFontCollection, IDWriteFontCollection_Vtbl, IDWriteFontFamily,
-            IDWriteFontFamily_Vtbl, IDWriteFontList, IDWriteFontList_Vtbl, IDWriteFont_Vtbl,
+            IDWriteFontFamily_Vtbl, IDWriteFontList, IDWriteFontList_Vtbl,
         };
         use windows::core::{GUID, IUnknown, IUnknown_Vtbl};
 
@@ -696,16 +696,13 @@ mod tests {
                 unsafe {
                     let me = &*this.cast::<Self>();
                     let vtbl = Interface::vtable(&me.real);
-                    (vtbl.GetInformationalStrings)(
-                        Interface::as_raw(&me.real),
-                        id,
-                        strings,
-                        exists,
-                    )
+                    (vtbl.GetInformationalStrings)(Interface::as_raw(&me.real), id, strings, exists)
                 }
             }
 
-            unsafe extern "system" fn get_simulations(this: *mut c_void) -> DWRITE_FONT_SIMULATIONS {
+            unsafe extern "system" fn get_simulations(
+                this: *mut c_void,
+            ) -> DWRITE_FONT_SIMULATIONS {
                 // SAFETY: `this` is live `Self`; forward to wrapped `real`.
                 unsafe {
                     let me = &*this.cast::<Self>();
@@ -936,7 +933,10 @@ mod tests {
                 }
             }
 
-            fn into_interface(real: IDWriteFontFamily, mock_font: IDWriteFont) -> IDWriteFontFamily {
+            fn into_interface(
+                real: IDWriteFontFamily,
+                mock_font: IDWriteFont,
+            ) -> IDWriteFontFamily {
                 static VTBL: IDWriteFontFamily_Vtbl = IDWriteFontFamily_Vtbl {
                     base__: IDWriteFontList_Vtbl {
                         base__: IUnknown_Vtbl {
@@ -1145,7 +1145,10 @@ mod tests {
             !provider.has_font(&spec),
             "during transient CreateFontFace failure, has_font must return false"
         );
-        assert_eq!(create_face_calls.load(Ordering::Relaxed), DWRITE_TRANSIENT_RETRIES);
+        assert_eq!(
+            create_face_calls.load(Ordering::Relaxed),
+            DWRITE_TRANSIENT_RETRIES
+        );
 
         // Once the transient COM failure clears, the next lookup must retry and succeed.
         fail_code.store(0, Ordering::Release);
@@ -1154,10 +1157,9 @@ mod tests {
             "transient CreateFontFace error must not permanently negative-cache Segoe UI as missing"
         );
         assert!(provider.matched_face(&spec).is_some());
-        assert!(
-            provider
-                .missing_glyphs(&spec, &BTreeSet::from(['A']))
-                .is_empty()
+        assert_eq!(
+            provider.missing_glyphs(&spec, &BTreeSet::from(['A'])),
+            [] as [char; 0]
         );
 
         // Genuine missing-file HRESULT (`DWRITE_E_FILENOTFOUND`) must cache as missing (`None`)

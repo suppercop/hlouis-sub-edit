@@ -89,16 +89,28 @@ fn ass_07_r_and_r_style_clear_drawing_mode_for_spellcheck() {
     assert_eq!(named_words, vec!["Second", "wrld"]);
 
     let same_block = r"{\p1\r}Visible{\r\p1}Hidden{\p1\rSign\p2}SkipMe{\r*Alt}Shown";
-    let same_words: Vec<&str> = extract_words(same_block).into_iter().map(|t| t.text).collect();
+    let same_words: Vec<&str> = extract_words(same_block)
+        .into_iter()
+        .map(|t| t.text)
+        .collect();
     assert_eq!(same_words, vec!["Visible", "Shown"]);
 
     let paren_style = r"{\rStyle (Top\p1}skipme{\p1}m 0 0{\rStyle (Top)}Back";
-    let paren_words: Vec<&str> = extract_words(paren_style).into_iter().map(|t| t.text).collect();
+    let paren_words: Vec<&str> = extract_words(paren_style)
+        .into_iter()
+        .map(|t| t.text)
+        .collect();
     assert_eq!(paren_words, vec!["Back"]);
 
     // VSFilterMod `\rnd*` and `\r` inside `\t(...)` must NOT exit active drawing mode.
-    assert!(extract_words(r"{\p1\rnd10\rndx1.5\rnds2}drawing words").is_empty());
-    assert!(extract_words(r"{\p1\t(0,500,\r)}drawing words").is_empty());
+    assert_eq!(
+        extract_words(r"{\p1\rnd10\rndx1.5\rnds2}drawing words"),
+        [] as [spellcheck::WordToken<'_>; 0]
+    );
+    assert_eq!(
+        extract_words(r"{\p1\t(0,500,\r)}drawing words"),
+        [] as [spellcheck::WordToken<'_>; 0]
+    );
 
     // Tone check shares `for_each_plain_segment` and must resume after `\r`.
     let vn = r"{\p1}m 0 0{\r}hoà bình";

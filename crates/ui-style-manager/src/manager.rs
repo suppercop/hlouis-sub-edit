@@ -877,7 +877,11 @@ impl StyleManagerState {
             ));
         }
         let parsed = ass_core::parse_ass(&raw).value;
-        let styles: Vec<AssStyle> = parsed.styles().cloned().map(normalize_style_schema).collect();
+        let styles: Vec<AssStyle> = parsed
+            .styles()
+            .cloned()
+            .map(normalize_style_schema)
+            .collect();
         let count = styles.len();
         let count_s = count.to_string();
         self.import_panel.selected = vec![true; count];
@@ -3509,6 +3513,15 @@ mod tests {
             assert_eq!(style.margin_v(), 42);
         }
 
+        fn assert_alien_roundtrip(doc: &ScriptFile, ctx: &str) {
+            let roundtrip = ass_core::parse_ass(&ass_core::serialize_ass(doc)).value;
+            let alien = roundtrip
+                .styles()
+                .find(|s| s.name() == "Alien")
+                .unwrap_or_else(|| panic!("{ctx}: missing style Alien"));
+            assert_alien_fields(alien);
+        }
+
         let reordered_ass = "\
 [Script Info]
 ScriptType: v4.00+
@@ -3522,7 +3535,9 @@ Style: SourceSans,Alien,54,-1,42
         fs::write(&import_path, reordered_ass).expect("write import ass");
 
         let mut import_state = StyleManagerState::new_in_memory();
-        let loaded = import_state.load_import_script_file(&import_path).expect("load reordered ass");
+        let loaded = import_state
+            .load_import_script_file(&import_path)
+            .expect("load reordered ass");
         assert_eq!(loaded, 1);
         assert!(
             !import_state.import_panel.loaded_styles[0].has_cached_raw_line(),
@@ -3536,12 +3551,7 @@ Style: SourceSans,Alien,54,-1,42
             panic!("expected import command");
         };
         command.apply(&mut dest_doc).expect("apply import command");
-        let imported_roundtrip = ass_core::parse_ass(&ass_core::serialize_ass(&dest_doc)).value;
-        let imported_alien = imported_roundtrip
-            .styles()
-            .find(|s| s.name() == "Alien")
-            .expect("imported style must keep its Name");
-        assert_alien_fields(imported_alien);
+        assert_alien_roundtrip(&dest_doc, "imported");
 
         let src_script = ass_core::parse_ass(reordered_ass).value;
         let cat = Catalog::for_locale(Locale::En);
@@ -3563,7 +3573,9 @@ Style: SourceSans,Alien,54,-1,42
                 }
             });
         harness.run();
-        harness.get_by_label("Copy style to the other subtitle").click();
+        harness
+            .get_by_label("Copy style to the other subtitle")
+            .click();
         harness.run();
         harness.get_by_label("<- Copy to storage").click();
         harness.run();
@@ -3583,13 +3595,10 @@ Style: SourceSans,Alien,54,-1,42
             "CopyStyleToOther style must not retain source-schema raw_line"
         );
         let mut second_doc = ScriptFile::new_default();
-        second_doc.ensure_styles_section_mut().insert_style(1, copied);
-        let second_roundtrip = ass_core::parse_ass(&ass_core::serialize_ass(&second_doc)).value;
-        let second_alien = second_roundtrip
-            .styles()
-            .find(|s| s.name() == "Alien")
-            .expect("copied second-sub style must keep its Name");
-        assert_alien_fields(second_alien);
+        second_doc
+            .ensure_styles_section_mut()
+            .insert_style(1, copied);
+        assert_alien_roundtrip(&second_doc, "CopyStyleToOther");
 
         let reloaded = StyleManagerState::with_storage_dir(dir.path().to_path_buf());
         let stored_alien = reloaded

@@ -517,12 +517,7 @@ mod ffi {
             }
         }
 
-        fn collect_active_in_chunks(
-            &mut self,
-            hi: usize,
-            now_ms: i64,
-            min_active_end: &mut i64,
-        ) {
+        fn collect_active_in_chunks(&mut self, hi: usize, now_ms: i64, min_active_end: &mut i64) {
             if self.seg_leaves <= 1 {
                 for &(_, end_ms, idx) in &self.sorted_events[..hi] {
                     if end_ms > now_ms {

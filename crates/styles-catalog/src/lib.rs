@@ -216,7 +216,11 @@ impl StyleCatalog {
             buf.push_str(body);
             ass_core::parse_ass(&buf).value
         };
-        let styles = parsed.styles().cloned().map(normalize_style_schema).collect();
+        let styles = parsed
+            .styles()
+            .cloned()
+            .map(normalize_style_schema)
+            .collect();
         Self {
             name: name.into(),
             styles,
