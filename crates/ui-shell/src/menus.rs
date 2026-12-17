@@ -1752,17 +1752,22 @@ fn measure_menu_rows_inner_w(ui: &Ui, rows: &[(&str, &str, bool)], min_w: f32, m
                     .layout_no_wrap(lbl.to_owned(), font_id.clone(), color)
                     .size()
                     .x;
-                let trailing = if !sc.is_empty() {
-                    12.0 + f
-                        .layout_no_wrap(sc.to_owned(), font_id.clone(), color)
+                let trailing_w = if !sc.is_empty() {
+                    f.layout_no_wrap(sc.to_owned(), font_id.clone(), color)
                         .size()
                         .x
                 } else if is_sub {
-                    20.0
+                    12.0
                 } else {
                     0.0
                 };
-                need = need.max(35.0 + lw + trailing + 10.0);
+                let trailing_gap = if trailing_w > 0.0 {
+                    MENU_SHORTCUT_GAP
+                } else {
+                    MENU_RIGHT_PAD
+                };
+                need = need
+                    .max(MENU_TEXT_LEFT + lw + trailing_gap + trailing_w + MENU_RIGHT_PAD + 2.0);
             }
         });
         let w = need.ceil();
@@ -2976,7 +2981,7 @@ impl AppShell {
                                         (preview_sec_lbl, "", false),
                                     ],
                                     base_w,
-                                    460.0,
+                                    500.0,
                                 )
                             } else {
                                 base_w

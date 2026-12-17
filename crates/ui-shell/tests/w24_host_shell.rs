@@ -111,11 +111,17 @@ fn w24_c1_l3_compact_viewports_keep_subtitle_text_and_second_toggle_visible() {
         (Vec2::new(1280.0, 820.0), Locale::En, "Second"),
         (Vec2::new(1200.0, 760.0), Locale::Vi, "Phụ"),
         (Vec2::new(1280.0, 820.0), Locale::Vi, "Phụ"),
+        // 1200x760 physical at 200% Windows HiDPI scaling = 600x380 logical px!
+        (Vec2::new(600.0, 380.0), Locale::En, "Second"),
+        (Vec2::new(600.0, 380.0), Locale::Vi, "Phụ"),
     ] {
         let mut shell = AppShell::new(make_script(&[(100, 300, "Main dialogue line")]));
         shell.set_locale(locale);
         let mut sec = SecondSubController::from_script(
-            make_script(&[(100, 300, "Second line")]),
+            make_script(&[
+                (100, 300, "Second row one abcde"),
+                (200, 500, "Second row two overlap"),
+            ]),
             None,
             SecondSubFormat::Ass,
         );
@@ -134,9 +140,25 @@ fn w24_c1_l3_compact_viewports_keep_subtitle_text_and_second_toggle_visible() {
                     .expect("Subtitle Text edit rect"),
             )
         };
+        let visible_top = text_rect.top().max(eb_rect.top());
+        let visible_bot = text_rect.bottom().min(eb_rect.bottom() + 2.0);
         assert!(
-            text_rect.height() >= 30.0 && text_rect.bottom() <= eb_rect.bottom() + 2.0,
+            (visible_bot - visible_top) >= 30.0 && text_rect.bottom() <= eb_rect.bottom() + 2.0,
             "Subtitle Text clipped at {size:?} {locale:?}: text={text_rect:?}, eb={eb_rect:?}"
+        );
+
+        // Verify frame-to-frame stability (zero oscillation across 2 extra frames).
+        h.run_steps(2);
+        let text_rect_after = state
+            .borrow()
+            .0
+            .editbox
+            .last_text_edit_rect
+            .expect("Subtitle Text edit rect after 2 frames");
+        assert!(
+            (text_rect_after.top() - text_rect.top()).abs() <= 1.5
+                && (text_rect_after.bottom() - text_rect.bottom()).abs() <= 1.5,
+            "Subtitle Text oscillated at {size:?} {locale:?}: before={text_rect:?}, after={text_rect_after:?}"
         );
 
         let sec_btn = h
@@ -522,9 +544,32 @@ fn w24_l1_l2_s6_vi_tone_mode_undo_localization_and_dynamic_menu_widths() {
     h.run();
     let item_rect = h.get_by_label("Áp dụng giờ phụ đề phụ cho chính").rect();
     assert!(
-        item_rect.width() >= 290.0,
+        item_rect.width() >= 325.0,
         "VI Tác vụ phụ đề phụ submenu too narrow ({}px), will truncate items",
         item_rect.width()
     );
+
+    // Fix 1 (#S6/#N8): All 11 ui-editbox commit descriptions must localize cleanly in VI.
+    let vi_cat = i18n_catalog::Catalog::for_locale(Locale::Vi);
+    for (raw, expected) in [
+        ("bold", "in đậm"),
+        ("italic", "in nghiêng"),
+        ("underline", "gạch chân"),
+        ("strikeout", "gạch ngang"),
+        ("colour", "chọn màu"),
+        ("spell replace", "sửa chính tả"),
+        ("cut", "cắt văn bản"),
+        ("paste", "dán văn bản"),
+        ("commit editbox", "chỉnh sửa"),
+        ("hard space", "chèn khoảng trắng cứng"),
+        ("shift enter", "xuống dòng"),
+    ] {
+        let got = ui_shell::localize_undo_description(raw, &vi_cat);
+        assert_eq!(
+            got.as_ref(),
+            expected,
+            "VI localize_undo_description({raw:?}) mismatch"
+        );
+    }
     let _ = state;
 }

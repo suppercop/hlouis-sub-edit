@@ -186,8 +186,9 @@ pub struct SecondSubShellUi {
 /// Narrowest video panel the edit box takes width from (W22 D6, = `MinPanelSizes::video_w`).
 const VIDEO_FLOOR_FOR_EDIT_W: f32 = 240.0;
 /// Lowest height the audio panel gives up to the edit box (W22 D7): its toolbar plus a short
-/// waveform stay usable.
+/// waveform stay usable when audio is loaded; an empty placeholder can compact further on small screens.
 const AUDIO_FLOOR_FOR_EDIT_H: f32 = 84.0;
+const EMPTY_AUDIO_FLOOR_FOR_EDIT_H: f32 = 32.0;
 /// Lowest height the grid gives up to the edit box (W22 D7): header plus two rows, the same
 /// floor the layout keeps for a fixed video zoom (`grid_h.min(72.0)`).
 const GRID_FLOOR_FOR_EDIT_H: f32 = 72.0;
@@ -213,6 +214,7 @@ fn grow_edit_box(
     need_w: f32,
     need_h: f32,
     video_width_free: bool,
+    audio_floor_h: f32,
 ) -> layout::ComputedLayout {
     // Width: move the video | right-column splitter left.
     let short_w = shortfall(need_w, c.edit_box.w);
@@ -245,7 +247,7 @@ fn grow_edit_box(
         && let (Some(mut audio), Some(mut split)) = (c.audio, c.audio_edit_splitter)
         && split.y + split.h <= c.edit_box.y + 0.5
     {
-        let give = short_h.min(audio.h - AUDIO_FLOOR_FOR_EDIT_H);
+        let give = short_h.min(audio.h - audio_floor_h);
         if give > 0.0 {
             audio.h -= give;
             split.y -= give;
@@ -4787,11 +4789,17 @@ impl AppShell {
                 } else {
                     0.0
                 };
+                let audio_floor_h = if self.has_loaded_audio() {
+                    AUDIO_FLOOR_FOR_EDIT_H
+                } else {
+                    EMPTY_AUDIO_FLOOR_FOR_EDIT_H
+                };
                 let comp = grow_edit_box(
                     comp,
                     need_w,
                     need_h,
                     effective_layout.preferred_video_size.is_none(),
+                    audio_floor_h,
                 );
 
                 let mut rects = LastPaneRects {
@@ -5045,17 +5053,46 @@ impl AppShell {
                             self.second_sub_ui.panel_state.clear();
                             self.last_second_sub_main_doc_id = Some(main_doc_id);
                         }
-                        let panel_act = show_second_sub_panel_localized(
-                            &mut child,
-                            self.doc.script(),
-                            self.doc.active_line(),
-                            self.doc.non_text_revision(),
-                            sec,
-                            &mut self.second_sub_ui.panel_state,
-                            &pal,
-                            &self.catalog,
-                        );
-                        let measured_sec_h = (child.cursor().top() - er.top()).max(0.0);
+                        let compact_sec = er.height()
+                            < (base_need_h.max(140.0) + self.last_second_sub_panel_h.max(48.0));
+                        let (panel_act, measured_sec_h) = if compact_sec {
+                            let max_sec_h = (er.height() * 0.34).clamp(40.0, 80.0);
+                            let mut act = SecondSubPanelAction::None;
+                            let mut natural_h = 0.0_f32;
+                            egui::ScrollArea::vertical()
+                                .id_salt("second_sub_panel_compact_scroll")
+                                .min_scrolled_height(0.0)
+                                .max_height(max_sec_h)
+                                .auto_shrink([false, true])
+                                .show(&mut child, |ui| {
+                                    let inner_top = ui.cursor().top();
+                                    act = show_second_sub_panel_localized(
+                                        ui,
+                                        self.doc.script(),
+                                        self.doc.active_line(),
+                                        self.doc.non_text_revision(),
+                                        sec,
+                                        &mut self.second_sub_ui.panel_state,
+                                        &pal,
+                                        &self.catalog,
+                                    );
+                                    natural_h = (ui.cursor().top() - inner_top).max(0.0);
+                                });
+                            (act, natural_h)
+                        } else {
+                            let act = show_second_sub_panel_localized(
+                                &mut child,
+                                self.doc.script(),
+                                self.doc.active_line(),
+                                self.doc.non_text_revision(),
+                                sec,
+                                &mut self.second_sub_ui.panel_state,
+                                &pal,
+                                &self.catalog,
+                            );
+                            let h = (child.cursor().top() - er.top()).max(0.0);
+                            (act, h)
+                        };
                         if (measured_sec_h - self.last_second_sub_panel_h).abs() > 0.5 {
                             self.last_second_sub_panel_h = measured_sec_h;
                             child.ctx().request_repaint();

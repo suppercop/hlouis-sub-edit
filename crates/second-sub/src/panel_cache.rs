@@ -79,13 +79,18 @@ impl SecondSubPanelCache {
         second: &SecondSubController,
     ) {
         // Monotonic non-zero tag while an un-flushed amend is active (incorporating commit_id,
-        // line index, and text length) vs 0 when settled so every keystroke AND noop flush-revert
-        // invalidates cleanly with zero heap allocations (`[C3]`).
+        // line index, and zero-alloc 64-bit FNV-1a content hash) vs 0 when settled so every
+        // keystroke — including same-length replacements — invalidates cleanly (`[C3]`).
         let second_amend_rev = match second.doc.amended_text_line() {
             Some((line_idx, txt)) => {
+                let mut text_hash: u64 = 0xcbf2_9ce4_8422_2325;
+                for &b in txt.as_bytes() {
+                    text_hash ^= u64::from(b);
+                    text_hash = text_hash.wrapping_mul(0x0100_0000_01b3);
+                }
                 (second.doc.commit_id().wrapping_add(1).rotate_left(17)
                     ^ ((line_idx as u64).wrapping_add(1).rotate_left(37))
-                    ^ ((txt.len() as u64).wrapping_add(1)))
+                    ^ text_hash)
                     | 1
             }
             None => 0,
@@ -338,7 +343,7 @@ mod tests {
         cache.refresh(&main, Some(0), 0, &ctrl);
         assert_eq!(cache.rows()[0].text, "Start");
 
-        for (step, next) in ["A", "AB", "ABC", "ABCD", "ABC", "Start"]
+        for (step, next) in ["A", "AB", "ABC", "ABCD", "ABC", "Start", "Xtart", "XtarZ"]
             .iter()
             .enumerate()
         {
