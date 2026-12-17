@@ -256,8 +256,10 @@ impl StyleEditorState {
         let succeeded = if pending.was_new_style {
             find_style(script, &pending.committed_name).is_some()
         } else if pending.committed_name != pending.prev_original_name {
-            find_style(script, &pending.committed_name).is_some()
-                && find_style(script, &pending.prev_original_name).is_none()
+            script.styles().any(|s| s.name() == pending.committed_name)
+                && !script
+                    .styles()
+                    .any(|s| s.name() == pending.prev_original_name)
         } else {
             false
         };
@@ -1744,9 +1746,10 @@ const CARD_OVERRUN: f32 = 24.0;
 /// auto-sized window that width is last frame's content, and feeding it back made the editor
 /// creep wider frame after frame, so its buttons moved under the pointer.
 const MODAL_CHROME_W: f32 = 22.0;
+const MODAL_CHROME_H: f32 = 52.0;
 
 struct EditorLayoutGeometry {
-    avail_h: f32,
+    body_max_h: f32,
     needs_scroll: bool,
     bounded_w: f32,
     left_w: f32,
@@ -1754,18 +1757,24 @@ struct EditorLayoutGeometry {
 }
 
 fn compute_editor_layout_geometry(ui: &Ui, state: &StyleEditorState) -> EditorLayoutGeometry {
+    let max_win = ui_theme::modal::clamped_modal_max_size(ui_theme::modal::client_rect(ui.ctx()));
+    let viewport_inner_h = (max_win.y - MODAL_CHROME_H).max(90.0);
     let avail_h = ui.available_height();
+    let height_budget = if avail_h.is_finite() {
+        viewport_inner_h.max(avail_h)
+    } else {
+        viewport_inner_h
+    };
     let est_body_h = state.measured_body_h.unwrap_or(DEFAULT_ESTIMATED_BODY_H);
-    let needs_scroll = avail_h.is_finite() && avail_h < est_body_h + FOOTER_RESERVE_H;
+    let needs_scroll = height_budget < est_body_h + FOOTER_RESERVE_H;
+    let body_max_h = (viewport_inner_h - FOOTER_RESERVE_H - 4.0).max(90.0);
     let scroll_gutter = if needs_scroll {
         ui.spacing().scroll.allocated_width().max(14.0)
     } else {
         0.0
     };
     // W22 D5: budget the cards' overrun; the width comes from the widest the dialog may be.
-    let max_inner_w =
-        ui_theme::modal::clamped_modal_max_size(ui_theme::modal::client_rect(ui.ctx())).x
-            - MODAL_CHROME_W;
+    let max_inner_w = max_win.x - MODAL_CHROME_W;
     let bounded_w = if ui.available_width().is_finite() {
         (max_inner_w.min(ui.available_width()) - 1.0).max(200.0)
     } else {
@@ -1785,7 +1794,7 @@ fn compute_editor_layout_geometry(ui: &Ui, state: &StyleEditorState) -> EditorLa
         (lw, rw)
     };
     EditorLayoutGeometry {
-        avail_h,
+        body_max_h,
         needs_scroll,
         bounded_w,
         left_w,
@@ -1859,15 +1868,14 @@ pub fn show_style_editor(
     };
 
     if geom.needs_scroll {
-        let body_max_h = (geom.avail_h - FOOTER_RESERVE_H).max(90.0);
         ui.allocate_ui_with_layout(
-            Vec2::new(geom.bounded_w, body_max_h),
+            Vec2::new(geom.bounded_w, geom.body_max_h),
             egui::Layout::top_down(egui::Align::Min),
             |ui| {
                 let scroll_out = ScrollArea::both()
                     .id_salt("style_ed_compact_scroll")
                     .max_width(geom.bounded_w)
-                    .max_height(body_max_h)
+                    .max_height(geom.body_max_h)
                     .auto_shrink([false, false])
                     .show(ui, |ui| draw_body(ui, state));
                 state.measured_body_h = Some(scroll_out.content_size.y);
@@ -2281,8 +2289,10 @@ mod tests {
         init_st.load_from_script(script, Some("Default"), false);
         let st_rc = std::rc::Rc::new(std::cell::RefCell::new(init_st));
         let last_act = std::rc::Rc::new(std::cell::RefCell::new(None::<StyleEditorAction>));
+        let scroll_geom = std::rc::Rc::new(std::cell::Cell::new((false, 0.0_f32)));
         let st_ui = std::rc::Rc::clone(&st_rc);
         let act_ui = std::rc::Rc::clone(&last_act);
+        let geom_ui = std::rc::Rc::clone(&scroll_geom);
         let script_c = script.clone();
         let cat_ui = cat.clone();
         let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
@@ -2296,12 +2306,19 @@ mod tests {
                     inited = true;
                 }
                 let mut st = st_ui.borrow_mut();
+                let geom = compute_editor_layout_geometry(ui, &st);
+                geom_ui.set((geom.needs_scroll, geom.body_max_h));
                 let a = show_style_editor(ui, &mut st, &script_c, &[], None, &pal, &cat_ui);
                 if !matches!(a, StyleEditorAction::None) {
                     *act_ui.borrow_mut() = Some(a);
                 }
             });
         harness.run();
+        let (compact_scroll, compact_scroll_h) = scroll_geom.get();
+        assert!(
+            compact_scroll && compact_scroll_h >= 190.0,
+            "compact 600x380 panel scroll_h={compact_scroll_h} must be >= 190.0 (needs_scroll={compact_scroll})"
+        );
         for key in ["btn-ok", "btn-cancel", "btn-apply", "btn-help"] {
             let lbl = cat.get(key).unwrap_or(key);
             let rect = harness.get_by_label(lbl).rect();
@@ -2330,8 +2347,10 @@ mod tests {
         modal_st.load_from_script(script, Some("Default"), false);
         let st_rc_m = std::rc::Rc::new(std::cell::RefCell::new(modal_st));
         let last_act_m = std::rc::Rc::new(std::cell::RefCell::new(None::<StyleEditorAction>));
+        let scroll_geom_m = std::rc::Rc::new(std::cell::Cell::new((false, 0.0_f32)));
         let st_ui_m = std::rc::Rc::clone(&st_rc_m);
         let act_ui_m = std::rc::Rc::clone(&last_act_m);
+        let geom_ui_m = std::rc::Rc::clone(&scroll_geom_m);
         let script_m = script.clone();
         let cat_m = cat.clone();
         let fonts_m = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
@@ -2351,12 +2370,14 @@ mod tests {
                     modal_id,
                     "Style Editor",
                     "Close",
-                    Vec2::new(740.0, 430.0),
-                    Vec2::new(400.0, 260.0),
+                    Vec2::new(720.0, 405.0),
+                    Vec2::new(600.0, 360.0),
                     false,
                     &pal_m,
                     |ui| {
                         let mut st = st_ui_m.borrow_mut();
+                        let geom = compute_editor_layout_geometry(ui, &st);
+                        geom_ui_m.set((geom.needs_scroll, geom.body_max_h));
                         show_style_editor(ui, &mut st, &script_m, &[], None, &pal_m, &cat_m)
                     },
                 );
@@ -2367,6 +2388,11 @@ mod tests {
                 }
             });
         harness_m.run();
+        let (compact_scroll_m, compact_scroll_h_m) = scroll_geom_m.get();
+        assert!(
+            compact_scroll_m && compact_scroll_h_m >= 190.0,
+            "compact 600x380 modal scroll_h={compact_scroll_h_m} must be >= 190.0 (needs_scroll={compact_scroll_m})"
+        );
         for key in ["btn-ok", "btn-cancel", "btn-apply", "btn-help"] {
             let lbl = cat.get(key).unwrap_or(key);
             let rect = harness_m.get_by_label(lbl).rect();
@@ -2788,5 +2814,144 @@ mod tests {
         );
         assert_margins_align_cards_even(&script, Locale::En, "Margins", "Alignment (\\an)");
         assert_margins_align_cards_even(&script, Locale::Vi, "Lề", "Căn lề (\\an)");
+    }
+
+    fn assert_modal_1440x900_no_clip_for_locale(
+        script: &ScriptFile,
+        locale: i18n_catalog::Locale,
+        preview_lbl: &str,
+    ) {
+        use egui::accesskit::Role;
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable as _;
+        use theme::ThemeSpec;
+
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cat = Catalog::for_locale(locale);
+        let mut init_st = StyleEditorState::default();
+        init_st.load_from_script(script, Some("Default"), false);
+        init_st.draft.name = "DefaultEdited".to_owned();
+        init_st.error_message = Some(match locale {
+            i18n_catalog::Locale::Vi => "Tên kiểu đã tồn tại: Sign".to_owned(),
+            i18n_catalog::Locale::En => "Style name already exists: Sign".to_owned(),
+        });
+        let st_rc = std::rc::Rc::new(std::cell::RefCell::new(init_st));
+        let needs_scroll_seen = std::rc::Rc::new(std::cell::Cell::new(false));
+        let st_ui = std::rc::Rc::clone(&st_rc);
+        let ns_ui = std::rc::Rc::clone(&needs_scroll_seen);
+        let script_c = script.clone();
+        let cat_ui = cat.clone();
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+        let mut inited = false;
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(1440.0, 900.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                let modal_id = ui.scope_id().with("w24_fix1_1440x900_modal");
+                let ctx = ui.ctx();
+                if !inited {
+                    ctx.set_fonts(fonts.clone());
+                    inited = true;
+                }
+                let _ = ui_theme::show_modal_dialog_window_with_min(
+                    ctx,
+                    modal_id,
+                    "Style Editor",
+                    "Close",
+                    Vec2::new(720.0, 405.0),
+                    Vec2::new(600.0, 360.0),
+                    false,
+                    &pal,
+                    |ui| {
+                        let mut st = st_ui.borrow_mut();
+                        let geom = compute_editor_layout_geometry(ui, &st);
+                        ns_ui.set(geom.needs_scroll);
+                        let _ = show_style_editor(ui, &mut st, &script_c, &[], None, &pal, &cat_ui);
+                    },
+                );
+            });
+        harness.run();
+
+        assert!(
+            !needs_scroll_seen.get(),
+            "Style Editor must NOT enable compact ScrollArea on 1440x900 screen ({locale:?})"
+        );
+        let ok_rect = harness
+            .get_by_label(cat.get("btn-ok").unwrap_or("OK"))
+            .rect();
+        for key in ["btn-ok", "btn-cancel", "btn-apply", "btn-help"] {
+            let btn_rect = harness.get_by_label(cat.get(key).unwrap_or(key)).rect();
+            assert!(btn_rect.is_positive() && btn_rect.bottom() <= 900.0);
+        }
+        for radio in ["1", "2", "3"] {
+            let r_rect = harness
+                .get_by_role_and_label(Role::RadioButton, radio)
+                .rect();
+            assert!(
+                r_rect.is_positive()
+                    && r_rect.bottom() < ok_rect.top()
+                    && !r_rect.intersects(ok_rect),
+                "Alignment radio {radio:?} clipped or overlapping footer: r_rect={r_rect:?} ok={ok_rect:?} ({locale:?})"
+            );
+        }
+        let preview_input = harness
+            .get_by_role_and_label(Role::TextInput, preview_lbl)
+            .rect();
+        assert!(
+            preview_input.is_positive()
+                && preview_input.bottom() < ok_rect.top()
+                && !preview_input.intersects(ok_rect),
+            "Preview text input clipped or overlapping footer: preview={preview_input:?} ok={ok_rect:?} ({locale:?})"
+        );
+    }
+
+    #[test]
+    fn w24_fix1_modal_1440x900_no_scroll_clipping() {
+        use i18n_catalog::Locale;
+
+        let script = ass_core::parse_ass(
+            "[Script Info]\nScriptType: v4.00+\n\n\
+             [V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+             Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\
+             Style: Sign,Arial,36,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,8,10,10,10,1\n",
+        )
+        .value;
+        assert_modal_1440x900_no_clip_for_locale(&script, Locale::En, "Preview");
+        assert_modal_1440x900_no_clip_for_locale(&script, Locale::Vi, "Xem trước");
+    }
+
+    #[test]
+    fn w24_fix1_reconcile_case_only_rename() {
+        let mut script = ass_core::parse_ass(
+            "[Script Info]\nScriptType: v4.00+\n\n\
+             [V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+             Style: default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n",
+        )
+        .value;
+        let mut state = StyleEditorState::default();
+        state.load_from_script(&script, Some("default"), false);
+        assert_eq!(
+            state.target,
+            StyleEditTarget::Script {
+                original_name: "default".to_owned(),
+            }
+        );
+        state.draft.name = "Default".to_owned();
+        let StyleEditorAction::CommitScriptEdit { command, .. } =
+            state.build_commit_action(&script, false)
+        else {
+            panic!("expected CommitScriptEdit, err={:?}", state.error_message);
+        };
+        command
+            .apply(&mut script)
+            .expect("apply case-only rename command");
+        state.reconcile_pending_commit(&script);
+        assert_eq!(
+            state.target,
+            StyleEditTarget::Script {
+                original_name: "Default".to_owned(),
+            },
+            "reconcile_pending_commit must detect case-only rename default -> Default"
+        );
     }
 }
