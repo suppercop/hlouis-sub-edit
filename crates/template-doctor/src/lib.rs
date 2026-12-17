@@ -502,8 +502,7 @@ fn lint_script_into_impl<const FAST: bool>(script: &ScriptFile, out: &mut Vec<Di
         lua_guard::safe_full_moon_parse(&batch_lua, 0).is_ok()
     };
 
-    let mut lua_parse_cache: std::collections::HashMap<(&str, bool), Vec<(usize, usize, String)>> =
-        std::collections::HashMap::new();
+    let mut lua_parse_cache: LuaParseCache<'_> = std::collections::HashMap::new();
     let mut clean_effects: HashSet<(&str, bool)> = HashSet::new();
     let mut clean_template_texts: HashSet<&str> = HashSet::new();
     let mut wrapped_buf = String::new();
@@ -949,7 +948,7 @@ fn lint_template_text<'a, const FAST: bool>(
     line_index: usize,
     text: &'a str,
     user_defined: &HashSet<&str>,
-    lua_parse_cache: &mut std::collections::HashMap<(&'a str, bool), Vec<(usize, usize, String)>>,
+    lua_parse_cache: &mut LuaParseCache<'a>,
     wrapped_buf: &mut String,
     out: &mut Vec<Diagnostic>,
 ) {
@@ -2029,6 +2028,9 @@ fn normalize_inline_expr_vars_for_parse(expr: &str) -> String {
     out
 }
 
+type LuaParseError = (usize, usize, String);
+type LuaParseCache<'a> = std::collections::HashMap<(&'a str, bool), Vec<LuaParseError>>;
+
 #[cfg(test)]
 fn parse_lua_errors(
     code: &str,
@@ -2045,7 +2047,7 @@ fn parse_lua_errors_with_lines(
     code: &str,
     is_inline_expr: bool,
     wrapped_buf: &mut String,
-) -> Vec<(usize, usize, String)> {
+) -> Vec<LuaParseError> {
     let prefix_len = if is_inline_expr { 8 } else { 0 };
     let input = if is_inline_expr {
         wrapped_buf.clear();
@@ -2075,7 +2077,7 @@ fn lint_lua_code<'a, const FAST: bool>(
     is_inline_expr: bool,
     skip_full_moon: bool,
     user_defined: &HashSet<&str>,
-    lua_parse_cache: &mut std::collections::HashMap<(&'a str, bool), Vec<(usize, usize, String)>>,
+    lua_parse_cache: &mut LuaParseCache<'a>,
     wrapped_buf: &mut String,
     out: &mut Vec<Diagnostic>,
 ) {
@@ -3575,9 +3577,17 @@ mod tests {
     #[test]
     fn auto11_fheight_recognized_and_non_ascii_columns_use_char_indices() {
         let mut script = script_from_events(&[
-            ("Comment", "template syl", r"{\pos($x,$y)\fs$fheight}$fheight"),
+            (
+                "Comment",
+                "template syl",
+                r"{\pos($x,$y)\fs$fheight}$fheight",
+            ),
             ("Comment", "template syl", r"Thử {\blub2} $lcentr"),
-            ("Comment", "code once", r#"s = "Tiếng"; if 1 != 2 then y = unknown_fn_xyz(1) end"#),
+            (
+                "Comment",
+                "code once",
+                r#"s = "Tiếng"; if 1 != 2 then y = unknown_fn_xyz(1) end"#,
+            ),
             ("Dialogue", "karaoke", r"{\k20}Tiếng{\k-5}bad"),
             ("Comment", "template Tiếng bogusmod", "hi"),
             ("Comment", "template syl", r#"Tiếng !"Việt" + (!"#),
@@ -3589,7 +3599,10 @@ mod tests {
         let fast = lint_script(&script);
         let plain = lint_script_plain(&script);
         assert_eq!(fast, plain, "FAST and plain paths must match");
-        assert!(!fast.iter().any(|d| d.line_index == 0), "$fheight: {fast:?}");
+        assert!(
+            !fast.iter().any(|d| d.line_index == 0),
+            "$fheight: {fast:?}"
+        );
 
         let col_of = |line: usize, code: &str| {
             fast.iter()

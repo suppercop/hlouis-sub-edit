@@ -2841,7 +2841,8 @@ aegisub.register_macro("IncVal/Run", "desc", run_it, can_run)
     // remove_script + load_script must likewise not reuse stale cached validation VM.
     fs::write(&helper_path, "ALLOW_MACRO = false\n").expect("write helper false again");
     assert!(host.remove_script(&sid));
-    host.load_script(&script_path).expect("reload via load_script");
+    host.load_script(&script_path)
+        .expect("reload via load_script");
     let mid3 = host.macros()[0].macro_id.clone();
     let vals3 = host.validate_all_macros(&script, &[0], Some(0));
     assert_eq!(vals3.get(&mid3).copied(), Some(false));
