@@ -1209,8 +1209,8 @@ impl EditorApp {
         }
     }
 
-    /// Captures a validated live [`AppSettings`] snapshot and updates `ui_state_persist`
-    /// bookkeeping without performing blocking disk I/O.
+    /// Captures a validated live [`AppSettings`] snapshot without advancing `ui_state_persist`
+    /// baseline until disk persistence is actually confirmed (`CORE-09`).
     pub fn prepare_new_window_settings_snapshot(
         &mut self,
     ) -> (Option<PathBuf>, AppSettings, AppSettings) {
@@ -1218,12 +1218,7 @@ impl EditorApp {
         self.shell.settings.audio.auto_commit = self.shell.audio.auto_commit;
         let mut live = self.shell.settings.clone();
         live.validate_and_clamp();
-        let fp = self.compute_ui_state_fingerprint();
-        self.ui_state_persist.last_fingerprint = Some(fp);
         let base = self.ui_state_persist.baseline_snapshot();
-        if self.settings_path.is_some() {
-            self.ui_state_persist.record_external_save(&live);
-        }
         (self.settings_path.clone(), base, live)
     }
 
@@ -1256,6 +1251,9 @@ impl EditorApp {
     /// Synchronously flushes any pending UI-state changes to `self.settings_path` (call on close
     /// or in deterministic tests).
     pub fn flush_ui_state_save(&mut self) {
+        // Wait for any in-flight New Window settings merge so we observe its actual outcome
+        // (advancing baseline only on success and retrying on failure, `CORE-09`).
+        self.drain_new_window_launchers_on_close();
         // Every caller is an app-close path: an unapplied Preferences draft is discarded like
         // Cancel so it is never persisted and cannot take effect on restart (`[UPGRADE]` W20).
         // The draft never reached `apply_prefs_to_shell`, so app-core runtime state is already

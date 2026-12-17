@@ -5078,11 +5078,13 @@ fn w14_ui_shell_log_report_export_and_menu_cache_zero_misses() {
         .borrow_mut()
         .record_recent_file(std::path::PathBuf::from("C:\\subs\\ep_cache_test.ass"));
     h.run();
+    shell_rc.borrow().file_menu.wait_for_recent_probe();
     h.get_by_label("File").click();
     h.run();
     h.get_by_label("Recent").hover();
     h.run();
     assert!(h.query_by_label_contains("ep_cache_test.ass").is_some());
+    shell_rc.borrow().file_menu.wait_for_recent_probe();
     h.run_steps(2);
     let misses_before = menus::menu_cache_misses(&h.ctx);
     h.run_steps(10);
@@ -8074,6 +8076,20 @@ fn w19_r23_cleanup_active_dialog_on_close_cleans_audio_eq_lossy_and_jump_to() {
 }
 
 #[test]
+fn w23_live_qa_d23_cleanup_active_dialog_on_close_clears_export_status() {
+    let mut shell = AppShell::new(ScriptFile::new_default());
+    let ctx = egui::Context::default();
+    shell.dialogs.open = Some(ActiveDialog::Export);
+    shell.export_dialog.status_message = Some("Previous stale export status".to_owned());
+    shell.cleanup_active_dialog_on_close_with_ctx(Some(&ctx));
+    assert!(
+        shell.export_dialog.status_message.is_none(),
+        "cleanup_active_dialog_on_close_with_ctx must clear ExportDialogState.status_message, got {:?}",
+        shell.export_dialog.status_message
+    );
+}
+
+#[test]
 fn w19_p2_glue_storage_style_update_error_uses_active_locale_catalog() {
     let mut shell = AppShell::new(ScriptFile::new_default());
     shell.set_locale(Locale::Vi);
@@ -9064,4 +9080,49 @@ fn w23_fix1_keyframes_snap_without_video_timecodes() {
         "audio + keyframes without video/timecodes must snap to rendered keyframe at {kf_ms} ms"
     );
     assert_eq!(res.snapped_ms, kf_ms);
+}
+
+#[test]
+fn w23_fix_prefetch_probe_skips_repaint_unless_session_active() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let missing_file = dir.path().join("missing_prefetch_target.ass");
+
+    let mut state = file_menu_state::FileMenuState::default();
+    state.record_recent(missing_file);
+
+    let ctx = egui::Context::default();
+    let repaints = Arc::new(AtomicUsize::new(0));
+    let repaints_cb = Arc::clone(&repaints);
+    ctx.set_request_repaint_callback(move |_info| {
+        repaints_cb.fetch_add(1, Ordering::SeqCst);
+    });
+
+    // Background prefetch outside an active menu session must never wake idle UI frames.
+    state.poll_and_prefetch_recent_probes(&ctx);
+    state.wait_for_recent_probe();
+    let populated_missing = state.with_recent_kind(0, |entries| !entries[0].exists);
+    assert!(
+        populated_missing,
+        "prefetch probe must still populate recent_exists_cache"
+    );
+    assert_eq!(
+        repaints.load(Ordering::SeqCst),
+        0,
+        "prefetch probe while !session_active must not trigger ctx.request_repaint()"
+    );
+
+    // When a menu session IS active, missing/changed probe results must still repaint immediately.
+    state.invalidate_recent_exists_cache();
+    repaints.store(0, Ordering::SeqCst);
+    state.ensure_recent_session_probe(&ctx);
+    state.wait_for_recent_probe();
+    assert!(
+        repaints.load(Ordering::SeqCst) >= 1,
+        "active menu session probe must still trigger ctx.request_repaint() on change"
+    );
 }

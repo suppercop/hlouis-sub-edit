@@ -58,7 +58,21 @@ jobs:
           components: rustfmt, clippy
           cache-prefix: fmt-clippy
       - name: Check formatting
-        run: cargo fmt --all --check
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $pkgs = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages | ForEach-Object { $_.name }
+          if (-not $pkgs -or $pkgs.Count -eq 0) {
+            throw "cargo metadata returned no workspace packages"
+          }
+          foreach ($pkg in $pkgs) {
+            cargo fmt -p $pkg --check
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          if (Test-Path "fuzz/Cargo.toml") {
+            cargo fmt --manifest-path fuzz/Cargo.toml --check
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
       - name: Run clippy with -D warnings
         run: cargo clippy --workspace --all-targets -- -D warnings
 

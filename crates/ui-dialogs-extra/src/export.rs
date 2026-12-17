@@ -6,6 +6,7 @@ use ass_core::{
     AssEvent, AssTime, EventEntry, EventKind, EventsSection, KeyValueEntry, KeyValueSection,
     ScriptFile, Section, StyleEntry,
 };
+use autosave::AutosaveError;
 #[cfg(not(windows))]
 use autosave::SaveLockGuard;
 #[cfg(windows)]
@@ -28,8 +29,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use styles_catalog::find_unused_styles;
 use subtitle_formats::{
-    SubtitleFormat, WriteOptions, write_subtitle_bytes, write_subtitle_bytes_with_bom,
-    write_subtitle_text,
+    SubtitleFormat, SubtitleFormatError, WriteOptions, write_subtitle_bytes,
+    write_subtitle_bytes_with_bom, write_subtitle_text,
 };
 use ui_theme::GalleyEpoch;
 
@@ -1268,12 +1269,12 @@ fn serialize_in_format(
     write_subtitle_text(script, sub_fmt, &opts).map_err(|e| e.to_string())
 }
 
-fn serialize_bytes_in_format(
+fn serialize_bytes_in_format_typed(
     script: &ScriptFile,
     format: ExportFormat,
     fps: f64,
     encoding_label: &str,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, SubtitleFormatError> {
     let encoding = resolve_export_encoding_label(encoding_label);
     if format == ExportFormat::Srt && !script.has_bom && encoding.eq_ignore_ascii_case("UTF-8") {
         // The UTF-8 SRT serializer already owns the final bytes. No transcoder or BOM step.
@@ -1291,7 +1292,15 @@ fn serialize_bytes_in_format(
     } else {
         write_subtitle_bytes(script, format, &opts)
     }
-    .map_err(|e| e.to_string())
+}
+
+fn serialize_bytes_in_format(
+    script: &ScriptFile,
+    format: ExportFormat,
+    fps: f64,
+    encoding_label: &str,
+) -> Result<Vec<u8>, String> {
+    serialize_bytes_in_format_typed(script, format, fps, encoding_label).map_err(|e| e.to_string())
 }
 
 /// Maps each dialogue timestamp through variable-framerate `timecodes` onto a constant `ref_fps`
@@ -1537,6 +1546,77 @@ pub struct PendingMicroDvdExport {
 }
 
 #[derive(Debug, Clone)]
+enum WriteFailureReason {
+    ReadOnlyTarget,
+    TargetInUse(String),
+    DiskFull,
+    SaveLockBusy(String),
+    Io(String),
+    Other(String),
+}
+
+impl WriteFailureReason {
+    fn from_autosave(err: &AutosaveError) -> Self {
+        match err {
+            AutosaveError::ReadOnlyTarget { .. } => Self::ReadOnlyTarget,
+            AutosaveError::TargetInUse { source, .. } => Self::TargetInUse(source.to_string()),
+            AutosaveError::DiskFull { .. } => Self::DiskFull,
+            AutosaveError::SaveLockBusy { source, .. } => Self::SaveLockBusy(source.to_string()),
+            AutosaveError::Io { source, .. } | AutosaveError::PruneFailed { source, .. } => {
+                Self::Io(source.to_string())
+            }
+            other => Self::Other(other.to_string()),
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn from_io(err: &std::io::Error) -> Self {
+        if autosave::is_sharing_violation_io_error(err) {
+            Self::TargetInUse(err.to_string())
+        } else if matches!(
+            err.kind(),
+            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+        ) {
+            Self::ReadOnlyTarget
+        } else {
+            Self::Io(err.to_string())
+        }
+    }
+
+    fn render(&self, catalog: Option<&Catalog>) -> String {
+        let fmt_key = |key: &str, args: &[(&str, &str)], fallback: String| -> String {
+            let mut out = String::new();
+            if catalog.is_some_and(|c| c.format_into(key, args, &mut out)) {
+                out
+            } else {
+                fallback
+            }
+        };
+        match self {
+            Self::ReadOnlyTarget => catalog
+                .and_then(|c| c.get("err-autosave-reason-readonly"))
+                .unwrap_or("target path is read-only or permission denied")
+                .to_owned(),
+            Self::TargetInUse(detail) => fmt_key(
+                "err-autosave-reason-in-use",
+                &[("error", detail.as_str())],
+                format!("target file is locked or in use by another process ({detail})"),
+            ),
+            Self::DiskFull => catalog
+                .and_then(|c| c.get("err-autosave-reason-disk-full"))
+                .unwrap_or("insufficient disk space")
+                .to_owned(),
+            Self::SaveLockBusy(detail) => fmt_key(
+                "err-autosave-reason-lock-busy",
+                &[("error", detail.as_str())],
+                format!("timed out waiting for save lock ({detail})"),
+            ),
+            Self::Io(detail) | Self::Other(detail) => detail.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 enum ExportStatusDetail {
     Exported {
         path: String,
@@ -1547,12 +1627,13 @@ enum ExportStatusDetail {
     DestinationBusy,
     WriteFailed {
         path: String,
-        detail: String,
+        reason: WriteFailureReason,
     },
     #[cfg(windows)]
     PickerFailed {
         detail: String,
     },
+    FormatError(Arc<SubtitleFormatError>),
     RawError(String),
 }
 
@@ -1578,19 +1659,27 @@ impl ExportStatusDetail {
                     msg = format!("Exported {lines} line(s) to {path}");
                 }
                 if *webvtt_forced_utf8 {
-                    let note = if catalog.locale() == Locale::Vi {
-                        " (WebVTT: dùng UTF-8)"
-                    } else {
-                        " (WebVTT: UTF-8)"
-                    };
+                    let note = catalog
+                        .get("status-exported-webvtt-utf8-note")
+                        .unwrap_or_else(|| {
+                            if catalog.locale() == Locale::Vi {
+                                "(WebVTT: dùng UTF-8)"
+                            } else {
+                                "(WebVTT: UTF-8)"
+                            }
+                        });
+                    if !msg.ends_with(' ') && !note.starts_with(' ') {
+                        msg.push(' ');
+                    }
                     msg.push_str(note);
                 }
                 msg
             }
             Self::DestinationChanged => export_destination_changed(Some(catalog)),
             Self::DestinationBusy => export_destination_busy(Some(catalog)),
-            Self::WriteFailed { path, detail } => {
-                export_file_error(Path::new(path), detail, Some(catalog))
+            Self::WriteFailed { path, reason } => {
+                let detail = reason.render(Some(catalog));
+                export_file_error(Path::new(path), &detail, Some(catalog))
             }
             #[cfg(windows)]
             Self::PickerFailed { detail } => {
@@ -1608,6 +1697,7 @@ impl ExportStatusDetail {
                 }
                 msg
             }
+            Self::FormatError(err) => err.localized_message(catalog),
             Self::RawError(err) => err.clone(),
         }
     }
@@ -1989,19 +2079,25 @@ fn export_file_error(dest: &Path, detail: &str, catalog: Option<&Catalog>) -> St
 
 fn capture_export_destination_detail(dest: &Path) -> Result<ExportWitness, ExportStatusDetail> {
     #[cfg(windows)]
-    let observed = ExportDestination::capture(dest);
+    let observed =
+        ExportDestination::capture(dest).map_err(|err| WriteFailureReason::from_autosave(&err));
     #[cfg(not(windows))]
-    let observed = DiskStamp::capture_for_overwrite(dest);
-    observed.map_err(|err| ExportStatusDetail::WriteFailed {
+    let observed =
+        DiskStamp::capture_for_overwrite(dest).map_err(|err| WriteFailureReason::from_io(&err));
+    observed.map_err(|reason| ExportStatusDetail::WriteFailed {
         path: dest.display().to_string(),
-        detail: err.to_string(),
+        reason,
     })
 }
 
 fn format_export_status_detail(detail: ExportStatusDetail, catalog: Option<&Catalog>) -> String {
     match detail {
-        ExportStatusDetail::WriteFailed { path, detail } => {
-            export_file_error(Path::new(&path), &detail, catalog)
+        ExportStatusDetail::WriteFailed { path, reason } => {
+            let reason_text = reason.render(catalog);
+            export_file_error(Path::new(&path), &reason_text, catalog)
+        }
+        ExportStatusDetail::FormatError(err) => {
+            catalog.map_or_else(|| err.to_string(), |c| err.localized_message(c))
         }
         other => catalog.map_or_else(|| format!("{other:?}"), |c| other.render(c)),
     }
@@ -2038,7 +2134,7 @@ fn write_export_under_lock(
         ExportPublishError::Changed => ExportStatusDetail::DestinationChanged,
         ExportPublishError::Io(err) => ExportStatusDetail::WriteFailed {
             path: dest.display().to_string(),
-            detail: err.to_string(),
+            reason: WriteFailureReason::from_autosave(&err),
         },
     })
 }
@@ -2052,7 +2148,7 @@ fn write_export_under_lock(
     let Some(_guard) = SaveLockGuard::try_acquire_destination(dest).map_err(|err| {
         ExportStatusDetail::WriteFailed {
             path: dest.display().to_string(),
-            detail: err.to_string(),
+            reason: WriteFailureReason::from_autosave(&err),
         }
     })?
     else {
@@ -2061,14 +2157,14 @@ fn write_export_under_lock(
     if !DiskStamp::matches_overwrite_path(expected.as_ref(), dest).map_err(|err| {
         ExportStatusDetail::WriteFailed {
             path: dest.display().to_string(),
-            detail: err.to_string(),
+            reason: WriteFailureReason::from_io(&err),
         }
     })? {
         return Err(ExportStatusDetail::DestinationChanged);
     }
     autosave::write_atomic(dest, bytes).map_err(|err| ExportStatusDetail::WriteFailed {
         path: dest.display().to_string(),
-        detail: err.to_string(),
+        reason: WriteFailureReason::from_autosave(&err),
     })
 }
 
@@ -2087,8 +2183,8 @@ fn write_exported_bytes_inner(
     target: ExportWriteTarget<'_>,
 ) -> Result<(ExportDialogAction, ExportStatusDetail), ExportStatusDetail> {
     let bytes =
-        serialize_bytes_in_format(transformed, target.fmt, target.fps, target.encoding_label)
-            .map_err(ExportStatusDetail::RawError)?;
+        serialize_bytes_in_format_typed(transformed, target.fmt, target.fps, target.encoding_label)
+            .map_err(|err| ExportStatusDetail::FormatError(Arc::new(err)))?;
     write_export_under_lock(target.dest, &bytes, target.expected_dest)?;
     let disp = target.dest.display().to_string();
     let webvtt_forced_utf8 = target.fmt == ExportFormat::WebVtt
@@ -3020,6 +3116,44 @@ fn show_export_filters_box(
     }
 }
 
+fn export_filter_button_widths(st: &StaticExportGalleys, avail_w: f32, gap: f32) -> [f32; 4] {
+    let galleys = [
+        &st.btn_move_up,
+        &st.btn_move_down,
+        &st.btn_select_all,
+        &st.btn_select_none,
+    ];
+    let mut mins = [0.0_f32; 4];
+    let mut min_sum = 0.0_f32;
+    for (i, g) in galleys.iter().enumerate() {
+        let w = (g.size().x + 16.0).max(40.0);
+        mins[i] = w;
+        min_sum += w;
+    }
+    let total_btn_w = (avail_w - gap * 3.0).max(min_sum);
+    let extra = (total_btn_w - min_sum) * 0.25;
+    [
+        mins[0] + extra,
+        mins[1] + extra,
+        mins[2] + extra,
+        mins[3] + extra,
+    ]
+}
+
+fn export_left_col_width(st: &StaticExportGalleys, gap: f32) -> f32 {
+    let min_sum: f32 = [
+        &st.btn_move_up,
+        &st.btn_move_down,
+        &st.btn_select_all,
+        &st.btn_select_none,
+    ]
+    .iter()
+    .map(|g| (g.size().x + 16.0).max(40.0))
+    .sum();
+    // Keep EN's exact 365px column while expanding slightly for wider VI button labels so none crowd.
+    365.0_f32.max(min_sum + gap * 3.0 + 4.0)
+}
+
 fn show_export_filter_buttons(
     ui: &mut Ui,
     state: &mut ExportDialogState,
@@ -3030,16 +3164,15 @@ fn show_export_filter_buttons(
     let can_up = state.selected_filter > 0 && state.selected_filter < total_len;
     let can_down = total_len > 0 && state.selected_filter + 1 < total_len;
     let gap = ui.spacing().item_spacing.x;
-    let col_w = ((ui.available_width() - gap * 3.0) * 0.25).max(40.0);
-    let size = Vec2::new(col_w, 24.0);
+    let widths = export_filter_button_widths(st, ui.available_width(), gap);
     ui.horizontal(|ui| {
-        if fast_fixed_button(ui, size, can_up, &st.btn_move_up) {
+        if fast_fixed_button(ui, Vec2::new(widths[0], 24.0), can_up, &st.btn_move_up) {
             let _ = state.move_selected_filter(true);
         }
-        if fast_fixed_button(ui, size, can_down, &st.btn_move_down) {
+        if fast_fixed_button(ui, Vec2::new(widths[1], 24.0), can_down, &st.btn_move_down) {
             let _ = state.move_selected_filter(false);
         }
-        if fast_fixed_button(ui, size, true, &st.btn_select_all) {
+        if fast_fixed_button(ui, Vec2::new(widths[2], 24.0), true, &st.btn_select_all) {
             for item in &mut state.filters {
                 item.enabled = true;
             }
@@ -3048,7 +3181,7 @@ fn show_export_filter_buttons(
             }
             state.options.framerate.enabled = true;
         }
-        if fast_fixed_button(ui, size, true, &st.btn_select_none) {
+        if fast_fixed_button(ui, Vec2::new(widths[3], 24.0), true, &st.btn_select_none) {
             for item in &mut state.filters {
                 item.enabled = false;
             }
@@ -3531,8 +3664,9 @@ pub fn show_export_dialog_with_runners(
             let a11y =
                 cfg!(debug_assertions) || ui.ctx().has_accesskit_node(egui::accesskit_root_id());
             ui.horizontal_top(|ui| {
+                let left_col_w = export_left_col_width(st, ui.spacing().item_spacing.x);
                 ui.vertical(|ui| {
-                    ui.set_width(365.0);
+                    ui.set_width(left_col_w);
 
                     let bg_slot = ui.painter().add(Shape::Noop);
                     let card_top = ui.cursor().min;
@@ -3565,7 +3699,7 @@ pub fn show_export_dialog_with_runners(
                     ui.add_space(4.0);
                     let card_rect = egui::Rect::from_min_max(
                         card_top - egui::Vec2::new(4.0, 0.0),
-                        egui::pos2(card_top.x + 365.0, ui.cursor().min.y),
+                        egui::pos2(card_top.x + left_col_w, ui.cursor().min.y),
                     );
                     crate::hud::finish_no_alloc_card_slot(ui, bg_slot, card_rect, &hud_colors, 4.0);
 
@@ -5827,6 +5961,177 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{\\k50}ha{\\k50}lo{\\k5
         assert!(
             !status_shapes_have_color(&out_ok.shapes, "Exported 1", err_fg),
             "success export status must not use error_fg_color"
+        );
+    }
+
+    fn find_galley_width(shape: &Shape, needle: &str) -> Option<f32> {
+        match shape {
+            Shape::Text(ts) if ts.galley.text() == needle => Some(ts.galley.size().x),
+            Shape::Vec(v) => v.iter().find_map(|s| find_galley_width(s, needle)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn w23_live_qa_d05_d23_export_write_error_never_duplicates_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cat_vi = Catalog::for_locale(Locale::Vi);
+        let ro_dest = dir.path().join("readonly_export.ass");
+        std::fs::write(&ro_dest, b"existing").expect("seed");
+        let mut perms = std::fs::metadata(&ro_dest).expect("meta").permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&ro_dest, perms).expect("set readonly");
+        let script = encoding_fixture("Line", false);
+        let mut ro_state = ExportDialogState {
+            headless_no_rfd: true,
+            ..ExportDialogState::default()
+        };
+        let act = complete_export_to_path(
+            &mut ro_state,
+            &script,
+            None,
+            &cat_vi,
+            &mut ExportFilterRunners::default(),
+            ro_dest.clone(),
+        );
+        #[allow(clippy::permissions_set_readonly_false)]
+        if let Ok(meta) = std::fs::metadata(&ro_dest) {
+            let mut restore_perms = meta.permissions();
+            restore_perms.set_readonly(false);
+            let _ = std::fs::set_permissions(&ro_dest, restore_perms);
+        }
+        assert_eq!(act, ExportDialogAction::None);
+        assert!(
+            ro_state.status_is_error(),
+            "write failure must set status_is_error"
+        );
+        let ro_msg = ro_state.status_message.as_deref().expect("error msg");
+        let dest_str = ro_dest.display().to_string();
+        assert_eq!(
+            ro_msg.matches(&dest_str).count(),
+            1,
+            "export write failure must mention path exactly ONCE, got: {ro_msg}"
+        );
+    }
+
+    #[test]
+    fn w23_live_qa_d03_export_stl_limit_exceeded_localizes_in_vi() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cat_vi = Catalog::for_locale(Locale::Vi);
+        let mut huge_script = ScriptFile::new_default();
+        {
+            let events = huge_script.ensure_events_section_mut();
+            for i in 0..65_536_u32 {
+                events.push_event(AssEvent::dialogue(
+                    AssTime::from_cs(i * 10),
+                    AssTime::from_cs(i * 10 + 5),
+                    "Cue",
+                ));
+            }
+        }
+        let stl_dest = dir.path().join("too_many.stl");
+        let mut stl_state = ExportDialogState {
+            headless_no_rfd: true,
+            ..ExportDialogState::default()
+        };
+        let stl_act = complete_export_to_path(
+            &mut stl_state,
+            &huge_script,
+            None,
+            &cat_vi,
+            &mut ExportFilterRunners::default(),
+            stl_dest,
+        );
+        assert_eq!(stl_act, ExportDialogAction::None);
+        assert!(stl_state.status_is_error());
+        let stl_msg = stl_state.status_message.as_deref().expect("stl err msg");
+        assert!(
+            !stl_msg.contains("subtitle format limit exceeded")
+                && !stl_msg.contains("supports at most"),
+            "VI STL limit error leaked raw English: {stl_msg}"
+        );
+    }
+
+    #[test]
+    fn w23_live_qa_vi_filter_button_padding_keeps_bo_chon_tat_ca_unclipped() {
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let cat_vi = Catalog::for_locale(Locale::Vi);
+        let script = encoding_fixture("Line", false);
+        let ui_state = Rc::new(RefCell::new(ExportDialogState {
+            headless_no_rfd: true,
+            ..ExportDialogState::default()
+        }));
+        let ui_ref = Rc::clone(&ui_state);
+        let cat_c = cat_vi.clone();
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+        let mut fonts_set = false;
+        let select_none_lbl = cat_vi
+            .get("dlg-export-select-none")
+            .unwrap_or("Bỏ chọn tất cả")
+            .to_owned();
+        let script_ui = script.clone();
+        let mut h = Harness::builder()
+            .with_size(Vec2::new(640.0, 480.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !fonts_set {
+                    ui.ctx().set_fonts(fonts.clone());
+                    fonts_set = true;
+                }
+                let mut g = ui_ref.borrow_mut();
+                let _ = show_export_dialog_with_runners(
+                    ui,
+                    &mut g,
+                    &script_ui,
+                    None,
+                    &cat_c,
+                    ExportFilterRunners::default(),
+                );
+            });
+        h.run();
+        let btn_rect = h.get_by_label(&select_none_lbl).rect();
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(
+            &ui_theme::FontConfig::default(),
+        ));
+        let mut probe_state = ExportDialogState {
+            headless_no_rfd: true,
+            ..ExportDialogState::default()
+        };
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(640.0, 480.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show_export_dialog_with_runners(
+                    ui,
+                    &mut probe_state,
+                    &script,
+                    None,
+                    &cat_vi,
+                    ExportFilterRunners::default(),
+                );
+            },
+        );
+        let text_w = out
+            .shapes
+            .iter()
+            .find_map(|cs| find_galley_width(&cs.shape, &select_none_lbl))
+            .expect("galley for Bỏ chọn tất cả");
+        out.textures_delta.clear();
+        assert!(
+            btn_rect.width() >= text_w + 12.0,
+            "VI `{select_none_lbl}` button ({:.1}px) too cramped for text ({text_w:.1}px)",
+            btn_rect.width()
         );
     }
 }

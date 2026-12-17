@@ -4847,6 +4847,7 @@ dependencies = [
  "autosave",
  "criterion",
  "encoding_rs",
+ "i18n-catalog",
  "mkv-import",
  "thiserror 2.0.21",
 ]

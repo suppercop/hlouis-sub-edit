@@ -488,6 +488,15 @@ fn media01_dropped_matroska_subtitle_container_only_edits_after_explicit_merge()
     let ctx = egui::Context::default();
     app.shell.dropped_files.push(container);
     frame(&mut app, &ctx);
+    let scan_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while app.shell.mkv_dialog.in_progress {
+        assert!(
+            std::time::Instant::now() < scan_deadline,
+            "dropped MKV scan worker did not finish"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        frame(&mut app, &ctx);
+    }
     assert_eq!(
         app.shell.dialogs.open,
         Some(ui_dialogs::ActiveDialog::MkvImport)

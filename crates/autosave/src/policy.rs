@@ -602,20 +602,31 @@ pub fn cleanup_untitled_autosaves(autosave_dir: &Path) -> Result<usize, Autosave
     cleanup_untitled_autosaves_for_pid(autosave_dir, std::process::id())
 }
 
-/// Strips a trailing `.<16 hex chars>` path-namespace hash suffix to produce a readable name.
+/// Strips a `.<16 hex chars>` path-namespace hash suffix (including before `.second`) to
+/// produce a readable display name.
 fn display_name_from_stem_key(stem_key: &str) -> String {
-    let base = if let Some((prefix, suffix)) = stem_key.rsplit_once('.')
-        && suffix.len() == 16
-        && suffix.bytes().all(|b| b.is_ascii_hexdigit())
-    {
-        prefix
-    } else {
-        stem_key
+    let (core, is_second) = match stem_key.strip_suffix(".second") {
+        Some(prefix) => (prefix, true),
+        None => (stem_key, false),
     };
-    if base.is_empty() {
-        "Untitled".to_owned()
+    let clean = match core.rsplit_once('.') {
+        Some((prefix, suffix))
+            if suffix.len() == 16 && suffix.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            prefix
+        }
+        _ => core,
+    };
+    if clean.is_empty() {
+        if is_second {
+            "Untitled.second".to_owned()
+        } else {
+            "Untitled".to_owned()
+        }
+    } else if is_second {
+        format!("{clean}.second")
     } else {
-        base.to_owned()
+        clean.to_owned()
     }
 }
 
@@ -1184,6 +1195,38 @@ mod tests {
         assert_eq!(ts, Some(1_700_000_001));
         assert!(key.ends_with(".second"), "key={key} raw={raw}");
         assert!(!raw.contains("1700000001234"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w23_live_qa_d08_display_name_strips_hash_before_second_suffix() {
+        assert_eq!(
+            display_name_from_stem_key("core02_sec.fedcba9876543210.second"),
+            "core02_sec.second"
+        );
+        assert_eq!(
+            display_name_from_stem_key("core02_sec.fedcba9876543210"),
+            "core02_sec"
+        );
+        assert_eq!(
+            display_name_from_stem_key("second_sub.second"),
+            "second_sub.second"
+        );
+
+        let dir = temp_policy_dir("live_qa_d08_second_display");
+        let snap =
+            dir.join("core02_sec.fedcba9876543210.second.AUTOSAVE.1700000000000-00000001.ass");
+        fs::write(&snap, b"[Script Info]\n").expect("write sec snap");
+
+        let groups = list_autosave_groups(&dir).expect("groups");
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].display_name, "core02_sec.second");
+        assert!(
+            !groups[0].display_name.contains("fedcba9876543210"),
+            "second autosave display name must strip 16-hex hash: {:?}",
+            groups[0].display_name
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

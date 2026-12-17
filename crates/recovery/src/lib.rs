@@ -974,6 +974,8 @@ fn scan_one_recovery_dir(
     read_buf: &mut Vec<u8>,
     seen_files: &mut HashSet<PathBuf>,
     report: &mut MultiDirRecoveryScan,
+    own_main: Option<&autosave::SessionLock>,
+    own_second: Option<&autosave::SessionLock>,
 ) -> Result<bool, RecoveryError> {
     let (mut locks, scripts) =
         autosave::RecoveryLockIndex::scan_with_script_entries(dir).map_err(map_autosave_err)?;
@@ -988,7 +990,12 @@ fn scan_one_recovery_dir(
             read_buf,
             &mut report.warnings,
             &mut |file_name| {
-                locks.may_offer_name(file_name, None)
+                let own = if autosave::is_second_sub_autosave_filename(file_name) {
+                    own_second
+                } else {
+                    own_main
+                };
+                locks.may_offer_name(file_name, own)
                     && seen_files.insert(recovery_dedup_key(&entry.path()))
             },
         ) {
@@ -1013,6 +1020,24 @@ where
     I: IntoIterator<Item = P>,
     P: AsRef<Path>,
 {
+    scan_recovery_dirs_single_pass_for_sessions(dirs, None, None)
+}
+
+/// Variant of [`scan_recovery_dirs_single_pass`] that also treats snapshots belonging to the
+/// caller's active `own_main` / `own_second` session locks as inspectable (matching legacy
+/// single-directory recovery discovery warnings for corrupt snapshots).
+///
+/// # Errors
+/// Returns [`RecoveryError`] only if no directory could be read and at least one directory failed.
+pub fn scan_recovery_dirs_single_pass_for_sessions<I, P>(
+    dirs: I,
+    own_main: Option<&autosave::SessionLock>,
+    own_second: Option<&autosave::SessionLock>,
+) -> Result<MultiDirRecoveryScan, RecoveryError>
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<Path>,
+{
     let mut scan = MultiDirRecoveryScan::default();
     let mut seen_dirs = HashSet::new();
     let mut seen_files = HashSet::new();
@@ -1025,7 +1050,14 @@ where
         if dir.as_os_str().is_empty() || !seen_dirs.insert(recovery_dedup_key(dir)) {
             continue;
         }
-        match scan_one_recovery_dir(dir, &mut read_buf, &mut seen_files, &mut scan) {
+        match scan_one_recovery_dir(
+            dir,
+            &mut read_buf,
+            &mut seen_files,
+            &mut scan,
+            own_main,
+            own_second,
+        ) {
             Ok(dir_present) => {
                 if dir_present {
                     any_readable = true;
@@ -1190,11 +1222,7 @@ fn count_byte_lines(bytes: &[u8]) -> usize {
     if bytes.is_empty() {
         return 0;
     }
-    let mut newlines = 0usize;
-    for &b in bytes {
-        newlines += usize::from(b == b'\n');
-    }
-    newlines + usize::from(bytes.last() != Some(&b'\n'))
+    memchr::memchr_iter(b'\n', bytes).count() + usize::from(bytes.last() != Some(&b'\n'))
 }
 
 /// Finds the byte offset of the last `\n` within the common prefix of `a` and `b` (+1),
@@ -1216,7 +1244,7 @@ fn common_line_prefix_offset(a: &[u8], b: &[u8]) -> usize {
     }
     // Rewind to immediately after the last newline inside the identical prefix so we never
     // split a line or mishandle CRLF/LF differences at the boundary.
-    match a[..i].iter().rposition(|&byte| byte == b'\n') {
+    match memchr::memrchr(b'\n', &a[..i]) {
         Some(nl) => nl + 1,
         None => 0,
     }
@@ -1246,10 +1274,7 @@ fn common_line_suffix_len(a: &[u8], b: &[u8]) -> usize {
         return s;
     }
     // Advance past the partial differing line to the next whole line boundary shared by both slices.
-    a[cut_a..]
-        .iter()
-        .position(|&byte| byte == b'\n')
-        .map_or(0, |nl| s - (nl + 1))
+    memchr::memchr(b'\n', &a[cut_a..]).map_or(0, |nl| s - (nl + 1))
 }
 
 /// Computes a concise line-by-line diff preview between `disk_text` and `autosave_text`.
@@ -1259,37 +1284,61 @@ fn common_line_suffix_len(a: &[u8], b: &[u8]) -> usize {
 /// deletions do not cascade into false diffs across the rest of the script.
 #[must_use]
 pub fn compute_line_diff(disk_text: &str, autosave_text: &str) -> Vec<DiffLine> {
+    let a_bytes = disk_text.as_bytes();
+    let b_bytes = autosave_text.as_bytes();
+    let pre = common_line_prefix_offset(a_bytes, b_bytes);
+    let disk_tail = &disk_text[pre..];
+    let auto_tail = &autosave_text[pre..];
+    let suf = common_line_suffix_len(disk_tail.as_bytes(), auto_tail.as_bytes());
+
+    let prefix_str = &disk_text[..pre];
+    let disk_mid = &disk_tail[..disk_tail.len() - suf];
+    let auto_mid = &auto_tail[..auto_tail.len() - suf];
+    let suffix_str = &disk_tail[disk_tail.len() - suf..];
+
+    let cap = count_byte_lines(prefix_str.as_bytes())
+        + count_byte_lines(disk_mid.as_bytes()).max(count_byte_lines(auto_mid.as_bytes()))
+        + count_byte_lines(suffix_str.as_bytes());
+    let mut out = Vec::with_capacity(cap);
+
+    out.extend(prefix_str.lines().map(|l| DiffLine::Same(l.to_owned())));
+    match (disk_mid.is_empty(), auto_mid.is_empty()) {
+        (true, true) => {}
+        (true, false) => out.extend(auto_mid.lines().map(|l| DiffLine::Added(l.to_owned()))),
+        (false, true) => out.extend(disk_mid.lines().map(|l| DiffLine::Removed(l.to_owned()))),
+        (false, false) => push_diverging_mid_diff(disk_mid, auto_mid, &mut out),
+    }
+    out.extend(suffix_str.lines().map(|l| DiffLine::Same(l.to_owned())));
+    out
+}
+
+fn push_diverging_mid_diff(disk_mid: &str, auto_mid: &str, out: &mut Vec<DiffLine>) {
     const LOOKAHEAD: usize = 32;
 
-    let mut a_iter = disk_text.lines();
-    let mut b_iter = autosave_text.lines();
-    let est_lines = disk_text.len().max(autosave_text.len()) / 48;
-    let mut out = Vec::with_capacity(est_lines.max(16));
-
-    // Single-pass common prefix streaming (zero intermediate Vec allocations).
+    let mut a_iter = disk_mid.lines();
+    let mut b_iter = auto_mid.lines();
     let (first_a, first_b) = loop {
         match (a_iter.next(), b_iter.next()) {
             (Some(la), Some(lb)) if la == lb => out.push(DiffLine::Same(la.to_owned())),
             (Some(la), None) => {
                 out.push(DiffLine::Removed(la.to_owned()));
                 out.extend(a_iter.map(|l| DiffLine::Removed(l.to_owned())));
-                return out;
+                return;
             }
             (None, Some(lb)) => {
                 out.push(DiffLine::Added(lb.to_owned()));
                 out.extend(b_iter.map(|l| DiffLine::Added(l.to_owned())));
-                return out;
+                return;
             }
-            (None, None) => return out,
+            (None, None) => return,
             (Some(la), Some(lb)) => break (la, lb),
         }
     };
 
-    // Only collect the diverging middle + tail when a mid-file difference occurs.
-    let mut a_rem: Vec<&str> = std::iter::once(first_a).chain(a_iter).collect();
-    let mut b_rem: Vec<&str> = std::iter::once(first_b).chain(b_iter).collect();
+    let a_rem: Vec<&str> = std::iter::once(first_a).chain(a_iter).collect();
+    let b_rem: Vec<&str> = std::iter::once(first_b).chain(b_iter).collect();
 
-    // Trim common suffix so identical trailing lines stay aligned.
+    // Trim common suffix lines without copying the tail `Vec<&str>`.
     let mut suffix_len = 0usize;
     while suffix_len < a_rem.len()
         && suffix_len < b_rem.len()
@@ -1299,61 +1348,69 @@ pub fn compute_line_diff(disk_text: &str, autosave_text: &str) -> Vec<DiffLine> 
     }
     let a_mid_end = a_rem.len() - suffix_len;
     let b_mid_end = b_rem.len() - suffix_len;
-    let suffix = a_rem.split_off(a_mid_end);
-    b_rem.truncate(b_mid_end);
+    let a_slice = &a_rem[..a_mid_end];
+    let b_slice = &b_rem[..b_mid_end];
+    let mid_suffix = &a_rem[a_mid_end..];
 
     // Bounded lookahead resynchronization across the differing middle region.
     let mut ai = 0usize;
     let mut bi = 0usize;
-    while ai < a_rem.len() && bi < b_rem.len() {
-        if a_rem[ai] == b_rem[bi] {
-            out.push(DiffLine::Same(a_rem[ai].to_owned()));
+    while ai < a_slice.len() && bi < b_slice.len() {
+        if a_slice[ai] == b_slice[bi] {
+            out.push(DiffLine::Same(a_slice[ai].to_owned()));
             ai += 1;
             bi += 1;
             continue;
         }
-        let max_a = (ai + LOOKAHEAD).min(a_rem.len());
-        let max_b = (bi + LOOKAHEAD).min(b_rem.len());
-        let found_in_b = b_rem[bi + 1..max_b].iter().position(|&l| l == a_rem[ai]);
-        let found_in_a = a_rem[ai + 1..max_a].iter().position(|&l| l == b_rem[bi]);
+        let max_a = (ai + LOOKAHEAD).min(a_slice.len());
+        let max_b = (bi + LOOKAHEAD).min(b_slice.len());
+        let found_in_b = b_slice[bi + 1..max_b]
+            .iter()
+            .position(|&l| l == a_slice[ai]);
+        let found_in_a = a_slice[ai + 1..max_a]
+            .iter()
+            .position(|&l| l == b_slice[bi]);
 
         match (found_in_a, found_in_b) {
             (Some(da), Some(db)) if da <= db => {
-                for &line in &a_rem[ai..=ai + da] {
-                    out.push(DiffLine::Removed(line.to_owned()));
-                }
+                out.extend(
+                    a_slice[ai..=ai + da]
+                        .iter()
+                        .map(|&l| DiffLine::Removed(l.to_owned())),
+                );
                 ai += da + 1;
             }
             (_, Some(db)) => {
-                for &line in &b_rem[bi..=bi + db] {
-                    out.push(DiffLine::Added(line.to_owned()));
-                }
+                out.extend(
+                    b_slice[bi..=bi + db]
+                        .iter()
+                        .map(|&l| DiffLine::Added(l.to_owned())),
+                );
                 bi += db + 1;
             }
             (Some(da), None) => {
-                for &line in &a_rem[ai..=ai + da] {
-                    out.push(DiffLine::Removed(line.to_owned()));
-                }
+                out.extend(
+                    a_slice[ai..=ai + da]
+                        .iter()
+                        .map(|&l| DiffLine::Removed(l.to_owned())),
+                );
                 ai += da + 1;
             }
             (None, None) => {
-                out.push(DiffLine::Removed(a_rem[ai].to_owned()));
-                out.push(DiffLine::Added(b_rem[bi].to_owned()));
+                out.push(DiffLine::Removed(a_slice[ai].to_owned()));
+                out.push(DiffLine::Added(b_slice[bi].to_owned()));
                 ai += 1;
                 bi += 1;
             }
         }
     }
-    for &line in &a_rem[ai..] {
-        out.push(DiffLine::Removed(line.to_owned()));
-    }
-    for &line in &b_rem[bi..] {
-        out.push(DiffLine::Added(line.to_owned()));
-    }
-    for line in suffix {
-        out.push(DiffLine::Same(line.to_owned()));
-    }
-    out
+    out.extend(
+        a_slice[ai..]
+            .iter()
+            .map(|&l| DiffLine::Removed(l.to_owned())),
+    );
+    out.extend(b_slice[bi..].iter().map(|&l| DiffLine::Added(l.to_owned())));
+    out.extend(mid_suffix.iter().map(|&l| DiffLine::Same(l.to_owned())));
 }
 
 /// Counts changed lines without allocating (hot-path summary helper).
@@ -2188,6 +2245,140 @@ mod tests {
         atomic_save_with_fsync(&target, payload, FaultMode::None).expect("retry should succeed");
         releaser.join().expect("join");
         assert_eq!(fs::read(&target).expect("read"), payload);
+    }
+
+    fn reference_compute_line_diff(disk_text: &str, autosave_text: &str) -> Vec<DiffLine> {
+        const LOOKAHEAD: usize = 32;
+        let a_rem: Vec<&str> = disk_text.lines().collect();
+        let b_rem: Vec<&str> = autosave_text.lines().collect();
+        let mut prefix_len = 0usize;
+        while prefix_len < a_rem.len()
+            && prefix_len < b_rem.len()
+            && a_rem[prefix_len] == b_rem[prefix_len]
+        {
+            prefix_len += 1;
+        }
+        let mut suffix_len = 0usize;
+        while prefix_len + suffix_len < a_rem.len()
+            && prefix_len + suffix_len < b_rem.len()
+            && a_rem[a_rem.len() - 1 - suffix_len] == b_rem[b_rem.len() - 1 - suffix_len]
+        {
+            suffix_len += 1;
+        }
+        let mut out = Vec::new();
+        for &l in &a_rem[..prefix_len] {
+            out.push(DiffLine::Same(l.to_owned()));
+        }
+        let a_mid = &a_rem[prefix_len..a_rem.len() - suffix_len];
+        let b_mid = &b_rem[prefix_len..b_rem.len() - suffix_len];
+        let mut ai = 0usize;
+        let mut bi = 0usize;
+        while ai < a_mid.len() && bi < b_mid.len() {
+            if a_mid[ai] == b_mid[bi] {
+                out.push(DiffLine::Same(a_mid[ai].to_owned()));
+                ai += 1;
+                bi += 1;
+                continue;
+            }
+            let max_a = (ai + LOOKAHEAD).min(a_mid.len());
+            let max_b = (bi + LOOKAHEAD).min(b_mid.len());
+            let found_in_b = b_mid[bi + 1..max_b].iter().position(|&l| l == a_mid[ai]);
+            let found_in_a = a_mid[ai + 1..max_a].iter().position(|&l| l == b_mid[bi]);
+            match (found_in_a, found_in_b) {
+                (Some(da), Some(db)) if da <= db => {
+                    out.extend(
+                        a_mid[ai..=ai + da]
+                            .iter()
+                            .map(|&l| DiffLine::Removed(l.to_owned())),
+                    );
+                    ai += da + 1;
+                }
+                (_, Some(db)) => {
+                    out.extend(
+                        b_mid[bi..=bi + db]
+                            .iter()
+                            .map(|&l| DiffLine::Added(l.to_owned())),
+                    );
+                    bi += db + 1;
+                }
+                (Some(da), None) => {
+                    out.extend(
+                        a_mid[ai..=ai + da]
+                            .iter()
+                            .map(|&l| DiffLine::Removed(l.to_owned())),
+                    );
+                    ai += da + 1;
+                }
+                (None, None) => {
+                    out.push(DiffLine::Removed(a_mid[ai].to_owned()));
+                    out.push(DiffLine::Added(b_mid[bi].to_owned()));
+                    ai += 1;
+                    bi += 1;
+                }
+            }
+        }
+        out.extend(a_mid[ai..].iter().map(|&l| DiffLine::Removed(l.to_owned())));
+        out.extend(b_mid[bi..].iter().map(|&l| DiffLine::Added(l.to_owned())));
+        for &l in &a_rem[a_rem.len() - suffix_len..] {
+            out.push(DiffLine::Same(l.to_owned()));
+        }
+        out
+    }
+
+    #[test]
+    fn compute_line_diff_matches_reference_across_edge_cases() {
+        let lines_1000 = "Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Line A\n".repeat(1_000);
+        let insert_start_b =
+            format!("Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,Inserted\n{lines_1000}");
+        let append_b =
+            format!("{lines_1000}Dialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,Line B\n");
+        let mid_a = "P0\nP1\nOld1\nOld2\nS0\nS1\n";
+        let mid_b = "P0\nP1\nNew1\nNew2\nNew3\nS0\nS1\n";
+        let cases: &[(&str, &str)] = &[
+            ("", ""),
+            ("", "A\n"),
+            ("A\n", ""),
+            ("", "\n"),
+            ("\n", ""),
+            ("Single\nLine", "Single\nLine"),
+            (lines_1000.as_str(), insert_start_b.as_str()),
+            (insert_start_b.as_str(), lines_1000.as_str()),
+            (lines_1000.as_str(), append_b.as_str()),
+            (append_b.as_str(), lines_1000.as_str()),
+            (mid_a, mid_b),
+            (mid_b, mid_a),
+            ("A", "Y\nA"),
+            ("Z\n", "Z"),
+            ("Z", "Z\n"),
+            ("A", "A\nB"),
+            ("X\nA", "Y\nA\n"),
+            ("\nS", "S"),
+            ("S", "\nS"),
+            ("\n\n", "\n"),
+            ("X\n\n", "\n\n"),
+            (
+                "Tiếng Việt dòng 1\nTiếng Việt dòng 2\n",
+                "Tiếng Việt dòng 1\nĐã sửa\nTiếng Việt dòng 2\n",
+            ),
+            (
+                "Dòng 1\r\nGiữ nguyên\nDòng 3\r\n",
+                "Dòng 1\nGiữ nguyên\r\nThay thế\nDòng 3\n",
+            ),
+            (
+                "Header\r\nSame\r\nTail\r\n",
+                "Header\nSame\nChanged\nTail\n",
+            ),
+            ("A\r\nB\r\nC", "A\nX\nC"),
+            ("é", "ĩ"),
+            ("P\né\nS", "P\nĩ\nS"),
+        ];
+        for &(disk, auto) in cases {
+            assert_eq!(
+                compute_line_diff(disk, auto),
+                reference_compute_line_diff(disk, auto),
+                "diff mismatch for disk={disk:?} vs auto={auto:?}"
+            );
+        }
     }
 }
 

@@ -180,10 +180,20 @@ fn w23_save_as_without_ui_state_keeps_existing_serialization_policy() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (mut app, original, dest_dir) = setup(dir.path());
     app.shell.settings.general.save_ui_state_in_script = false;
-    let dest = dest_dir.join("no-ui-state.ass");
-    app.save_as(&dest).expect("save without updating metadata");
+    app.shell.doc.set_selection(Some(1), &[1]);
+    let beside = original.with_file_name("no-ui-state-beside.ass");
+    app.save_as(&beside).expect("save beside original");
     assert_eq!(
-        fs::read(&dest).expect("dest"),
+        fs::read(&beside).expect("beside"),
         fs::read(&original).expect("source")
+    );
+
+    let dest = dest_dir.join("no-ui-state.ass");
+    app.save_as(&dest).expect("save without updating UI state");
+    assert_saved(&dest, &original);
+    let saved = fs::read_to_string(&dest).expect("dest text");
+    assert!(
+        !saved.contains("Active Line:") && !saved.contains("Scroll Position:"),
+        "UI state must not be injected when !save_ui_state_in_script:\n{saved}"
     );
 }

@@ -142,6 +142,7 @@ pub struct TransportState {
     pub(crate) mkv_preview_job: Option<crate::mkv_host::MkvPreviewJob>,
     pub(crate) mkv_import_job: Option<crate::mkv_host::MkvImportJob>,
     pub(crate) mkv_picker_from_video: bool,
+    pub(crate) mkv_picker_for_second_sub: Option<std::path::PathBuf>,
     pub(crate) pending_mkv_replacement: Option<Box<crate::mkv_host::PendingVideoReplacement>>,
     pub(crate) retired_mkv_handles: Vec<std::thread::JoinHandle<()>>,
     /// Off-thread windowed VAD segment scan receiver (`#109`).
@@ -175,8 +176,13 @@ pub struct TransportState {
 pub(crate) type FrameBoundsPair = (std::sync::Arc<Vec<u32>>, std::sync::Arc<Vec<u32>>);
 pub(crate) type CachedFrameBounds = (u32, u64, std::sync::Arc<Vec<u32>>, std::sync::Arc<Vec<u32>>);
 
+pub(crate) struct NewWindowLaunchOutcome {
+    pub(crate) saved_settings: Option<(std::path::PathBuf, settings::AppSettings)>,
+    pub(crate) error: Option<String>,
+}
+
 pub(crate) type WindowLauncherHandle = (
-    std::sync::mpsc::Receiver<Result<(), String>>,
+    std::sync::mpsc::Receiver<NewWindowLaunchOutcome>,
     std::thread::JoinHandle<()>,
 );
 
@@ -229,6 +235,7 @@ impl Default for TransportState {
             mkv_preview_job: None,
             mkv_import_job: None,
             mkv_picker_from_video: false,
+            mkv_picker_for_second_sub: None,
             pending_mkv_replacement: None,
             retired_mkv_handles: Vec::new(),
             vad_scan_rx: None,
@@ -2585,11 +2592,40 @@ impl EditorApp {
         }
     }
 
+    fn command_uses_modal_picker(&self, cmd_id: &str) -> bool {
+        let cmd_id = commands::canonicalize_command_id(cmd_id);
+        match cmd_id {
+            "subtitle/open"
+            | "file/open"
+            | "subtitle/open/charset"
+            | "subtitle/open/video"
+            | "subtitle/save/as"
+            | "subtitle/second/open"
+            | "subtitle/second/open_video" => true,
+            "subtitle/save" | "file/save" => {
+                if self.save_target_is_second() {
+                    self.second_sub.as_ref().is_some_and(|s| s.path.is_none())
+                } else {
+                    self.current_path.is_none()
+                }
+            }
+            "subtitle/second/save" => self.second_sub.as_ref().is_some_and(|s| s.path.is_none()),
+            _ => false,
+        }
+    }
+
     /// Handles command IDs the shell forwards (open/save/audio...). Failures are always shown.
     fn handle_pending_commands(&mut self, ctx: &egui::Context, clock: &dyn Clock) {
         let cmds = std::mem::take(&mut self.shell.pending_commands);
         let ran = !cmds.is_empty();
+        let mut picker_opened_this_drain = false;
         for cmd in cmds {
+            if self.command_uses_modal_picker(&cmd) {
+                if picker_opened_this_drain || self.shell.any_modal_open() {
+                    continue;
+                }
+                picker_opened_this_drain = true;
+            }
             let res = self.run_host_command(&cmd, ctx, clock);
             if let Err(e) = res {
                 if matches!(e, AppError::UnmappableEncoding { .. }) {
@@ -2604,11 +2640,11 @@ impl EditorApp {
                         | "file/microdvd_fps_confirmed"
                         | "file/txt_import_confirmed"
                 ) {
-                    crate::file_menu::show_error_loading_modal(self, &e.to_string());
+                    crate::file_menu::show_error_loading_modal(self, &e.user_message());
                 } else if cmd.starts_with("dialog/") && self.shell.dialogs.open.is_some() {
-                    self.notify_dialog_inline_error(format!("{cmd}: {e}"));
+                    self.notify_dialog_inline_error(e.user_message());
                 } else {
-                    self.notify_error(format!("{cmd}: {e}"));
+                    self.notify_error(e.user_message());
                 }
             }
         }
@@ -2770,7 +2806,7 @@ impl EditorApp {
                 }
             }
             "mkv/import" => {
-                crate::mkv_host::start_mkv_import_job(self)?;
+                crate::mkv_host::run_mkv_import_command(self)?;
             }
             "mkv/replace_confirmed" => {
                 crate::mkv_host::confirm_video_replacement_without_save(self)?;
@@ -2782,6 +2818,7 @@ impl EditorApp {
             }
             "mkv/cancel_reading" => {
                 crate::mkv_host::cancel_mkv_jobs(self);
+                self.transport.mkv_picker_for_second_sub = None;
             }
             "video/close" => {
                 self.close_video();
@@ -2943,7 +2980,13 @@ impl EditorApp {
                         .is_some_and(playback::PlaybackController::is_playing);
                 if playing {
                     self.stop_playback();
-                    self.notify_status("Audio stopped");
+                    let msg = self
+                        .shell
+                        .catalog
+                        .get("status-audio-stopped")
+                        .unwrap_or("Audio stopped")
+                        .to_owned();
+                    self.notify_status(msg);
                 } else {
                     self.handle_audio_action(
                         AudioPanelAction::Play(PlayRangeKind::Selection),
@@ -3103,7 +3146,13 @@ impl EditorApp {
                     self.play_range(s, e, clock);
                     self.arm_active_line_play(idx, sid, s, e);
                 } else {
-                    self.notify_status("No active line to play");
+                    let msg = self
+                        .shell
+                        .catalog
+                        .get("status-no-active-line-to-play")
+                        .unwrap_or("No active line to play")
+                        .to_owned();
+                    self.notify_status(msg);
                 }
             }
             "dialog/styling/play_audio" | "dialog/translation/play_audio" => {
@@ -4276,17 +4325,31 @@ impl EditorApp {
         }
     }
 
+    fn apply_new_window_outcome(
+        &mut self,
+        outcome: crate::transport::NewWindowLaunchOutcome,
+        errs: &mut Vec<String>,
+    ) {
+        if let Some((saved_path, saved_live)) = outcome.saved_settings
+            && self.settings_path.as_deref() == Some(saved_path.as_path())
+        {
+            // Only advance persisted baseline once `merge_settings_file` succeeded on disk.
+            self.ui_state_persist.record_external_save(&saved_live);
+        }
+        if let Some(err) = outcome.error {
+            errs.push(err);
+        }
+    }
+
     fn poll_new_window_launchers(&mut self) {
         let mut errs = Vec::new();
         let mut idx = 0;
         while idx < self.transport.new_window_launchers.len() {
             match self.transport.new_window_launchers[idx].0.try_recv() {
-                Ok(res) => {
+                Ok(outcome) => {
                     let (_, handle) = self.transport.new_window_launchers.swap_remove(idx);
                     let _ = handle.join();
-                    if let Err(err) = res {
-                        errs.push(err);
-                    }
+                    self.apply_new_window_outcome(outcome, &mut errs);
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     let (_, handle) = self.transport.new_window_launchers.swap_remove(idx);
@@ -4295,6 +4358,20 @@ impl EditorApp {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
                     idx += 1;
                 }
+            }
+        }
+        for err in errs {
+            self.notify_error(err);
+        }
+    }
+
+    pub(crate) fn drain_new_window_launchers_on_close(&mut self) {
+        let mut errs = Vec::new();
+        let pending = std::mem::take(&mut self.transport.new_window_launchers);
+        for (rx, handle) in pending {
+            let _ = handle.join();
+            if let Ok(outcome) = rx.try_recv() {
+                self.apply_new_window_outcome(outcome, &mut errs);
             }
         }
         for err in errs {

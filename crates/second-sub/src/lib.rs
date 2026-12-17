@@ -163,6 +163,28 @@ pub fn detect_format(path: &Path) -> Option<SecondSubFormat> {
     }
 }
 
+struct DecodedNonAss {
+    script: ScriptFile,
+    warnings: Vec<String>,
+    encoding: String,
+    has_bom: bool,
+}
+
+fn open_non_ass_text(bytes: &[u8], ext: &str) -> Result<DecodedNonAss, SecondSubError> {
+    let opened = subtitle_formats::open_subtitle_bytes(
+        bytes,
+        ext,
+        &subtitle_formats::OpenOptions::default(),
+    )?;
+    let has_bom = opened.script.has_bom;
+    Ok(DecodedNonAss {
+        script: opened.script,
+        warnings: opened.warnings,
+        encoding: opened.detected_encoding,
+        has_bom,
+    })
+}
+
 /// Opens a second subtitle from an `.ass`, `.ssa`, `.srt`, or `.vtt` file on disk, returning full
 /// detected charset/BOM/`DiskStamp` metadata (`Opus #1`).
 pub fn open_from_path_with_metadata(
@@ -171,6 +193,17 @@ pub fn open_from_path_with_metadata(
     let format = detect_format(path)
         .ok_or_else(|| SecondSubError::UnsupportedFormat(path.display().to_string()))?;
     let (bytes, stamp) = DiskStamp::read(path)?;
+    if matches!(
+        format,
+        SecondSubFormat::Ssa | SecondSubFormat::Srt | SecondSubFormat::WebVtt
+    ) && subtitle_formats::is_invalid_binary_subtitle(&bytes)
+    {
+        return Err(SecondSubError::Format(
+            subtitle_formats::SubtitleFormatError::ParseError(
+                "binary file cannot be loaded as text subtitles".to_owned(),
+            ),
+        ));
+    }
 
     let (script, warnings, encoding, has_bom, parse_warnings) = match format {
         SecondSubFormat::Ass => {
@@ -189,39 +222,16 @@ pub fn open_from_path_with_metadata(
             )
         }
         SecondSubFormat::Ssa => {
-            let opened = subtitle_formats::open_subtitle_bytes(
-                &bytes,
-                "ssa",
-                &subtitle_formats::OpenOptions::default(),
-            )?;
-            let bom = opened.script.has_bom;
-            (
-                opened.script,
-                opened.warnings,
-                opened.detected_encoding,
-                bom,
-                Vec::new(),
-            )
+            let d = open_non_ass_text(&bytes, "ssa")?;
+            (d.script, d.warnings, d.encoding, d.has_bom, Vec::new())
         }
         SecondSubFormat::Srt => {
-            let opened = subtitle_formats::open_subtitle_bytes(
-                &bytes,
-                "srt",
-                &subtitle_formats::OpenOptions::default(),
-            )?;
-            let bom = opened.script.has_bom;
-            (
-                opened.script,
-                opened.warnings,
-                opened.detected_encoding,
-                bom,
-                Vec::new(),
-            )
+            let d = open_non_ass_text(&bytes, "srt")?;
+            (d.script, d.warnings, d.encoding, d.has_bom, Vec::new())
         }
         SecondSubFormat::WebVtt => {
-            let (script, warns) = parse_vtt_bytes(&bytes);
-            let bom = script.has_bom;
-            (script, warns, "UTF-8".to_owned(), bom, Vec::new())
+            let d = open_non_ass_text(&bytes, "vtt")?;
+            (d.script, d.warnings, d.encoding, d.has_bom, Vec::new())
         }
         SecondSubFormat::MkvTrack { .. } => {
             return Err(SecondSubError::UnsupportedFormat(
@@ -1813,5 +1823,59 @@ mod tests {
         assert!(saved_utf8.starts_with(&[0xEF, 0xBB, 0xBF]));
         assert!(ctrl.has_bom());
         assert!(!ctrl.has_unsaved_changes());
+    }
+
+    #[test]
+    fn w23_live_qa_d29_open_path_rejects_binary_and_control_vtt_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let bin_vtt = dir.path().join("binary_cues.vtt");
+        std::fs::write(
+            &bin_vtt,
+            b"WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHello\x00\x01\x02\x03Binary\n",
+        )
+        .expect("write bin vtt");
+        let Err(err_bin) = SecondSubController::open_path(&bin_vtt) else {
+            panic!("binary .vtt must fail");
+        };
+        assert!(
+            matches!(err_bin, SecondSubError::Format(_)),
+            "expected Format error for binary .vtt, got {err_bin:?}"
+        );
+
+        let invalid_utf8_vtt = dir.path().join("corrupt_bytes.vtt");
+        std::fs::write(
+            &invalid_utf8_vtt,
+            b"WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n\x07\x08\xFF\xFE\x80\x00\n",
+        )
+        .expect("write corrupt vtt");
+        let Err(err_corrupt) = SecondSubController::open_path(&invalid_utf8_vtt) else {
+            panic!("corrupt .vtt must fail");
+        };
+        assert!(
+            matches!(err_corrupt, SecondSubError::Format(_)),
+            "expected Format error for corrupt .vtt, got {err_corrupt:?}"
+        );
+
+        // Valid UTF-16LE BOM .vtt opens cleanly and tracks BOM metadata via open_subtitle_bytes.
+        let wide_vtt = dir.path().join("utf16le.vtt");
+        let encoded = subtitle_formats::encode_text_strict(
+            "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nXin ch\u{00E0}o\n",
+            "UTF-16LE",
+            true,
+        )
+        .expect("encode utf16le vtt");
+        std::fs::write(&wide_vtt, encoded).expect("write wide vtt");
+        let opened = SecondSubController::open_path(&wide_vtt).expect("wide .vtt opens");
+        assert!(opened.has_bom());
+        assert!(
+            opened.encoding().eq_ignore_ascii_case("UTF-16LE"),
+            "open_subtitle_bytes must report UTF-16LE for UTF-16LE BOM .vtt, got {:?}",
+            opened.encoding()
+        );
+        assert_eq!(
+            opened.doc.script().events().next().expect("cue").text(),
+            "Xin chào"
+        );
     }
 }

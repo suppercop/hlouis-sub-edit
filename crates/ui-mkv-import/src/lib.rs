@@ -1006,7 +1006,7 @@ pub fn show_mkv_import_dialog(
         .get("mkv-import-bitmap-disabled")
         .unwrap_or("Bitmap track unsupported");
     let encrypted_fallback = if catalog.locale() == Locale::Vi {
-        "Không thể nhập track Matroska đã mã hóa"
+        "Không thể nhập rãnh Matroska đã mã hóa"
     } else {
         "Encrypted Matroska track cannot be imported"
     };
@@ -1518,7 +1518,7 @@ mod tests {
             second: 23,
             key: "LayoutResX",
         };
-        for (locale, action) in [(Locale::En, "one at a time"), (Locale::Vi, "từng track")] {
+        for (locale, action) in [(Locale::En, "one at a time"), (Locale::Vi, "từng rãnh")] {
             let mut state = MkvImportDialogState::default();
             state.record_import_result(Err(&err), &Catalog::for_locale(locale));
             let warning = state.status_warning.expect("visible conflict warning");
@@ -2587,7 +2587,7 @@ mod tests {
             ),
             (
                 Locale::Vi,
-                "Không thể nhập track Matroska đã mã hóa",
+                "Không thể nhập rãnh Matroska đã mã hóa",
                 "Định dạng phụ đề này chưa được hỗ trợ",
             ),
         ] {
@@ -2618,6 +2618,12 @@ mod tests {
                 harness.query_by_label_contains(forbidden).is_none(),
                 "{locale:?}: must not show misleading unsupported-format text `{forbidden}`"
             );
+            if locale == Locale::Vi {
+                assert!(
+                    harness.query_by_label_contains("track").is_none(),
+                    "VI MKV picker must unify 'track' wording to 'rãnh'"
+                );
+            }
         }
     }
 }

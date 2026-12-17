@@ -83,16 +83,15 @@ pub(crate) fn sync_dialog_on_open(app: &mut EditorApp) {
         Some(ActiveDialog::MotionTracker) => {
             crate::sign_tracker_host::sync_motion_tracker_on_open(app);
         }
-        Some(ActiveDialog::FontsCheck) => {
-            app.fonts.refresh_fonts();
-            app.shell.available_fonts = app.fonts.available_fonts();
-            if app.shell.fonts_check.defer_start_check_to_host
-                && app.shell.fonts_check.mode == ui_dialogs_extra::FontsCollectorMode::CheckOnly
-                && app.shell.fonts_check.report.is_none()
-                && !app.shell.fonts_check.running
-                && let Err(err) = crate::file_menu::start_background_fonts_collect(app)
+        Some(ActiveDialog::FontsCheck) => sync_fonts_check_on_open(app),
+        Some(ActiveDialog::OpenAutosave) => {
+            if app.shell.file_menu.open_autosave.fallback_dir.is_none()
+                && let Some(primary) = app.shell.file_menu.open_autosave.autosave_dir.clone()
             {
-                app.notify_error(err.to_string());
+                app.shell
+                    .file_menu
+                    .open_autosave
+                    .open_for_dirs(primary, Some(recovery::fallback_recovery_dir()));
             }
         }
         Some(ActiveDialog::Export) => {
@@ -115,6 +114,28 @@ pub(crate) fn sync_dialog_on_open(app: &mut EditorApp) {
             app.shell.request_custom_font_sync();
         }
         _ => {}
+    }
+}
+
+fn sync_fonts_check_on_open(app: &mut EditorApp) {
+    app.commit_pending_editbox_time_if_needed();
+    if let Err(err) = app.shell.doc.flush_amend() {
+        app.notify_error(err.to_string());
+    }
+    if let Some(ref mut sec) = app.second_sub
+        && let Err(err) = sec.doc.flush_amend()
+    {
+        app.notify_error(err.to_string());
+    }
+    app.fonts.refresh_fonts();
+    app.shell.available_fonts = app.fonts.available_fonts();
+    if app.shell.fonts_check.defer_start_check_to_host
+        && app.shell.fonts_check.mode == ui_dialogs_extra::FontsCollectorMode::CheckOnly
+        && app.shell.fonts_check.report.is_none()
+        && !app.shell.fonts_check.running
+        && let Err(err) = crate::file_menu::start_background_fonts_collect(app)
+    {
+        app.notify_error(err.to_string());
     }
 }
 
@@ -218,6 +239,142 @@ pub(crate) fn prompt_for_resample_mode(app: &mut EditorApp, target: &ResampleOpt
     host.reset_modal_reveal();
     app.shell.sync_resample_extra_from_doc();
     true
+}
+
+fn recovery_dir_matches(dir: &std::path::Path, candidate_parent: &std::path::Path) -> bool {
+    if dir.as_os_str().is_empty() {
+        return false;
+    }
+    if candidate_parent == dir {
+        return true;
+    }
+    match (
+        std::fs::canonicalize(candidate_parent),
+        std::fs::canonicalize(dir),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum AllowedRecoveryDir {
+    Primary,
+    Fallback,
+}
+
+fn allowed_recovery_dir(
+    cand: &autosave::RecoveryCandidate,
+    primary_dir: &std::path::Path,
+    fallback_dir: &std::path::Path,
+) -> Option<AllowedRecoveryDir> {
+    let parent = cand.path.parent()?;
+    if recovery_dir_matches(primary_dir, parent) {
+        Some(AllowedRecoveryDir::Primary)
+    } else if recovery_dir_matches(fallback_dir, parent) {
+        Some(AllowedRecoveryDir::Fallback)
+    } else {
+        None
+    }
+}
+
+fn is_unknown_recovery_owner(
+    app: &EditorApp,
+    cand: &autosave::RecoveryCandidate,
+    dir: &std::path::Path,
+    cache: &mut Option<Result<autosave::RecoveryLockIndex, autosave::AutosaveError>>,
+) -> bool {
+    let locks = cache.get_or_insert_with(|| autosave::RecoveryLockIndex::scan(dir));
+    locks.as_mut().is_ok_and(|index| {
+        app.recovery_candidate_owner(cand, index) == autosave::SnapshotOwner::Unknown
+    }) && cand.path.is_file()
+}
+
+fn run_recovery_discard_command(app: &mut EditorApp) {
+    let primary_dir = app.autosave_cfg.autosave_dir.clone();
+    let fallback_dir = recovery::fallback_recovery_dir();
+    let allowed_dirs = [primary_dir.as_path(), fallback_dir.as_path()];
+    let mut remaining = Vec::new();
+    let mut failed = Vec::new();
+    let protected = app
+        .shell
+        .catalog
+        .get("status-recovery-protected")
+        .unwrap_or("Snapshot changed or ownership is not confirmed; kept on disk.");
+    let candidates = std::mem::take(&mut app.recovery_candidates);
+    let mut primary_locks = None;
+    let mut fallback_locks = None;
+
+    for cand in candidates {
+        let Some(dir_kind) = allowed_recovery_dir(&cand, &primary_dir, &fallback_dir) else {
+            failed.push(format!("{}: {protected}", cand.path.display()));
+            continue;
+        };
+        let (cand_dir, cache) = match dir_kind {
+            AllowedRecoveryDir::Primary => (primary_dir.as_path(), &mut primary_locks),
+            AllowedRecoveryDir::Fallback => (fallback_dir.as_path(), &mut fallback_locks),
+        };
+        if is_unknown_recovery_owner(app, &cand, cand_dir, cache) {
+            failed.push(format!("{}: {protected}", cand.path.display()));
+            remaining.push(cand);
+            continue;
+        }
+        let own = if cand
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(autosave::is_second_sub_autosave_filename)
+        {
+            app.second_sub_session_lock.as_ref()
+        } else {
+            app.session_lock.as_ref()
+        };
+        match autosave::discard_snapshot_in_allowed_dirs(&cand, own, &allowed_dirs) {
+            Ok(autosave::DiscardOutcome::Removed | autosave::DiscardOutcome::Missing) => {}
+            Ok(autosave::DiscardOutcome::Protected) => {
+                failed.push(format!("{}: {protected}", cand.path.display()));
+                // If a lock was quarantined after the dialog appeared,
+                // the preserved candidate remains recoverable in place.
+                if autosave::RecoveryLockIndex::scan(cand_dir).is_ok_and(|mut fresh| {
+                    app.recovery_candidate_owner(&cand, &mut fresh)
+                        == autosave::SnapshotOwner::Unknown
+                }) && cand.path.is_file()
+                {
+                    remaining.push(cand);
+                }
+            }
+            Err(err) => {
+                failed.push(format!("{}: {err}", cand.path.display()));
+                remaining.push(cand);
+            }
+        }
+    }
+
+    app.recovery_candidates = remaining;
+    app.sync_recovery_dialog_list();
+    if failed.is_empty() {
+        app.shell.dialogs.recovery_status = None;
+        app.shell.dialogs.recovery_selected_idx = 0;
+        app.shell.dialogs.open = None;
+        let msg = app
+            .shell
+            .catalog
+            .get("status-recovery-discarded")
+            .unwrap_or("Discarded crash recovery snapshots.")
+            .to_owned();
+        app.shell.status_message = msg;
+    } else {
+        let joined = failed.join("; ");
+        let msg = app.fmt_msg(
+            "status-recovery-discarded-err",
+            &[("errors", &joined)],
+            &format!("Failed to discard recovery file(s): {joined}"),
+        );
+        app.shell.dialogs.recovery_status = Some(msg.clone());
+        app.shell.dialogs.open = (!app.recovery_candidates.is_empty())
+            .then_some(ui_dialogs::ActiveDialog::CrashRecovery);
+        app.notify_error(msg);
+    }
 }
 
 /// Executes dialog confirmation commands forwarded from `ui-shell` via `pending_commands`.
@@ -439,83 +596,7 @@ pub(crate) fn try_run_dialog_command_with_ctx(
             Ok(true)
         }
         "dialog/recovery/discard" => {
-            let mut remaining = Vec::new();
-            let mut failed = Vec::new();
-            let protected = app
-                .shell
-                .catalog
-                .get("status-recovery-protected")
-                .unwrap_or("Snapshot changed or ownership is not confirmed; kept on disk.");
-            let candidates = std::mem::take(&mut app.recovery_candidates);
-            let mut locks = autosave::RecoveryLockIndex::scan(&app.autosave_cfg.autosave_dir);
-            for cand in candidates {
-                // A recover-only row is not part of a bulk deletion, even
-                // when already-deletable rows keep the Discard button enabled.
-                if locks.as_mut().is_ok_and(|index| {
-                    app.recovery_candidate_owner(&cand, index) == autosave::SnapshotOwner::Unknown
-                }) && cand.path.is_file()
-                {
-                    failed.push(format!("{}: {protected}", cand.path.display()));
-                    remaining.push(cand);
-                    continue;
-                }
-                let own = if cand
-                    .path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(autosave::is_second_sub_autosave_filename)
-                {
-                    app.second_sub_session_lock.as_ref()
-                } else {
-                    app.session_lock.as_ref()
-                };
-                match autosave::discard_snapshot(&cand, own) {
-                    Ok(autosave::DiscardOutcome::Removed | autosave::DiscardOutcome::Missing) => {}
-                    Ok(autosave::DiscardOutcome::Protected) => {
-                        failed.push(format!("{}: {protected}", cand.path.display()));
-                        // If a lock was quarantined after the dialog appeared,
-                        // the preserved candidate remains recoverable in place.
-                        if autosave::RecoveryLockIndex::scan(&app.autosave_cfg.autosave_dir)
-                            .is_ok_and(|mut fresh| {
-                                app.recovery_candidate_owner(&cand, &mut fresh)
-                                    == autosave::SnapshotOwner::Unknown
-                            })
-                            && cand.path.is_file()
-                        {
-                            remaining.push(cand);
-                        }
-                    }
-                    Err(err) => {
-                        failed.push(format!("{}: {err}", cand.path.display()));
-                        remaining.push(cand);
-                    }
-                }
-            }
-            app.recovery_candidates = remaining;
-            app.sync_recovery_dialog_list();
-            if failed.is_empty() {
-                app.shell.dialogs.recovery_status = None;
-                app.shell.dialogs.recovery_selected_idx = 0;
-                app.shell.dialogs.open = None;
-                let msg = app
-                    .shell
-                    .catalog
-                    .get("status-recovery-discarded")
-                    .unwrap_or("Discarded crash recovery snapshots.")
-                    .to_owned();
-                app.shell.status_message = msg;
-            } else {
-                let joined = failed.join("; ");
-                let msg = app.fmt_msg(
-                    "status-recovery-discarded-err",
-                    &[("errors", &joined)],
-                    &format!("Failed to discard recovery file(s): {joined}"),
-                );
-                app.shell.dialogs.recovery_status = Some(msg.clone());
-                app.shell.dialogs.open = (!app.recovery_candidates.is_empty())
-                    .then_some(ui_dialogs::ActiveDialog::CrashRecovery);
-                app.notify_error(msg);
-            }
+            run_recovery_discard_command(app);
             Ok(true)
         }
         "dialog/mismatch/resample" => {

@@ -495,7 +495,7 @@ fn w7_ycbcr_auto_applies_on_video_load_and_save_as_non_ass_keeps_ass_dirty() {
     let props = script_props::ScriptProperties::from_script(app.shell.doc.script());
     assert_eq!(props.ycbcr_matrix, Some(script_props::YCbCrMatrix::Tv709));
 
-    // Save As .srt via shared writer -> keeps ASS in memory, stays dirty, records Recent, matches Export.
+    // Save As .srt via shared writer -> keeps ASS in memory, stays dirty, does not pollute Recent, matches Export.
     let ass_path = dir.path().join("orig.ass");
     app.save_as(&ass_path).expect("save ass");
     app.shell
@@ -508,7 +508,8 @@ fn w7_ycbcr_auto_applies_on_video_load_and_save_as_non_ass_keeps_ass_dirty() {
     save_subtitle_any_format(&mut app, &srt_dest, "UTF-8").expect("save srt");
     assert_eq!(app.current_path.as_deref(), Some(ass_path.as_path()));
     assert!(app.shell.doc.is_dirty(), "doc must stay dirty against .ass");
-    assert_eq!(app.shell.file_menu.recent_files.first(), Some(&srt_dest));
+    assert_eq!(app.shell.file_menu.recent_files.first(), Some(&ass_path));
+    assert!(!app.shell.file_menu.recent_files.contains(&srt_dest));
     let written_srt = std::fs::read(&srt_dest).expect("read srt");
     let direct_export = subtitle_formats::write_subtitle_bytes_with_bom(
         app.shell.doc.script(),

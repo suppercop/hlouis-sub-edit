@@ -168,20 +168,26 @@ impl FontsCollectorError {
                     .to_owned()
             }
             Self::InvalidFontPath { path } => {
-                if vi {
-                    format!(
-                        "Đường dẫn tệp phông chữ không có tên tệp hợp lệ: {}",
-                        path.display()
-                    )
+                let path_s = path.display().to_string();
+                let mut msg = String::new();
+                if catalog.format_into(
+                    "dlg-fonts-err-invalid-path",
+                    &[("path", path_s.as_str())],
+                    &mut msg,
+                ) {
+                    msg
                 } else {
                     self.to_string()
                 }
             }
             Self::ZipLimitExceeded { entry } => {
-                if vi {
-                    format!(
-                        "Mục phông chữ `{entry}` vượt quá giới hạn lưu trữ ZIP 4 GiB tiêu chuẩn."
-                    )
+                let mut msg = String::new();
+                if catalog.format_into(
+                    "dlg-fonts-err-zip-limit",
+                    &[("entry", entry.as_str())],
+                    &mut msg,
+                ) {
+                    msg
                 } else {
                     self.to_string()
                 }
@@ -191,8 +197,8 @@ impl FontsCollectorError {
                     return self.to_string();
                 }
                 catalog
-                    .get("err-fonts-cancelled")
-                    .or_else(|| catalog.get("status-fonts-collector-cancelled"))
+                    .get("status-fonts-collector-cancelled")
+                    .or_else(|| catalog.get("err-fonts-cancelled"))
                     .unwrap_or("Đã hủy Thu thập phông chữ.")
                     .to_owned()
             }
@@ -2438,17 +2444,57 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Hello {\\fnRoboto\\b1}Tiếng 
                 .get("err-fonts-missing-dest")
                 .expect("err-fonts-missing-dest in vi.ftl")
         );
-        assert!(
-            FontsCollectorError::InvalidFontPath { path: invalid_path }
-                .localized_message(true)
-                .contains("bad_font_leaf")
+        let cat_en = i18n_catalog::Catalog::for_locale(i18n_catalog::Locale::En);
+        let mut expected_invalid_vi = String::new();
+        assert!(cat_vi.format_into(
+            "dlg-fonts-err-invalid-path",
+            &[("path", invalid_path.display().to_string().as_str())],
+            &mut expected_invalid_vi,
+        ));
+        assert_eq!(
+            FontsCollectorError::InvalidFontPath {
+                path: invalid_path.clone()
+            }
+            .localized_message(true),
+            expected_invalid_vi
         );
-        let zip_vi = FontsCollectorError::ZipLimitExceeded {
-            entry: "GiantFont.ttf".to_owned(),
-        }
-        .localized_message(true);
-        assert!(zip_vi.contains("GiantFont.ttf"), "{zip_vi}");
-        assert!(zip_vi.contains("4 GiB"), "{zip_vi}");
+        let mut expected_invalid_en = String::new();
+        assert!(cat_en.format_into(
+            "dlg-fonts-err-invalid-path",
+            &[("path", invalid_path.display().to_string().as_str())],
+            &mut expected_invalid_en,
+        ));
+        assert_eq!(
+            FontsCollectorError::InvalidFontPath { path: invalid_path }.localized_message(false),
+            expected_invalid_en
+        );
+
+        let mut expected_zip_vi = String::new();
+        assert!(cat_vi.format_into(
+            "dlg-fonts-err-zip-limit",
+            &[("entry", "GiantFont.ttf")],
+            &mut expected_zip_vi,
+        ));
+        assert_eq!(
+            FontsCollectorError::ZipLimitExceeded {
+                entry: "GiantFont.ttf".to_owned(),
+            }
+            .localized_message(true),
+            expected_zip_vi
+        );
+        let mut expected_zip_en = String::new();
+        assert!(cat_en.format_into(
+            "dlg-fonts-err-zip-limit",
+            &[("entry", "GiantFont.ttf")],
+            &mut expected_zip_en,
+        ));
+        assert_eq!(
+            FontsCollectorError::ZipLimitExceeded {
+                entry: "GiantFont.ttf".to_owned(),
+            }
+            .localized_message(false),
+            expected_zip_en
+        );
         assert_eq!(
             FontsCollectorError::Cancelled.localized_message(true),
             cat_vi

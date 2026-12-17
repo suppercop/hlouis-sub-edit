@@ -304,7 +304,7 @@ fn try_write_snapshot(
 fn save_crash_recovery_files(app: &EditorApp) -> CrashRecovery {
     save_crash_recovery_files_with(
         app,
-        &std::env::temp_dir().join("hlouis-sub-edit-recovery"),
+        &recovery::fallback_recovery_dir(),
         write_recovery_ass_file,
     )
 }
@@ -575,6 +575,7 @@ struct EditorShell {
     pending_numpad_chords: Vec<u32>,
     detached_numpad_subclass: win32_window::DetachedNumpadSubclassTracker,
     last_global_hotkeys_enabled: Option<bool>,
+    last_native_locale_vi: Option<bool>,
     last_mem_poll_ns: u64,
     title_scratch: String,
     #[cfg(windows)]
@@ -674,6 +675,7 @@ impl EditorShell {
             pending_numpad_chords: Vec::new(),
             detached_numpad_subclass: win32_window::DetachedNumpadSubclassTracker::default(),
             last_global_hotkeys_enabled: None,
+            last_native_locale_vi: None,
             last_mem_poll_ns: 0,
             title_scratch: String::with_capacity(64),
             #[cfg(windows)]
@@ -683,6 +685,7 @@ impl EditorShell {
             #[cfg(windows)]
             caption_logo_tex: None,
         };
+        shell.sync_native_file_dialog_locale();
         if cfg.initial_hwnd != 0 {
             shell.attach_win32_hwnd(cfg.initial_hwnd);
         }
@@ -1108,12 +1111,21 @@ impl EditorShell {
         }
     }
 
+    fn sync_native_file_dialog_locale(&mut self) {
+        let is_vi = app_core::dialogs_extra_bridge::is_shell_locale_vi(&self.app);
+        if self.last_native_locale_vi != Some(is_vi) {
+            self.last_native_locale_vi = Some(is_vi);
+            app_native::NativeFileDialogs::set_locale_vi(is_vi);
+        }
+    }
+
     fn sync_autosave_and_chrome(
         &mut self,
         ctx: &egui::Context,
         frame: &eframe::Frame,
         initial_caption: (bool, bool, bool),
     ) {
+        self.sync_native_file_dialog_locale();
         // Track the APPLIED autosave settings only: a Preferences draft must not retime or prune
         // recovery snapshots before Apply (`[UPGRADE]` W20).
         let cur_autosave = applied_autosave_key(&self.app);
@@ -1131,19 +1143,11 @@ impl EditorShell {
             }
             Ok(None) => {}
             Err(e) => {
-                let err_s = e.to_string();
-                let mut msg = String::new();
-                if !self.app.shell.catalog.format_into(
-                    "err-autosave-failed",
-                    &[("error", err_s.as_str())],
-                    &mut msg,
-                ) {
-                    msg = format!("Autosave failed: {err_s}");
-                }
-                if self.last_autosave_err.as_deref() == Some(err_s.as_str()) {
+                let msg = e.user_message();
+                if self.last_autosave_err.as_deref() == Some(msg.as_str()) {
                     self.app.notify_log_only(msg);
                 } else {
-                    self.last_autosave_err = Some(err_s);
+                    self.last_autosave_err = Some(msg.clone());
                     self.app.notify_error(msg);
                 }
             }
@@ -1324,6 +1328,7 @@ impl EditorShell {
         } else {
             self.app.shell.host_memory_mib = None;
         }
+        self.sync_native_file_dialog_locale();
         self.app.show(ui, &self.clock);
         self.fulfill_pending_editbox_clipboard(&ctx);
         // Re-sync immediately so hotkeys or EQ changes made during `show` apply this frame.
@@ -3332,5 +3337,38 @@ mod tests {
         );
         assert_eq!(shell.detached_numpad_subclass.take_attached(), 3003);
         assert_eq!(shell.detached_numpad_subclass.attached_hwnd(), 0);
+    }
+
+    #[test]
+    fn file_new09_editor_shell_syncs_native_file_dialog_locale_at_startup_and_on_change() {
+        let prev = app_native::NativeFileDialogs::is_locale_vi();
+        let (mut shell, _) = make_test_shell(Vec::new());
+        let expected_initial = app_core::dialogs_extra_bridge::is_shell_locale_vi(&shell.app);
+        assert_eq!(
+            app_native::NativeFileDialogs::is_locale_vi(),
+            expected_initial
+        );
+
+        shell
+            .app
+            .execute_command("app/language")
+            .expect("toggle app language");
+        shell.sync_native_file_dialog_locale();
+        assert_eq!(
+            app_native::NativeFileDialogs::is_locale_vi(),
+            !expected_initial
+        );
+
+        shell
+            .app
+            .execute_command("app/language")
+            .expect("toggle app language back");
+        shell.sync_native_file_dialog_locale();
+        assert_eq!(
+            app_native::NativeFileDialogs::is_locale_vi(),
+            expected_initial
+        );
+
+        app_native::NativeFileDialogs::set_locale_vi(prev);
     }
 }

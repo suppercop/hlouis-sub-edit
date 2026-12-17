@@ -9,12 +9,24 @@ use edit_ops::{PasteOverMask, paste_over};
 use script_props::{ScriptProperties, YCbCrMatrix, YCbCrMismatchDecision, check_ycbcr_mismatch};
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use subtitle_formats::{SubtitleFormat, SubtitleFormatError, open_subtitle_text};
 use ui_dialogs::ActiveDialog;
 use ui_dialogs_extra::{
     ChooseEncodingState, FontAvailability, VideoDetailsInfo, decode_with_encoding, inspect_charset,
 };
+
+const CHARSET_HEADER_PEEK_BYTES: usize = 64 * 1024;
+const MAX_CHARSET_PREVIEW_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Returns `true` when the active UI shell catalog locale is Vietnamese (`vi`).
+#[inline]
+#[must_use]
+pub fn is_shell_locale_vi(app: &EditorApp) -> bool {
+    app.shell.catalog.locale() == i18n_catalog::Locale::Vi
+}
 
 /// Evaluates `YCbCr` Matrix mismatch for the currently open script and video using the single
 /// authoritative implementation in [`script_props::check_ycbcr_mismatch`].
@@ -268,88 +280,189 @@ impl fonts::FontFileProvider for FontFileProviderBridge<'_> {
     }
 }
 
-pub(crate) fn decode_with_encoding_fallback(bytes: &[u8], enc: &str) -> String {
-    decode_with_encoding(bytes, enc).0
+fn directory_as_subtitle_error(app: &EditorApp) -> String {
+    app.shell
+        .catalog
+        .get("err-open-directory-as-subtitle")
+        .unwrap_or("Selected path is a folder, not a subtitle file.")
+        .to_owned()
 }
 
-/// Detects BOM-less UTF-16 LE/BE payloads (`D-12`) so ASCII-range UTF-16 `.ass` files never
-/// bypass UTF-16 transcoding through `String::from_utf8`.
-pub(crate) fn detect_bomless_utf16(bytes: &[u8]) -> Option<(&'static str, String)> {
-    if bytes.len() < 4
-        || !bytes.len().is_multiple_of(2)
+fn charset_container_unsupported_error(app: &EditorApp) -> String {
+    app.shell
+        .catalog
+        .get("err-charset-container-unsupported")
+        .unwrap_or("Binary or container files cannot be opened with Choose Encoding.")
+        .to_owned()
+}
+
+fn invalid_binary_subtitle_error(app: &EditorApp) -> String {
+    app.shell
+        .catalog
+        .get("err-invalid-binary-subtitle")
+        .unwrap_or("Binary data cannot be loaded as text subtitles.")
+        .to_owned()
+}
+
+fn is_text_subtitle_extension(ext: &str) -> bool {
+    SubtitleFormat::from_extension(ext).is_some_and(|fmt| fmt != SubtitleFormat::EbuStl)
+}
+
+fn is_unsupported_charset_container_ext(ext: &str) -> bool {
+    SubtitleFormat::is_matroska_extension(ext)
+        || matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "stl"
+                | "mp4"
+                | "m4v"
+                | "mov"
+                | "avi"
+                | "webm"
+                | "ts"
+                | "m2ts"
+                | "mts"
+                | "flv"
+                | "wmv"
+                | "mpg"
+                | "mpeg"
+                | "mp3"
+                | "wav"
+                | "flac"
+                | "aac"
+                | "ogg"
+                | "opus"
+                | "png"
+                | "jpg"
+                | "jpeg"
+                | "gif"
+                | "bmp"
+                | "webp"
+                | "zip"
+                | "7z"
+                | "rar"
+                | "gz"
+                | "tar"
+                | "exe"
+                | "dll"
+                | "pdf"
+                | "bin"
+                | "ttf"
+                | "otf"
+                | "ttc"
+                | "woff"
+                | "woff2"
+        )
+}
+
+fn has_utf_bom(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xEF, 0xBB, 0xBF])
         || bytes.starts_with(&[0xFF, 0xFE])
         || bytes.starts_with(&[0xFE, 0xFF])
-        || bytes.starts_with(&[0xEF, 0xBB, 0xBF])
         || bytes.starts_with(&[0x00, 0x00, 0xFE, 0xFF])
-    {
-        return None;
-    }
-    let is_ascii_text = |b: u8| matches!(b, b'\t' | b'\n' | b'\r' | 0x20..=0x7E);
-    let sample = &bytes[..bytes.len().min(2048)];
-    let mut even_zero = 0usize;
-    let mut odd_zero = 0usize;
-    let mut even_bad_zero = false;
-    let mut odd_bad_zero = false;
-    let mut pairs = 0usize;
-    for &pair in sample.as_chunks::<2>().0 {
-        pairs += 1;
-        if pair[0] == 0 {
-            if is_ascii_text(pair[1]) {
-                even_zero += 1;
-            } else {
-                even_bad_zero = true;
-            }
-        }
-        if pair[1] == 0 {
-            if is_ascii_text(pair[0]) {
-                odd_zero += 1;
-            } else {
-                odd_bad_zero = true;
-            }
-        }
-    }
-    if pairs < 2 {
-        return None;
-    }
-    let enc = if !odd_bad_zero
-        && odd_zero >= 2
-        && even_zero == 0
-        && !even_bad_zero
-        && odd_zero.saturating_mul(4) >= pairs
-    {
-        "UTF-16LE"
-    } else if !even_bad_zero
-        && even_zero >= 2
-        && odd_zero == 0
-        && !odd_bad_zero
-        && even_zero.saturating_mul(4) >= pairs
-    {
-        "UTF-16BE"
-    } else {
-        return None;
-    };
-    let (decoded, had_errors) = decode_with_encoding(bytes, enc);
-    if had_errors
-        || decoded
-            .chars()
-            .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
-    {
-        return None;
-    }
-    Some((enc, decoded))
 }
 
-fn is_invalid_binary_subtitle(bytes: &[u8]) -> bool {
-    if bytes.starts_with(&[0xFF, 0xFE])
-        || bytes.starts_with(&[0xFE, 0xFF])
-        || bytes.starts_with(&[0x00, 0x00, 0xFE, 0xFF])
-        || detect_bomless_utf16(bytes).is_some()
-    {
-        return false;
+fn trim_truncated_peek(peek: &[u8], total_len: u64) -> &[u8] {
+    if total_len <= peek.len() as u64 {
+        return peek;
     }
-    bytes
-        .iter()
-        .any(|&b| b == 0 || (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r' | 0x1B)))
+    if has_utf_bom(peek) || ass_core::charset::decode_bomless_wide(peek).is_some() {
+        return &peek[..(peek.len() & !3)];
+    }
+    // Strip at most 3 trailing bytes of a UTF-8 sequence split at the 64 KiB boundary.
+    let min_pos = peek.len().saturating_sub(4);
+    let mut pos = peek.len();
+    while pos > min_pos && (peek[pos - 1] & 0xC0) == 0x80 {
+        pos -= 1;
+    }
+    if pos > 0 && pos > min_pos {
+        let lead_idx = pos - 1;
+        let expected_len = match peek[lead_idx] {
+            0xC2..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF4 => 4,
+            _ => 1,
+        };
+        if peek.len() - lead_idx < expected_len {
+            return &peek[..lead_idx];
+        }
+    }
+    peek
+}
+
+fn is_binary_header_peek(peek: &[u8], total_len: u64) -> bool {
+    subtitle_formats::is_invalid_binary_subtitle(trim_truncated_peek(peek, total_len))
+}
+
+fn has_disallowed_control_chars(text: &str) -> bool {
+    text.chars()
+        .any(|ch| ch.is_control() && !matches!(ch, '\t' | '\r' | '\n' | '\x1b'))
+}
+
+fn wide_text_matches_format(ext: &str, text: &str) -> bool {
+    match ext {
+        "ass" | "ssa" => looks_like_ass_or_ssa(text),
+        "srt" => text.trim().is_empty() || text.contains("-->"),
+        "vtt" => text
+            .trim_start_matches('\u{FEFF}')
+            .trim_start()
+            .starts_with("WEBVTT"),
+        "ttxt" => text.contains("<TextStream"),
+        "sub" => {
+            text.trim().is_empty()
+                || (text.contains('{') && text.contains('}'))
+                || (text.contains('[') && text.contains(']'))
+        }
+        "txt" => !text.is_empty(),
+        _ => false,
+    }
+}
+
+fn read_bounded_subtitle_with_binary_guard(
+    app: &EditorApp,
+    path: &Path,
+) -> Result<(Arc<Vec<u8>>, DiskStamp), AppError> {
+    let meta = fs::metadata(path)?;
+    if meta.is_dir() {
+        return Err(AppError::Document(directory_as_subtitle_error(app)));
+    }
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(is_unsupported_charset_container_ext)
+    {
+        return Err(AppError::Document(charset_container_unsupported_error(app)));
+    }
+    let mut file = fs::File::open(path)?;
+    let file_meta = file.metadata()?;
+    if file_meta.is_dir() {
+        return Err(AppError::Document(directory_as_subtitle_error(app)));
+    }
+    let mut peek = Vec::with_capacity(
+        usize::try_from(file_meta.len())
+            .unwrap_or(0)
+            .min(CHARSET_HEADER_PEEK_BYTES),
+    );
+    file.by_ref()
+        .take(CHARSET_HEADER_PEEK_BYTES as u64)
+        .read_to_end(&mut peek)?;
+    if is_binary_header_peek(&peek, file_meta.len()) {
+        return Err(AppError::Document(invalid_binary_subtitle_error(app)));
+    }
+    if file_meta.len() > MAX_CHARSET_PREVIEW_BYTES {
+        return Err(AppError::Document(charset_container_unsupported_error(app)));
+    }
+    let mut bytes = peek;
+    if file_meta.len() > bytes.len() as u64 {
+        if let Ok(total) = usize::try_from(file_meta.len()) {
+            bytes.reserve(total.saturating_sub(bytes.len()));
+        }
+        file.read_to_end(&mut bytes)?;
+    }
+    if subtitle_formats::is_invalid_binary_subtitle(&bytes) {
+        return Err(AppError::Document(invalid_binary_subtitle_error(app)));
+    }
+    let stamp = DiskStamp::from_bytes(&file_meta, bytes.as_slice());
+    Ok((Arc::new(bytes), stamp))
 }
 
 fn show_charset_preview(
@@ -366,7 +479,7 @@ fn show_charset_preview(
 }
 
 pub(crate) fn choose_subtitle_encoding(app: &mut EditorApp, path: &Path) -> Result<(), AppError> {
-    let (bytes, stamp) = DiskStamp::read(path)?;
+    let (bytes, stamp) = read_bounded_subtitle_with_binary_guard(app, path)?;
     let inspection = inspect_charset(&bytes);
     show_charset_preview(app, path, bytes, stamp, inspection.detected.name);
     Ok(())
@@ -385,6 +498,57 @@ fn checked_preview_stamp(app: &mut EditorApp, path: &Path) -> Result<DiskStamp, 
     ))
 }
 
+fn try_open_bomless_wide_subtitle(
+    app: &mut EditorApp,
+    path: &Path,
+    ext: &str,
+    bytes: &[u8],
+    stamp: &DiskStamp,
+) -> Result<bool, AppError> {
+    if has_utf_bom(bytes) {
+        return Ok(false);
+    }
+    let Some((decoded, wide_det)) = ass_core::charset::decode_bomless_wide(bytes) else {
+        return Ok(false);
+    };
+    if wide_det.had_errors || has_disallowed_control_chars(&decoded) {
+        let err_msg = if matches!(ext, "ass" | "ssa") {
+            app.shell
+                .catalog
+                .get("err-invalid-ass-ssa")
+                .unwrap_or("Not a valid ASS/SSA subtitle file.")
+                .to_owned()
+        } else {
+            invalid_binary_subtitle_error(app)
+        };
+        return Err(AppError::Document(err_msg));
+    }
+    if wide_text_matches_format(ext, &decoded) {
+        let norm_enc = normalize_encoding_label(wide_det.name);
+        load_with_stamp_meta(app, path, &decoded, stamp.clone(), norm_enc, false)?;
+        let msg = app.fmt_msg(
+            "status-opened-charset",
+            &[("name", &app.shell.script_name), ("encoding", norm_enc)],
+            &format!("Opened '{}' ({norm_enc})", app.shell.script_name),
+        );
+        app.shell.status_message = msg;
+        return Ok(true);
+    }
+    if matches!(ext, "ass" | "ssa") {
+        return Err(AppError::Document(
+            app.shell
+                .catalog
+                .get("err-invalid-ass-ssa")
+                .unwrap_or("Not a valid ASS/SSA subtitle file.")
+                .to_owned(),
+        ));
+    }
+    if !is_text_subtitle_extension(ext) {
+        return Err(AppError::Document(invalid_binary_subtitle_error(app)));
+    }
+    Ok(false)
+}
+
 fn open_with_charset_inspection(
     app: &mut EditorApp,
     path: &Path,
@@ -396,58 +560,39 @@ fn open_with_charset_inspection(
         .and_then(|e| e.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    if let Some((enc_name, decoded)) = detect_bomless_utf16(&bytes) {
-        if matches!(ext.as_str(), "ass" | "ssa")
-            && !decoded.trim().is_empty()
-            && !looks_like_ass_or_ssa(&decoded)
-        {
-            return Err(AppError::Document(
-                app.shell
-                    .catalog
-                    .get("err-invalid-ass-ssa")
-                    .unwrap_or("Not a valid ASS/SSA subtitle file.")
-                    .to_owned(),
-            ));
-        }
-        let norm_enc = normalize_encoding_label(enc_name);
-        load_with_stamp_meta(app, path, &decoded, stamp, norm_enc, false)?;
-        let msg = app.fmt_msg(
-            "status-opened-charset",
-            &[("name", &app.shell.script_name), ("encoding", norm_enc)],
-            &format!("Opened '{}' ({norm_enc})", app.shell.script_name),
-        );
-        app.shell.status_message = msg;
+    if is_unsupported_charset_container_ext(&ext) {
+        return Err(AppError::Document(charset_container_unsupported_error(app)));
+    }
+    if try_open_bomless_wide_subtitle(app, path, &ext, &bytes, &stamp)? {
         return Ok(true);
     }
-    let inspection = inspect_charset(&bytes);
-    // UTF-32 without a BOM is NUL-padded, not binary. Require a clean full decode
-    // and subtitle structure; the bounded detector alone is not an Open permit.
-    let wide_text = matches!(inspection.detected.name, "UTF-32LE" | "UTF-32BE")
-        && !inspection.detected.has_bom
-        && !inspection.detected.had_errors
-        && !inspection
-            .decoded_text
-            .chars()
-            .any(|ch| ch.is_control() && !matches!(ch, '\t' | '\r' | '\n'))
-        && match ext.as_str() {
-            "ass" | "ssa" => inspection.decoded_text.lines().any(|line| {
-                matches!(
-                    line.trim(),
-                    "[Script Info]" | "[Events]" | "[V4 Styles]" | "[V4+ Styles]"
-                )
-            }),
-            // load_with_stamp_meta rejects SRT without a parsed timestamp.
-            "srt" => inspection.decoded_text.contains("-->"),
-            _ => false,
+    if subtitle_formats::is_invalid_binary_subtitle(&bytes) {
+        let err_msg = if matches!(ext.as_str(), "ass" | "ssa") {
+            app.shell
+                .catalog
+                .get("err-invalid-ass-ssa")
+                .unwrap_or("Not a valid ASS/SSA subtitle file.")
+                .to_owned()
+        } else {
+            invalid_binary_subtitle_error(app)
         };
-    if !wide_text
+        return Err(AppError::Document(err_msg));
+    }
+    let inspection = inspect_charset(&bytes);
+    let wide_bom_text = inspection.detected.has_bom
+        && matches!(
+            inspection.detected.name,
+            "UTF-16LE" | "UTF-16BE" | "UTF-32LE" | "UTF-32BE"
+        )
+        && !inspection.detected.had_errors
+        && !has_disallowed_control_chars(&inspection.decoded_text)
+        && wide_text_matches_format(&ext, &inspection.decoded_text);
+    if !wide_bom_text
         && matches!(ext.as_str(), "ass" | "ssa")
         && !bytes.iter().all(u8::is_ascii_whitespace)
     {
         let (latin1_text, _) = decode_with_encoding(&bytes, "windows-1252");
-        if is_invalid_binary_subtitle(&bytes)
-            || (!looks_like_ass_or_ssa(&latin1_text)
-                && !looks_like_ass_or_ssa(&inspection.decoded_text))
+        if !looks_like_ass_or_ssa(&latin1_text) && !looks_like_ass_or_ssa(&inspection.decoded_text)
         {
             return Err(AppError::Document(
                 app.shell
@@ -458,7 +603,10 @@ fn open_with_charset_inspection(
             ));
         }
     }
-    if !inspection.is_certain && !wide_text {
+    if !is_text_subtitle_extension(&ext) && !inspection.is_certain {
+        return Err(AppError::Document(invalid_binary_subtitle_error(app)));
+    }
+    if !inspection.is_certain && !wide_bom_text {
         show_charset_preview(app, path, bytes, stamp, inspection.detected.name);
         let msg = app.fmt_msg(
             "status-uncertain-encoding",
@@ -489,20 +637,39 @@ fn open_with_charset_inspection(
     Ok(true)
 }
 
-/// Opens an `.ass`, `.ssa`, or `.srt` file with charset detection:
-/// - If detection is confident (BOM, UTF-8, clear Windows-1258, or clean multi-byte Shift-JIS/GBK),
-///   opens directly, shows the chosen encoding in the status bar, and returns `Ok(true)`.
+/// Opens a subtitle file with charset detection:
+/// - If detection is confident (BOM, UTF-8, wide UTF-16/UTF-32, clear Windows-1258, or clean
+///   multi-byte Shift-JIS/GBK), opens directly, shows the chosen encoding in the status bar, and
+///   returns `Ok(true)`.
 /// - Otherwise opens the "Choose Encoding" dialog with a live preview and returns `Ok(false)`.
 pub fn open_subtitle_with_charset_check(
     app: &mut EditorApp,
     path: &Path,
 ) -> Result<bool, AppError> {
-    let (bytes, stamp) = DiskStamp::read(path)?;
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default();
+    let (bytes, stamp) = if is_text_subtitle_extension(ext) {
+        match DiskStamp::read(path) {
+            Ok(pair) => pair,
+            Err(err) => {
+                if fs::metadata(path).is_ok_and(|m| m.is_dir()) {
+                    return Err(AppError::Document(directory_as_subtitle_error(app)));
+                }
+                return Err(err.into());
+            }
+        }
+    } else {
+        read_bounded_subtitle_with_binary_guard(app, path)?
+    };
     app.pending_encoding_stamp = None;
     // Fast zero-copy path for valid UTF-8 (with or without UTF-8 BOM): reject NUL-containing
-    // BOM-less UTF-16 files (`D-12`) so they flow cleanly into UTF-16 detection.
+    // BOM-less wide streams (`D-12`) and PDF magic so they never skip validation.
     if !bytes.starts_with(&[0xFF, 0xFE])
         && !bytes.starts_with(&[0xFE, 0xFF])
+        && !bytes.starts_with(b"%PDF-1.")
+        && !bytes.starts_with(b"%PDF-2.")
         && !bytes.contains(&0)
         && let Ok(text) = std::str::from_utf8(&bytes)
     {
@@ -580,43 +747,51 @@ fn load_with_stamp_meta(
     encoding: &str,
     has_bom: bool,
 ) -> Result<(), AppError> {
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        let is_srt = ext.eq_ignore_ascii_case("srt");
-        if is_srt || ext.eq_ignore_ascii_case("ssa") {
-            let (mut script, warnings, format) = if is_srt {
-                if decoded_text.trim().is_empty() {
-                    (
-                        ScriptFile::new_default(),
-                        Vec::new(),
-                        subtitle_formats::SubtitleFormat::Srt,
-                    )
-                } else {
-                    let (parsed, warns) = subtitle_formats::srt::open_srt(decoded_text)
-                        .map_err(|e| AppError::Document(e.to_string()))?;
-                    if parsed.events().count() == 0 {
-                        return Err(AppError::Document(
-                            app.shell
-                                .catalog
-                                .get("err-invalid-srt")
-                                .unwrap_or(
-                                    "Not a valid SubRip (.srt) file: no subtitle timestamps found.",
-                                )
-                                .to_owned(),
-                        ));
-                    }
-                    (parsed, warns, subtitle_formats::SubtitleFormat::Srt)
-                }
-            } else {
-                let (script, warns) = subtitle_formats::ssa::open_ssa(decoded_text)
-                    .map_err(|e| AppError::Document(e.to_string()))?;
-                (script, warns, subtitle_formats::SubtitleFormat::Ssa)
-            };
-            script.has_bom = has_bom;
-            crate::file_menu::apply_opened_subtitle_script(
-                app, path, stamp, script, format, encoding, warnings,
-            );
-            return Ok(());
+    if let Some(ext) = path.extension().and_then(|e| e.to_str())
+        && let Some(format) = SubtitleFormat::from_extension(ext)
+        && format != SubtitleFormat::Ass
+    {
+        if format == SubtitleFormat::EbuStl {
+            return Err(AppError::Document(charset_container_unsupported_error(app)));
         }
+        if has_disallowed_control_chars(decoded_text) {
+            return Err(AppError::Document(invalid_binary_subtitle_error(app)));
+        }
+        let (mut script, warnings) = match format {
+            SubtitleFormat::Srt if decoded_text.trim().is_empty() => {
+                (ScriptFile::new_default(), Vec::new())
+            }
+            SubtitleFormat::Srt => {
+                let (parsed, warns) = subtitle_formats::srt::open_srt(decoded_text)
+                    .map_err(|e| AppError::Document(e.to_string()))?;
+                if parsed.events().count() == 0 {
+                    return Err(AppError::Document(
+                        app.shell
+                            .catalog
+                            .get("err-invalid-srt")
+                            .unwrap_or(
+                                "Not a valid SubRip (.srt) file: no subtitle timestamps found.",
+                            )
+                            .to_owned(),
+                    ));
+                }
+                (parsed, warns)
+            }
+            _ => {
+                let res = open_subtitle_text(
+                    decoded_text,
+                    format,
+                    &subtitle_formats::OpenOptions::default(),
+                )
+                .map_err(|e| AppError::Document(e.to_string()))?;
+                (res.script, res.warnings)
+            }
+        };
+        script.has_bom = has_bom;
+        crate::file_menu::apply_opened_subtitle_script(
+            app, path, stamp, script, format, encoding, warnings,
+        );
+        return Ok(());
     }
 
     if !looks_like_ass_or_ssa(decoded_text) {
@@ -631,6 +806,22 @@ fn load_with_stamp_meta(
 
     let parsed = parse_ass(decoded_text);
     let warn_count = parsed.warnings.len();
+    let warn_details: Vec<String> = parsed
+        .warnings
+        .iter()
+        .map(|w| {
+            if w.line > 0 {
+                let line_s = w.line.to_string();
+                app.fmt_msg(
+                    "warn-sub-line-detail",
+                    &[("line", &line_s), ("detail", &w.message)],
+                    &format!("line {line_s}: {}", w.message),
+                )
+            } else {
+                w.message.clone()
+            }
+        })
+        .collect();
     let script = parsed.value;
     let event_count = script
         .events_section()
@@ -661,6 +852,9 @@ fn load_with_stamp_meta(
             &format!("ASS parse warnings ({count_s}) loading {path_s}"),
         );
         app.push_log_line(format!("WARN  {warn_msg}"));
+        for detail in warn_details {
+            app.push_log_line(format!("WARN  {detail}"));
+        }
     }
     app.on_new_subtitle_doc_loaded();
     app.transport.invalidate();
@@ -831,6 +1025,65 @@ pub fn apply_paste_over(app: &mut EditorApp, mask: PasteOverMask) -> Result<(), 
     app.commit_and_sync_tracked("paste over", cmd, commit_type, &tracked)
 }
 
+fn handle_pending_encoding_open(app: &mut EditorApp, path: &Path, decoded_text: &str) {
+    let chosen_enc = if app.shell.choose_encoding.selected_encoding.is_empty() {
+        "UTF-8".to_owned()
+    } else {
+        normalize_encoding_label(&app.shell.choose_encoding.selected_encoding).to_owned()
+    };
+    let has_bom =
+        decoded_text.starts_with('\u{FEFF}') || has_utf_bom(&app.shell.choose_encoding.raw_bytes);
+    let is_non_ass = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            !ext.eq_ignore_ascii_case("ass")
+                && (SubtitleFormat::from_extension(ext).is_some()
+                    || SubtitleFormat::is_matroska_extension(ext))
+        });
+    if is_non_ass && app.pending_encoding_stamp.is_none() {
+        let enc = (!app.shell.choose_encoding.selected_encoding.is_empty())
+            .then(|| app.shell.choose_encoding.selected_encoding.clone());
+        if let Err(err) = crate::file_menu::open_subtitle_interactive(app, path, enc.as_deref()) {
+            crate::file_menu::show_error_loading_modal(app, &err.to_string());
+        }
+        return;
+    }
+    let result = checked_preview_stamp(app, path).and_then(|stamp| {
+        if is_non_ass
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("sub"))
+            && matches!(
+                open_subtitle_text(
+                    decoded_text,
+                    SubtitleFormat::MicroDvd,
+                    &subtitle_formats::OpenOptions::default(),
+                ),
+                Err(SubtitleFormatError::MicroDvdFpsRequired)
+            )
+        {
+            return crate::file_menu::open_subtitle_interactive(app, path, Some(&chosen_enc));
+        }
+        load_with_stamp_meta(app, path, decoded_text, stamp, &chosen_enc, has_bom)
+    });
+    if let Err(err) = result {
+        crate::file_menu::show_error_loading_modal(app, &err.to_string());
+    } else if app.shell.file_menu.modal.is_none() {
+        if app.pending_post_open.is_none() {
+            app.finish_subtitle_open_hooks(path);
+        }
+        let shown_enc = normalize_encoding_label(&chosen_enc);
+        let msg = app.fmt_msg(
+            "status-opened-charset",
+            &[("name", &app.shell.script_name), ("encoding", shown_enc)],
+            &format!("Opened '{}' ({shown_enc})", app.shell.script_name),
+        );
+        app.shell.status_message = msg;
+    }
+}
+
 /// Drains pending dialog confirmations from `app.shell` that require `EditorApp` state
 /// (Paste-Over clipboard apply, Choose Encoding file load).
 pub fn process_pending_extra_actions(app: &mut EditorApp) {
@@ -872,48 +1125,7 @@ pub fn process_pending_extra_actions(app: &mut EditorApp) {
     }
 
     if let Some((path, decoded_text)) = app.shell.pending_encoding_open.take() {
-        let is_non_ass = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|ext| {
-                !ext.eq_ignore_ascii_case("ass")
-                    && (subtitle_formats::SubtitleFormat::from_extension(ext).is_some()
-                        || subtitle_formats::SubtitleFormat::is_matroska_extension(ext))
-            });
-        if is_non_ass {
-            let _ = app.pending_encoding_stamp.take();
-            let enc = (!app.shell.choose_encoding.selected_encoding.is_empty())
-                .then(|| app.shell.choose_encoding.selected_encoding.clone());
-            if let Err(err) =
-                crate::file_menu::open_subtitle_interactive(app, &path, enc.as_deref())
-            {
-                crate::file_menu::show_error_loading_modal(app, &err.to_string());
-            }
-        } else {
-            let chosen_enc = if app.shell.choose_encoding.selected_encoding.is_empty() {
-                "UTF-8".to_owned()
-            } else {
-                normalize_encoding_label(&app.shell.choose_encoding.selected_encoding).to_owned()
-            };
-            let has_bom = decoded_text.starts_with('\u{FEFF}');
-            let result = checked_preview_stamp(app, &path).and_then(|stamp| {
-                load_with_stamp_meta(app, &path, &decoded_text, stamp, &chosen_enc, has_bom)
-            });
-            if let Err(err) = result {
-                crate::file_menu::show_error_loading_modal(app, &err.to_string());
-            } else {
-                if app.pending_post_open.is_none() {
-                    app.finish_subtitle_open_hooks(&path);
-                }
-                let shown_enc = normalize_encoding_label(&chosen_enc);
-                let msg = app.fmt_msg(
-                    "status-opened-charset",
-                    &[("name", &app.shell.script_name), ("encoding", shown_enc)],
-                    &format!("Opened '{}' ({shown_enc})", app.shell.script_name),
-                );
-                app.shell.status_message = msg;
-            }
-        }
+        handle_pending_encoding_open(app, &path, &decoded_text);
     }
     if app.shell.dialogs.open != Some(ActiveDialog::ChooseEncoding) {
         // Release the preview after confirm, cancel or close. Only the active document
