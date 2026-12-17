@@ -845,13 +845,13 @@ pub fn show_fonts_check(
         {
             state.run_check_localized(script, prov, catalog);
         }
-    } else if !state.running
-        && let Some(report) = state.report.clone()
-    {
+    } else if !state.running && state.report.is_some() {
         match state.report_locale {
             Some(loc) if loc != catalog.locale() => {
-                state.rebuild_log_from_report_localized(&report, catalog);
-                state.report_locale = Some(catalog.locale());
+                if let Some(report) = state.report.clone() {
+                    state.rebuild_log_from_report_localized(&report, catalog);
+                    state.report_locale = Some(catalog.locale());
+                }
             }
             None => {
                 // External workers (`poll_fonts_collector`) can populate `report` + detailed logs
@@ -1193,6 +1193,7 @@ pub fn show_fonts_check(
                     }
                 }
             }
+            ui.add_space(6.0);
             let min_bottom = log_top.y + 135.0;
             if ui.cursor().min.y < min_bottom {
                 ui.add_space(min_bottom - ui.cursor().min.y);
@@ -1216,7 +1217,9 @@ pub fn show_fonts_check(
                             }
                         }
                     }
+                    ui.add_space(6.0);
                 });
+            ui.add_space(4.0);
         }
         let log_rect_raw = egui::Rect::from_min_max(
             log_top - Vec2::splat(2.0),

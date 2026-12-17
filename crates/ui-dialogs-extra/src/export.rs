@@ -1557,6 +1557,10 @@ enum ExportStatusDetail {
 }
 
 impl ExportStatusDetail {
+    const fn is_error(&self) -> bool {
+        !matches!(self, Self::Exported { .. })
+    }
+
     fn render(&self, catalog: &Catalog) -> String {
         match self {
             Self::Exported {
@@ -1689,6 +1693,13 @@ impl ExportDialogState {
         self.status_cache.detail = Some((detail, rendered.clone()));
         self.status_cache.last_ui_locale = Some(catalog.locale());
         rendered
+    }
+
+    fn status_is_error(&self) -> bool {
+        self.status_cache
+            .detail
+            .as_ref()
+            .is_some_and(|(detail, _)| detail.is_error())
     }
 
     fn sync_locale_status(&mut self, catalog: &Catalog) {
@@ -3624,7 +3635,11 @@ pub fn show_export_dialog_with_runners(
                     );
 
                     if let Some(ref msg) = state.status_message {
-                        ui.add(egui::Label::new(egui::RichText::new(msg).small()).wrap());
+                        let mut text = egui::RichText::new(msg).small();
+                        if state.status_is_error() {
+                            text = text.color(ui.visuals().error_fg_color);
+                        }
+                        ui.add(egui::Label::new(text).wrap());
                     } else {
                         ui.allocate_exact_size(egui::Vec2::new(1.0, 18.0), egui::Sense::hover());
                     }
@@ -3657,7 +3672,7 @@ pub fn show_export_dialog_with_runners(
             }
         } else if action == ExportDialogAction::None && !popup_open_now {
             let non_text_focused =
-                ui.ctx().memory(|m| m.focused().is_some()) && !ui.ctx().egui_wants_keyboard_input();
+                ui.ctx().memory(|m| m.focused().is_some()) && !ui.ctx().text_edit_focused();
             if enter_pressed
                 && !non_text_focused
                 && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))

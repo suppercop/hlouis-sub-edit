@@ -1005,8 +1005,19 @@ pub fn show_mkv_import_dialog(
     let bitmap_fallback = catalog
         .get("mkv-import-bitmap-disabled")
         .unwrap_or("Bitmap track unsupported");
+    let encrypted_fallback = if catalog.locale() == Locale::Vi {
+        "Không thể nhập track Matroska đã mã hóa"
+    } else {
+        "Encrypted Matroska track cannot be imported"
+    };
     let disabled_reason_for = |row: &TrackPickerRow| {
-        if matches!(row.codec, mkv_subs::SubtitleCodec::UnsupportedImage(_)) {
+        if row.unselectable_reason.as_deref().is_some_and(|r| {
+            r.as_bytes()
+                .windows(9)
+                .any(|w| w.eq_ignore_ascii_case(b"encrypted"))
+        }) {
+            encrypted_fallback
+        } else if matches!(row.codec, mkv_subs::SubtitleCodec::UnsupportedImage(_)) {
             bitmap_fallback
         } else {
             catalog
