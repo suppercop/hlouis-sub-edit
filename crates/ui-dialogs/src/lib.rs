@@ -194,6 +194,38 @@ fn zero_time_mask_range(
     }
 }
 
+/// Applies a burst of typed ASCII digits / separator keys (`:` or `.`) into `out` starting at
+/// `start_slot`. Returns `Some(next_caret)` when every byte is valid, or `None` if an invalid
+/// character or out-of-range digit is encountered.
+fn apply_time_mask_burst(
+    out: &mut [u8],
+    bytes: &[u8],
+    start_slot: usize,
+    seps: (usize, usize, usize),
+) -> Option<usize> {
+    let (colon1, colon2, dot) = seps;
+    let len = out.len();
+    let mut caret = start_slot.min(len);
+    for &b in bytes {
+        if b == b':' || b == b'.' {
+            if caret < len && out[caret] == b {
+                caret = next_time_digit_slot(caret + 1, len, colon1, colon2, dot);
+            }
+            continue;
+        }
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        let slot = next_time_digit_slot(caret, len, colon1, colon2, dot);
+        if slot >= len || ((slot == colon1 + 1 || slot == colon2 + 1) && b > b'5') {
+            return None;
+        }
+        out[slot] = b;
+        caret = next_time_digit_slot(slot + 1, len, colon1, colon2, dot);
+    }
+    Some(caret)
+}
+
 fn apply_ass_time_selection_edit(
     pb: &[u8],
     prev: &str,
@@ -217,23 +249,23 @@ fn apply_ass_time_selection_edit(
             write_time_mask_bytes(&out, buf);
             return sa;
         }
-        if mid.len() == 1 {
-            let d = mid[0];
-            if !d.is_ascii_digit() {
-                prev.clone_into(buf);
-                return sa;
-            }
-            let slot = next_time_digit_slot(sa, len, colon1, colon2, dot);
-            if slot >= len || ((slot == colon1 + 1 || slot == colon2 + 1) && d > b'5') {
-                prev.clone_into(buf);
-                return slot;
-            }
-            let mut out = pb.to_vec();
-            zero_time_mask_range(&mut out, sa, sb, colon1, colon2, dot);
-            out[slot] = d;
-            write_time_mask_bytes(&out, buf);
-            return next_time_digit_slot(slot + 1, len, colon1, colon2, dot);
+        // Full-field paste of a complete ASS time (e.g. "0:05:10.5") normalizes directly.
+        if sa == 0 && sb == len && mid.len() >= 7 && parse_ass_time_ms(buf).is_some() {
+            return parse_or_restore_ass_time(prev, buf, sa);
         }
+        let mut out = pb.to_vec();
+        zero_time_mask_range(&mut out, sa, sb, colon1, colon2, dot);
+        if let Some(next_caret) = apply_time_mask_burst(&mut out, mid, sa, seps) {
+            write_time_mask_bytes(&out, buf);
+            return next_caret;
+        }
+        let single_digit = mid.len() == 1 && mid[0].is_ascii_digit();
+        prev.clone_into(buf);
+        return if single_digit {
+            next_time_digit_slot(sa, len, colon1, colon2, dot)
+        } else {
+            sa
+        };
     }
     parse_or_restore_ass_time(prev, buf, sa)
 }
@@ -262,6 +294,13 @@ fn apply_ass_time_insert_edit(
         scan
     };
     let inserted = cb[k];
+    if inserted == b':' || inserted == b'.' {
+        prev.clone_into(buf);
+        if k < len && pb[k] == inserted {
+            return next_time_digit_slot(k + 1, len, colon1, colon2, dot);
+        }
+        return k.min(len);
+    }
     if !inserted.is_ascii_digit() {
         prev.clone_into(buf);
         return k.min(len);
@@ -283,7 +322,7 @@ fn apply_ass_time_delete_edit(
     buf: &mut String,
     caret: Option<usize>,
     seps: (usize, usize, usize),
-) -> usize {
+) -> Option<usize> {
     let (colon1, colon2, dot) = seps;
     let len = pb.len();
     let cb = buf.as_bytes();
@@ -296,36 +335,36 @@ fn apply_ass_time_delete_edit(
                 scan += 1;
             }
             if cb[scan..] != pb[scan + 1..] {
-                prev.clone_into(buf);
-                return caret.unwrap_or(0);
+                return None;
             }
             (scan, false)
         }
     };
     if is_time_mask_sep(del_idx, colon1, colon2, dot) {
         prev.clone_into(buf);
-        return if is_del_key {
+        return Some(if is_del_key {
             (del_idx + 1).min(len)
         } else {
             del_idx
-        };
+        });
     }
     let mut out = pb.to_vec();
     out[del_idx] = b'0';
     write_time_mask_bytes(&out, buf);
-    if is_del_key {
+    Some(if is_del_key {
         next_time_digit_slot(del_idx + 1, len, colon1, colon2, dot)
     } else {
         del_idx
-    }
+    })
 }
 
 /// Applies Aegisub fixed-mask overwrite editing to an `H+:MM:SS.cc` (>=10-char) time buffer.
 ///
 /// Overwrites single digits at the caret (or across a selection `prev_sel = Some((a, b))`),
 /// automatically skipping `:` and `.` separators, rejecting non-digits and `> '5'` at
-/// minute/second tens, replacing deleted digits with `'0'` on `Backspace` / `Delete`, and
-/// normalizing/restoring on multi-char paste. Works for both single-digit (`H:MM:SS.cc`) and
+/// minute/second tens, replacing deleted digits with `'0'` on `Backspace` / `Delete`,
+/// handling same-frame `Ctrl+A` replace-all and multi-character bursts cleanly, and
+/// normalizing/restoring on full paste. Works for both single-digit (`H:MM:SS.cc`) and
 /// multi-digit (`HH+:MM:SS.cc`, `>= 10h`) hour timestamps.
 pub fn apply_ass_time_overwrite_edit(
     prev: &str,
@@ -336,6 +375,7 @@ pub fn apply_ass_time_overwrite_edit(
     let Some(seps) = is_valid_ass_time_mask(pb) else {
         return parse_or_restore_ass_time(prev, buf, 0);
     };
+    let (colon1, colon2, dot) = seps;
     let len = pb.len();
     let sel = prev_sel.map(|(a, b)| (a.min(b).min(len), a.max(b).min(len)));
     if !buf.is_ascii() {
@@ -348,12 +388,54 @@ pub fn apply_ass_time_overwrite_edit(
         return apply_ass_time_selection_edit(pb, prev, buf, sa, sb, seps);
     }
     if buf.len() == len + 1 {
-        apply_ass_time_insert_edit(pb, prev, buf, sel.map(|(c, _)| c), seps)
-    } else if buf.len() == len - 1 {
-        apply_ass_time_delete_edit(pb, prev, buf, sel.map(|(c, _)| c), seps)
-    } else {
-        parse_or_restore_ass_time(prev, buf, sel.map_or(0, |(c, _)| c))
+        return apply_ass_time_insert_edit(pb, prev, buf, sel.map(|(c, _)| c), seps);
     }
+    if buf.len() == len - 1
+        && let Some(next_c) = apply_ass_time_delete_edit(pb, prev, buf, sel.map(|(c, _)| c), seps)
+    {
+        return next_c;
+    }
+    let cb = buf.as_bytes();
+    let looks_like_full_paste = cb.contains(&b':') && cb.contains(&b'.');
+    if looks_like_full_paste && parse_ass_time_ms(buf).is_some() {
+        return parse_or_restore_ass_time(prev, buf, sel.map_or(0, |(c, _)| c));
+    }
+    // Multi-char burst typed at caret without selection (e.g. fast typing delivering 2+ chars/frame).
+    if cb.len() > len + 1 {
+        let extra = cb.len() - len;
+        let k = sel
+            .map(|(c, _)| c)
+            .filter(|&c| c <= len && cb[..c] == pb[..c] && cb[c + extra..] == pb[c..]);
+        let k = k.or_else(|| {
+            let mut scan = 0usize;
+            while scan < len && pb[scan] == cb[scan] {
+                scan += 1;
+            }
+            (cb[scan + extra..] == pb[scan..]).then_some(scan)
+        });
+        if let Some(pos) = k {
+            let mut out = pb.to_vec();
+            if let Some(next_c) = apply_time_mask_burst(&mut out, &cb[pos..pos + extra], pos, seps)
+            {
+                write_time_mask_bytes(&out, buf);
+                return next_c;
+            }
+        }
+    }
+    // Same-frame Ctrl+A + replace/clear (prev_sel was stale before TextEdit handled Ctrl+A).
+    if cb.len() < len
+        && cb
+            .iter()
+            .all(|&b| b.is_ascii_digit() || b == b':' || b == b'.')
+    {
+        let mut out = pb.to_vec();
+        zero_time_mask_range(&mut out, 0, len, colon1, colon2, dot);
+        if let Some(next_c) = apply_time_mask_burst(&mut out, cb, 0, seps) {
+            write_time_mask_bytes(&out, buf);
+            return next_c;
+        }
+    }
+    parse_or_restore_ass_time(prev, buf, sel.map_or(0, |(c, _)| c))
 }
 
 #[derive(Clone, Copy)]
@@ -782,7 +864,7 @@ impl ActiveDialog {
             ),
             Self::ChooseEncoding => ("dlg-encoding-title", "Choose Encoding"),
             Self::PasteOver => ("dlg-paste-over-title", "Paste Lines Over"),
-            Self::SortLines => ("dlg-sort-title", "Arrange Lines (Second Subtitles)"),
+            Self::SortLines => ("dlg-sort-title", "Sort Lines"),
             Self::VideoDetails => ("dlg-video-details-title", "Video Details"),
             Self::DummyVideo => ("dlg-dummy-video-title", "Dummy video options"),
             Self::FrameCheck => ("dlg-frame-check-title", "Frame Accuracy Check"),
@@ -1315,7 +1397,7 @@ impl DialogHostState {
             kara_code_count: 0,
             kara_keep_templates: true,
             kara_run_doctor_first: false,
-            kara_last_log: "Ready to execute karaoke templates.".to_owned(),
+            kara_last_log: String::new(),
             template_diags: Vec::new(),
             audio_eq_ui: AudioEqUiState::default(),
             find_skip_comments: false,
@@ -5009,7 +5091,14 @@ fn show_active_dialog_inner(
                 catalog.get("dlg-kara-exec-log").unwrap_or("Execution Log"),
                 |ui| {
                     hud::cyber_well(ui, palette, |ui| {
-                        ui.monospace(&host.kara_last_log);
+                        let log_text = if host.kara_last_log.is_empty() {
+                            catalog
+                                .get("dlg-kara-ready")
+                                .unwrap_or("Ready to execute karaoke templates.")
+                        } else {
+                            host.kara_last_log.as_str()
+                        };
+                        ui.add(egui::Label::new(RichText::new(log_text).monospace()).wrap());
                     });
                 },
             );
@@ -5151,102 +5240,118 @@ fn show_active_dialog_inner(
             out = show_unsaved_changes_prompt(ui, catalog);
         }
         ActiveDialog::TemplateDoctor => {
+            const INNER_W: f32 = 540.0;
             let safe_count = host
                 .template_diags
                 .iter()
                 .filter(|d| d.fix.as_ref().is_some_and(|f| f.is_safe))
                 .count();
-            hud::cyber_card(
-                ui,
-                palette,
-                catalog
-                    .get("dlg-doctor-title")
-                    .unwrap_or("Automation · Template Doctor"),
-                |ui| {
-                    ui.horizontal(|ui| {
-                        let diags_str = host.template_diags.len().to_string();
-                        let safe_str = safe_count.to_string();
-                        let mut sum = String::new();
-                        if !catalog.format_into(
-                            "dlg-doctor-summary",
-                            &[("diags", &diags_str), ("safe", &safe_str)],
-                            &mut sum,
-                        ) {
-                            sum = format!(
-                                "{} diagnostic(s), {} safe auto-fix(es)",
-                                host.template_diags.len(),
-                                safe_count
-                            );
-                        }
-                        ui.label(sum);
-                        if ui
-                            .add_enabled(
-                                safe_count > 0,
-                                egui::Button::new(
-                                    catalog.get("dlg-doctor-fix-all").unwrap_or("Fix all safe"),
-                                ),
-                            )
-                            .clicked()
-                        {
-                            out = Some(DialogAction::TemplateDoctorFixAllSafe);
-                        }
-                    });
-                    ui.add_space(4.0);
-                    hud::cyber_well(ui, palette, |ui| {
-                        ScrollArea::vertical()
-                            .id_salt("template_doctor_scroll")
-                            .min_scrolled_height(155.0)
-                            .max_height(210.0)
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                ui.set_min_height(155.0);
-                                if host.template_diags.is_empty() {
-                                    ui.colored_label(
-                                        rgba(palette.text_secondary),
-                                        catalog
-                                            .get("dlg-doctor-empty")
-                                            .unwrap_or("No diagnostics found."),
-                                    );
-                                } else {
-                                    let fix_lbl =
-                                        catalog.get("dlg-doctor-fix-one").unwrap_or("Fix");
-                                    for (i, d) in host.template_diags.iter().enumerate() {
-                                        ui.horizontal(|ui| {
-                                            let col = match d.severity {
-                                                Severity::Error => rgba(palette.error),
-                                                Severity::Warning => rgba(palette.warning),
-                                                Severity::Info => rgba(palette.text_secondary),
-                                            };
-                                            ui.colored_label(
-                                                col,
-                                                format!(
-                                                    "L{}:C{} [{}]",
-                                                    d.line_index + 1,
-                                                    d.column,
-                                                    d.code
-                                                ),
-                                            );
-                                            // The linter already localizes dynamic tag names, arguments
-                                            // and suggestions; static code keys would discard them.
-                                            let diag_msg = match catalog.locale() {
-                                                Locale::En => d.message_en.as_str(),
-                                                Locale::Vi => d.message_vi.as_str(),
-                                            };
-                                            ui.label(diag_msg);
-                                            if d.fix.is_some() && ui.button(fix_lbl).clicked() {
-                                                out = Some(DialogAction::TemplateDoctorFixOne(i));
-                                            }
-                                        });
+            ui.vertical(|ui| {
+                ui.set_min_width(INNER_W);
+                ui.set_max_width(INNER_W);
+                hud::cyber_card(
+                    ui,
+                    palette,
+                    catalog
+                        .get("dlg-doctor-title")
+                        .unwrap_or("Automation · Template Doctor"),
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            let diags_str = host.template_diags.len().to_string();
+                            let safe_str = safe_count.to_string();
+                            let mut sum = String::new();
+                            if !catalog.format_into(
+                                "dlg-doctor-summary",
+                                &[("diags", &diags_str), ("safe", &safe_str)],
+                                &mut sum,
+                            ) {
+                                sum = format!(
+                                    "{} diagnostic(s), {} safe auto-fix(es)",
+                                    host.template_diags.len(),
+                                    safe_count
+                                );
+                            }
+                            ui.label(sum);
+                            if ui
+                                .add_enabled(
+                                    safe_count > 0,
+                                    egui::Button::new(
+                                        catalog.get("dlg-doctor-fix-all").unwrap_or("Fix all safe"),
+                                    ),
+                                )
+                                .clicked()
+                            {
+                                out = Some(DialogAction::TemplateDoctorFixAllSafe);
+                            }
+                        });
+                        ui.add_space(4.0);
+                        hud::cyber_well(ui, palette, |ui| {
+                            let well_w = ui.available_width().max(260.0);
+                            ScrollArea::vertical()
+                                .id_salt("template_doctor_scroll")
+                                .min_scrolled_height(155.0)
+                                .max_height(210.0)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.set_min_height(155.0);
+                                    ui.set_max_width((well_w - 14.0).max(240.0));
+                                    if host.template_diags.is_empty() {
+                                        ui.colored_label(
+                                            rgba(palette.text_secondary),
+                                            catalog
+                                                .get("dlg-doctor-empty")
+                                                .unwrap_or("No diagnostics found."),
+                                        );
+                                    } else {
+                                        let fix_lbl =
+                                            catalog.get("dlg-doctor-fix-one").unwrap_or("Fix");
+                                        for (i, d) in host.template_diags.iter().enumerate() {
+                                            ui.vertical(|ui| {
+                                                ui.horizontal(|ui| {
+                                                    let col = match d.severity {
+                                                        Severity::Error => rgba(palette.error),
+                                                        Severity::Warning => rgba(palette.warning),
+                                                        Severity::Info => {
+                                                            rgba(palette.text_secondary)
+                                                        }
+                                                    };
+                                                    ui.colored_label(
+                                                        col,
+                                                        format!(
+                                                            "L{}:C{} [{}]",
+                                                            d.line_index + 1,
+                                                            d.column,
+                                                            d.code
+                                                        ),
+                                                    );
+                                                    if d.fix.is_some()
+                                                        && ui.button(fix_lbl).clicked()
+                                                    {
+                                                        out = Some(
+                                                            DialogAction::TemplateDoctorFixOne(i),
+                                                        );
+                                                    }
+                                                });
+                                                // The linter already localizes dynamic tag names, arguments
+                                                // and suggestions; static code keys would discard them.
+                                                let diag_msg = match catalog.locale() {
+                                                    Locale::En => d.message_en.as_str(),
+                                                    Locale::Vi => d.message_vi.as_str(),
+                                                };
+                                                ui.add(egui::Label::new(diag_msg).wrap());
+                                            });
+                                            ui.add_space(3.0);
+                                        }
                                     }
-                                }
-                            });
-                    });
-                },
-            );
-            let close_lbl = catalog.get("btn-close").unwrap_or("Close");
-            if ui_theme::dialog_footer_buttons(ui, [(close_lbl, true, true)])[0] {
-                out = Some(DialogAction::Close);
-            }
+                                });
+                        });
+                    },
+                );
+                let close_lbl = catalog.get("btn-close").unwrap_or("Close");
+                if ui_theme::dialog_footer_buttons(ui, [(close_lbl, true, true)])[0] {
+                    out = Some(DialogAction::Close);
+                }
+            });
         }
         ActiveDialog::AudioEqualizer => {
             out = show_audio_eq_dialog(
@@ -6572,7 +6677,7 @@ mod tests {
                 "Skip Comments",
                 "Skip Override Tags",
                 "Find next",
-                "Replace next",
+                "Replace Next",
                 "Replace all",
                 "Cancel",
             ],
@@ -6598,7 +6703,7 @@ mod tests {
                 "Find what:",
                 "Replace with:",
                 "Thay bằng:",
-                "Replace next",
+                "Replace Next",
                 "Thay tiếp",
                 "Replace all",
                 "Thay tất cả",

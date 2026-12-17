@@ -433,7 +433,7 @@ mod tests {
         );
         assert_eq!(
             vi.get("grid-ctx-insert-smart"),
-            Some("Chèn dòng (Smart timing)")
+            Some("Chèn dòng (canh giờ thông minh)")
         );
         assert_eq!(
             en.get("cmd-sub-insert-after-smart"),
@@ -441,7 +441,7 @@ mod tests {
         );
         assert_eq!(
             vi.get("cmd-sub-insert-after-smart"),
-            Some("Chèn dòng (Smart timing)")
+            Some("Chèn dòng (canh giờ thông minh)")
         );
         for key in [
             "menu-view-theme-system",

@@ -5004,3 +5004,227 @@ fn w22_d19_cut_style_name_ends_in_ellipsis_inside_the_cell() {
     );
     assert_eq!(cell.galley.rows.len(), 1, "the cut name stays on one line");
 }
+
+#[test]
+fn w24_n4_quick_filter_escape_clears_and_closes_and_enter_steps_matches() {
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable as _;
+
+    let mut script = ScriptFile::new_default();
+    let sec = script.ensure_events_section_mut();
+    for (i, text) in [
+        "First match line",
+        "Unrelated row",
+        "Second match line",
+        "Third match line",
+    ]
+    .iter()
+    .enumerate()
+    {
+        #[allow(clippy::cast_possible_truncation)]
+        let s = (i as u32) * 100;
+        sec.insert_event(
+            i,
+            AssEvent::dialogue(
+                AssTime::from_cs(s),
+                AssTime::from_cs(s + 90),
+                (*text).to_owned(),
+            ),
+        );
+    }
+
+    let mut state = SubtitleGridState {
+        row_height: 22.0,
+        ..Default::default()
+    };
+    state.sync_from_script(&script);
+    state.filter.open = true;
+    state.filter.text = "match".to_owned();
+    state.apply_quick_filter(&script);
+    assert_eq!(state.model.visible_row_count(), 3);
+    state.model.click(0);
+
+    let pal = theme::palette(ThemeSpec::Light);
+    let cat = Catalog::for_locale(Locale::En);
+    let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+    let shared = std::rc::Rc::new(std::cell::RefCell::new((state, Vec::<GridAction>::new())));
+    let shared_ui = std::rc::Rc::clone(&shared);
+    let mut inited = false;
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(900.0, 320.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            if !inited {
+                ui.ctx().set_fonts(fonts.clone());
+                inited = true;
+            }
+            let mut g = shared_ui.borrow_mut();
+            if let Some(act) = show_subtitle_grid(ui, &script, &mut g.0, None, &pal, &cat) {
+                g.1.push(act);
+            }
+        });
+    harness.run();
+
+    // Focus the filter text widget via AccessKit/pointer click on the "match" edit.
+    let filter_node = harness
+        .query_all_by_value("match")
+        .next()
+        .expect("quick filter Text input should render");
+    filter_node.click();
+    harness.run();
+
+    // Enter advances through visible matches: row 0 -> row 2 -> row 3 -> wraps to row 0.
+    harness.key_press(egui::Key::Enter);
+    harness.run();
+    assert_eq!(
+        shared.borrow().0.model.active_row(),
+        Some(2),
+        "#N4: Enter inside Quick Filter must advance to next visible matching row"
+    );
+
+    harness.key_press(egui::Key::Enter);
+    harness.run();
+    assert_eq!(
+        shared.borrow().0.model.active_row(),
+        Some(3),
+        "#N4: second Enter must advance to third matching row"
+    );
+
+    // Shift+Enter steps backward: row 3 -> row 2.
+    harness.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Enter);
+    harness.run();
+    assert_eq!(
+        shared.borrow().0.model.active_row(),
+        Some(2),
+        "#N4: Shift+Enter inside Quick Filter must step back to previous visible matching row"
+    );
+
+    // Escape while Quick Filter input has focus must clear filter AND close bar cleanly.
+    harness.key_press(egui::Key::Escape);
+    harness.run();
+    let g = shared.borrow();
+    assert!(
+        !g.0.filter.open,
+        "#N4: Escape inside Quick Filter must close the filter bar"
+    );
+    assert!(
+        !g.0.filter.is_active(),
+        "#N4: Escape inside Quick Filter must clear active filter terms"
+    );
+    assert_eq!(
+        g.0.model.visible_row_count(),
+        4,
+        "#N4: clearing filter on Escape must restore all 4 rows"
+    );
+}
+
+fn find_fold_pill_rect(shapes: &[egui::epaint::ClippedShape], border: Color32) -> Option<Rect> {
+    let matches_pill = |rs: &egui::epaint::RectShape| {
+        rs.fill == border && rs.rect.width() >= 12.0 && rs.rect.height() <= 20.0
+    };
+    let mut found = None;
+    for cs in shapes {
+        match &cs.shape {
+            Shape::Rect(rs) if matches_pill(rs) => found = Some(rs.rect),
+            Shape::Vec(v) => {
+                for sub in v {
+                    if let Shape::Rect(rs) = sub
+                        && matches_pill(rs)
+                    {
+                        found = Some(rs.rect);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+#[test]
+fn w24_n5_clicking_collapsed_fold_pill_badge_toggles_fold_expand() {
+    let mut script = ScriptFile::new_default();
+    let sec = script.ensure_events_section_mut();
+    for i in 0..4u32 {
+        let s = i * 100;
+        sec.insert_event(
+            i as usize,
+            AssEvent::dialogue(
+                AssTime::from_cs(s),
+                AssTime::from_cs(s + 90),
+                format!("Line {}", i + 1),
+            ),
+        );
+    }
+
+    let mut state = SubtitleGridState {
+        row_height: 22.0,
+        ..Default::default()
+    };
+    state.sync_from_script(&script);
+    state.model.click(1);
+    state.model.shift_click(3);
+    assert!(state.model.create_fold_from_selection());
+    let _ = state.model.collapse_all_folds();
+    assert_eq!(state.model.visible_row_count(), 2);
+
+    let pal = theme::palette(ThemeSpec::Light);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 260.0));
+    let (out, _) = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+
+    // Locate the painted `[+2]` pill rectangle on the collapsed fold header row.
+    let pill = find_fold_pill_rect(&out.shapes, rgba(pal.grid_fold_frame_border))
+        .expect("collapsed fold [+2] pill rect must be painted");
+    let center = pill.center();
+
+    // Primary-click directly on the `[+2]` pill center.
+    let (_, act_down) = run_grid_frame(
+        &ctx,
+        screen,
+        vec![
+            egui::Event::PointerMoved(center),
+            egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        &script,
+        &mut state,
+        None,
+        &pal,
+        &cat,
+    );
+    let (_, act_up) = run_grid_frame(
+        &ctx,
+        screen,
+        vec![egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        &script,
+        &mut state,
+        None,
+        &pal,
+        &cat,
+    );
+    let emitted = act_up.or(act_down);
+    assert_eq!(
+        emitted,
+        Some(GridAction::FoldChanged),
+        "#N5: clicking collapsed [+2] fold pill must emit FoldChanged"
+    );
+    assert_eq!(
+        state.model.visible_row_count(),
+        4,
+        "#N5: clicking collapsed [+2] fold pill must expand the fold"
+    );
+}

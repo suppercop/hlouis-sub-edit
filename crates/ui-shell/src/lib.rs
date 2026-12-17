@@ -20,7 +20,9 @@ mod menus;
 mod tests;
 mod tone_marks;
 mod toolbar;
+pub mod undo_i18n;
 pub use tone_marks::SCRIPT_INFO_TONE_STYLE_KEY;
+pub use undo_i18n::localize_undo_description;
 
 /// Default Win32 custom caption bar logical height (`30.0 * 1.05 * 1.03`, `W17b-01`) shared with `app`.
 pub const CAPTION_BAR_HEIGHT: f32 = 31.5 * 1.03;
@@ -40,7 +42,7 @@ use audio_view::TimelineMarkerIndex;
 use commands::{CommandRegistry, HotkeyContext, KeyChord};
 use document::DocumentController;
 use egui::{CursorIcon, Key, Panel, Pos2, Rect, Sense, Stroke, Ui, Vec2};
-use hlouis_tools::{build_style_counts, preview_clean, quick_select_by_style};
+use hlouis_tools::{build_style_counts, preview_clean_in_scope, quick_select_by_style};
 use i18n_catalog::{Catalog, Locale};
 use keyframes::Timecodes;
 use layout::{ComputedLayout, LayoutState, ViewMode};
@@ -374,6 +376,11 @@ pub struct AppShell {
     pub pending_encoding_open: Option<(PathBuf, String)>,
     pub command_palette_open: bool,
     pub command_palette_query: String,
+    command_palette_selected: usize,
+    /// Optional host-supplied cross-document Undo/Redo descriptions (e.g. `Alt+Shift+3`
+    /// applied to Second Subtitles while `EditTarget` is Main, `#S4`).
+    pub cross_doc_undo_desc: Option<&'static str>,
+    pub cross_doc_redo_desc: Option<&'static str>,
     pub script_name: String,
     pub status_message: String,
     status_template: Option<StatusTemplate>,
@@ -497,7 +504,9 @@ pub struct AppShell {
     last_detached_theme_dark: Option<bool>,
     last_detached_title_locale: Option<Locale>,
     last_second_sub_main_doc_id: Option<u64>,
-    hlouis_clean_preview_key: Option<(u64, u64, u64, hlouis_tools::CleanOptions)>,
+    last_second_sub_panel_h: f32,
+    grid_ctx_shortcuts_key: Option<(Locale, u64)>,
+    hlouis_clean_preview_key: Option<(u64, u64, u64, u64, hlouis_tools::CleanOptions)>,
     /// Undo budget last applied from Preferences. Every document installed through
     /// [`Self::install_doc`] (and every second subtitle) gets it, so New / Open / import never fall
     /// back to the `DocumentController` default while Settings say otherwise.
@@ -707,6 +716,9 @@ impl AppShell {
             pending_encoding_open: None,
             command_palette_open: false,
             command_palette_query: String::new(),
+            command_palette_selected: 0,
+            cross_doc_undo_desc: None,
+            cross_doc_redo_desc: None,
             script_name: "Untitled.ass".to_owned(),
             status_message: String::new(),
             status_template: None,
@@ -786,6 +798,8 @@ impl AppShell {
             last_detached_theme_dark: None,
             last_detached_title_locale: None,
             last_second_sub_main_doc_id: None,
+            last_second_sub_panel_h: 0.0,
+            grid_ctx_shortcuts_key: None,
             hlouis_clean_preview_key: None,
             undo_budget: UndoBudget::from_settings(&AppSettings::default()),
         };
@@ -796,6 +810,41 @@ impl AppShell {
         shell.sync_audio_from_prefs();
         shell.sync_grid_theme_overrides();
         shell
+    }
+
+    /// Classifies the currently focused keyboard text input (`[C2]` / `#6` / `#L4`),
+    /// distinguishing Row 4 `Subtitle Text`, non-Row-4 `EditBox` sub-fields (`Start`, `End`,
+    /// `Duration`, `Layer`, `Margin L/R/V`, `Actor`, `Effect`), and the Quick Filter bar from
+    /// floating/modal dialogs (`Order::Middle`+).
+    fn detect_text_input_focus(&self, ctx: &egui::Context) -> TextInputFocus {
+        if !ctx.egui_wants_keyboard_input() {
+            return TextInputFocus::None;
+        }
+        if self.editbox.text_has_focus {
+            return TextInputFocus::EditBox;
+        }
+        if let Some(fid) = ctx.memory(egui::Memory::focused)
+            && let Some(resp) = ctx.read_response(fid)
+            && resp.layer_id.order == egui::Order::Background
+        {
+            let center = resp.rect.center();
+            if self
+                .last_pane_rects
+                .edit_box
+                .is_some_and(|r| r.contains(center))
+            {
+                return TextInputFocus::EditBoxField;
+            }
+            if self.grid.filter.open
+                && self
+                    .last_pane_rects
+                    .grid
+                    .is_some_and(|r| r.contains(center))
+            {
+                return TextInputFocus::QuickFilter;
+            }
+        }
+        TextInputFocus::OtherText
     }
 
     fn resolve_chord_command(
@@ -812,7 +861,10 @@ impl AppShell {
         if text_focus != TextInputFocus::None {
             if let Some((mods, key)) = raw_key {
                 let is_find_next_f3 = key == Key::F3 && !mods.alt;
-                if text_focus == TextInputFocus::EditBox {
+                if matches!(
+                    text_focus,
+                    TextInputFocus::EditBox | TextInputFocus::EditBoxField
+                ) {
                     let is_text_clip_or_sel = mods.ctrl
                         && !mods.shift
                         && !mods.alt
@@ -831,6 +883,11 @@ impl AppShell {
                             .or_else(|| {
                                 self.commands
                                     .lookup_in_context(HotkeyContext::Default, chord)
+                            })
+                            .or_else(|| {
+                                self.commands
+                                    .lookup_in_context(HotkeyContext::SubtitleGrid, chord)
+                                    .filter(|&id| id == "edit/line/paste/over")
                             });
                     }
                     if is_non_printable_always_key(chord, raw_key) {
@@ -842,6 +899,7 @@ impl AppShell {
                 }
                 let is_native_edit = mods.ctrl
                     && !mods.alt
+                    && !mods.shift
                     && matches!(key, Key::A | Key::C | Key::X | Key::V | Key::Y | Key::Z);
                 if is_native_edit {
                     return None;
@@ -850,6 +908,16 @@ impl AppShell {
                     || is_find_next_f3
                     || is_non_printable_always_key(chord, raw_key)
                 {
+                    if text_focus == TextInputFocus::QuickFilter {
+                        return self
+                            .commands
+                            .lookup_in_context(HotkeyContext::Always, chord)
+                            .or_else(|| {
+                                self.commands
+                                    .lookup_in_context(HotkeyContext::Default, chord)
+                                    .filter(|&id| id == "edit/find_replace")
+                            });
+                    }
                     return self
                         .commands
                         .lookup_in_context(HotkeyContext::Always, chord);
@@ -880,11 +948,15 @@ impl AppShell {
         }
     }
 
-    #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::fn_params_excessive_bools,
+        clippy::too_many_lines
+    )]
     fn dispatch_viewport_input_events(
         &mut self,
         ctx: &egui::Context,
-        pressed: &[(egui::Modifiers, Key)],
+        pressed: &[(egui::Modifiers, Key, Option<Key>)],
         saw_copy: bool,
         saw_cut: bool,
         pasted_text: Option<String>,
@@ -892,7 +964,11 @@ impl AppShell {
         video_ok: bool,
     ) {
         let in_text = ctx.egui_wants_keyboard_input();
-        let in_editbox = self.editbox.text_has_focus;
+        let text_focus = self.detect_text_input_focus(ctx);
+        let in_editbox_any = matches!(
+            text_focus,
+            TextInputFocus::EditBox | TextInputFocus::EditBoxField
+        );
         let mut handled_copy = false;
         let mut handled_cut = false;
         let mut handled_paste = false;
@@ -911,12 +987,25 @@ impl AppShell {
                 handled_paste = true;
             }
         }
-        let text_focus = TextInputFocus::from_flags(in_text, in_editbox);
-        for &(mods, key) in pressed {
+        for &(mods, key, physical_key) in pressed {
             if self.any_modal_open() {
                 break;
             }
-            let Some(chord) = ui_preferences::hotkeys_editor::egui_key_to_chord(key, mods) else {
+            // `#S4`: Windows egui-winit maps Alt+Shift+1 to `Key::Exclamationmark` with
+            // `physical_key: Some(Key::Num1)`. Resolve shifted digit fallback cleanly.
+            let effective_key = if key == Key::Exclamationmark && mods.shift {
+                Key::Num1
+            } else {
+                key
+            };
+            let Some(chord) = ui_preferences::hotkeys_editor::egui_key_to_chord(
+                effective_key,
+                mods,
+            )
+            .or_else(|| {
+                physical_key
+                    .and_then(|pk| ui_preferences::hotkeys_editor::egui_key_to_chord(pk, mods))
+            }) else {
                 continue;
             };
             if is_numpad_key_chord(chord) && !self.settings.audio.medusa_hotkeys {
@@ -924,21 +1013,30 @@ impl AppShell {
             }
             let cmd = self.resolve_chord_command(
                 chord,
-                Some((mods, key)),
+                Some((mods, effective_key)),
                 text_focus,
                 audio_ok,
                 video_ok,
             );
             if let Some(cmd_id) = cmd {
                 if mods.alt && !mods.ctrl && !mods.command && !mods.mac_cmd {
-                    // egui-winit may also send Text for Alt shortcuts. Only consume the
-                    // adjacent matching pair, not AltGr, IME or other typing this frame.
+                    // egui-winit may also send Text for Alt/Alt+Shift shortcuts (incl. `!`, `@`, `#`).
+                    // Only consume the adjacent matching pair, not AltGr, IME or other typing this frame.
                     ctx.input_mut(|i| {
                         if let Some(at) = i.events.windows(2).position(|pair| {
                             matches!(&pair[0], egui::Event::Key { key: k, modifiers: m, pressed: true, .. }
                                 if *k == key && *m == mods)
                                 && matches!(&pair[1], egui::Event::Text(t)
-                                    if t.len() == 1 && Key::from_name(t) == Some(key))
+                                    if t.len() == 1
+                                        && (Key::from_name(t) == Some(key)
+                                            || Key::from_name(t) == Some(effective_key)
+                                            || (mods.shift
+                                                && matches!(
+                                                    (effective_key, t.as_str()),
+                                                    (Key::Num1, "!")
+                                                        | (Key::Num2, "@")
+                                                        | (Key::Num3, "#")
+                                                ))))
                         }) {
                             i.events.drain(at..at + 2);
                         }
@@ -960,7 +1058,16 @@ impl AppShell {
                     "edit/line/paste" => handled_paste = true,
                     _ => {}
                 }
-                if (in_editbox && matches!(owned.as_str(), "edit/undo" | "edit/redo"))
+                if (in_editbox_any
+                    && matches!(
+                        owned.as_str(),
+                        "edit/undo" | "edit/redo" | "edit/line/paste/over"
+                    ))
+                    || (text_focus == TextInputFocus::QuickFilter
+                        && matches!(
+                            owned.as_str(),
+                            "edit/find" | "edit/find_replace" | "edit/find_next"
+                        ))
                     || (!in_text
                         && matches!(
                             owned.as_str(),
@@ -1256,9 +1363,18 @@ impl AppShell {
         self.grid.model.columns.actor = iface.show_col_actor;
         self.grid.model.columns.effect = iface.show_col_effect;
         self.grid.model.columns.cps = iface.show_col_cps;
-        self.grid.model.columns.margin_l = iface.show_col_margins;
-        self.grid.model.columns.margin_r = iface.show_col_margins;
-        self.grid.model.columns.margin_v = iface.show_col_margins;
+        self.grid.model.columns.margin_l = self
+            .settings
+            .unknown_bool("grid_show_col_margin_l")
+            .unwrap_or(iface.show_col_margins);
+        self.grid.model.columns.margin_r = self
+            .settings
+            .unknown_bool("grid_show_col_margin_r")
+            .unwrap_or(iface.show_col_margins);
+        self.grid.model.columns.margin_v = self
+            .settings
+            .unknown_bool("grid_show_col_margin_v")
+            .unwrap_or(iface.show_col_margins);
         self.grid.cps_warn_threshold = iface.cps_warn_threshold;
         self.grid.cps_error_threshold = iface.cps_error_threshold;
         self.grid.highlight_visible_subtitles = iface.highlight_visible_subtitles;
@@ -1591,6 +1707,18 @@ impl AppShell {
         h
     }
 
+    fn visible_filter_fingerprint(&self) -> u64 {
+        let Some(vis) = self.grid.model.visible_slice() else {
+            return 0;
+        };
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (vis.len() as u64).rotate_left(17) ^ 1;
+        for &idx in vis {
+            h ^= idx as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h | 1
+    }
+
     fn refresh_hlouis_clean_preview_if_needed(&mut self) -> bool {
         if self.doc.amended_text_line().is_some() {
             let _ = self.doc.flush_amend();
@@ -1599,6 +1727,7 @@ impl AppShell {
             self.doc.instance_id(),
             self.doc.commit_id(),
             self.selection_fingerprint(),
+            self.visible_filter_fingerprint(),
             self.dialogs.hlouis_clean_opts,
         );
         if self.hlouis_clean_preview_key == Some(key) && self.dialogs.hlouis_clean_preview.is_some()
@@ -1606,10 +1735,11 @@ impl AppShell {
             return false;
         }
         let sel: BTreeSet<usize> = self.doc.selection().iter().copied().collect();
-        self.dialogs.hlouis_clean_preview = Some(preview_clean(
+        self.dialogs.hlouis_clean_preview = Some(preview_clean_in_scope(
             self.doc.script(),
             &sel,
             self.dialogs.hlouis_clean_opts,
+            self.grid.model.visible_slice(),
         ));
         self.hlouis_clean_preview_key = Some(key);
         true
@@ -2533,6 +2663,134 @@ impl AppShell {
         self.dialogs.open = Some(ActiveDialog::StyleEditor);
     }
 
+    /// Returns `true` when a Quick Filter or Line Filter mask is active and hides every row (`#1`).
+    #[inline]
+    #[must_use]
+    pub fn is_filtered_empty(&self) -> bool {
+        self.grid.model.has_filter_mask() && self.grid.model.visible_row_count() == 0
+    }
+
+    /// Returns `true` for commands that act on the active or selected subtitle row(s) and must
+    /// abort cleanly with a localized status message when a Quick Filter hides all rows (`#1`).
+    #[must_use]
+    pub fn command_requires_visible_row(cmd_id: &str) -> bool {
+        matches!(
+            cmd_id,
+            "subtitle/insert/before"
+                | "subtitle/insert/after"
+                | "subtitle/insert/after/smart"
+                | "subtitle/insert/before/videotime"
+                | "subtitle/insert/after/videotime"
+                | "grid/line/next/create"
+                | "edit/line/duplicate"
+                | "edit/line/duplicate/shift"
+                | "edit/line/duplicate/shift_back"
+                | "edit/line/delete"
+                | "edit/line/cut"
+                | "edit/line/copy"
+                | "edit/line/paste"
+                | "edit/line/paste/over"
+                | "edit/line/join/concatenate"
+                | "edit/line/join/keep_first"
+                | "edit/line/join/as_karaoke"
+                | "edit/line/recombine"
+                | "edit/line/split/before"
+                | "edit/line/split/after"
+                | "edit/line/split/by_karaoke"
+                | "edit/line/split/by_newline"
+                | "edit/line/split/estimate"
+                | "edit/line/split/preserve"
+                | "edit/line/split/video"
+                | "edit/line/comment/toggle"
+                | "grid/swap"
+                | "grid/move/up"
+                | "grid/move/down"
+                | "grid/fold/create"
+                | "grid/fold/toggle"
+                | "grid/fold/remove"
+                | "time/snap/start_video"
+                | "time/snap/end_video"
+                | "time/snap/scene"
+                | "time/frame/current"
+                | "time/continuous/start"
+                | "time/continuous/end"
+                | "time/add_lead/in"
+                | "time/add_lead/out"
+                | "time/add/lead_in"
+                | "time/add/lead_out"
+                | "time/length/decrease"
+                | "time/length/increase"
+                | "time/length/decrease/shift"
+                | "time/length/increase/shift"
+                | "time/shift"
+                | "tool/timing_processor"
+                | "time/postprocess"
+                | "edit/style/bold"
+                | "edit/style/italic"
+                | "edit/style/underline"
+                | "edit/style/strikeout"
+                | "edit/normalize_tone_marks_selection"
+                | "hlouis/select_by_style"
+                | "tool/styling_assistant"
+                | "tool/styling"
+                | "tool/translation_assistant"
+                | "tool/translation"
+                | "subtitle/sort/selected/start"
+                | "subtitle/sort/selected/end"
+                | "subtitle/sort/selected/style"
+                | "subtitle/sort/selected/actor"
+                | "subtitle/sort/selected/effect"
+                | "subtitle/sort/selected/layer"
+                | "subtitle/second/copy_text"
+                | "subtitle/second/use_second_timing"
+                | "subtitle/second/use_main_timing"
+        )
+    }
+
+    /// Sets the localized status bar message explaining why a row command aborted on a 0-row filter.
+    pub fn notify_filter_no_visible_rows(&mut self) {
+        self.set_status_localized(
+            "status-filter-no-visible-rows",
+            &[],
+            "No visible lines match the current Quick Filter.",
+        );
+    }
+
+    /// Synchronizes `sec.doc`'s selection and `editbox.target_row_unmapped` to the active Main Grid
+    /// row when Mode B (`Editable` + `EditTarget::Second`) is active (`[C3]` / `#E1`).
+    pub fn sync_second_sub_edit_target_for_main(
+        &mut self,
+        sec: &mut second_sub::SecondSubController,
+    ) {
+        let is_mode_b = sec.mode == second_sub::SecondSubMode::Editable
+            && sec.edit_target == second_sub::EditTarget::Second;
+        if !is_mode_b {
+            self.editbox.target_row_unmapped = false;
+            return;
+        }
+        let matched = self
+            .doc
+            .active_line()
+            .and_then(|row| {
+                let ev = self.doc.script().events_section()?.get_event(row)?;
+                sec.best_match_for_main_event(row, ev)
+            })
+            .map(|m| m.second_row);
+        if let Some(sec_row) = matched {
+            let was_unmapped = self.editbox.target_row_unmapped;
+            self.editbox.target_row_unmapped = false;
+            if sec.doc.active_line() != Some(sec_row) || was_unmapped {
+                self.flush_editbox_for_target(Some(sec));
+                sec.doc.set_selection(Some(sec_row), &[sec_row]);
+                self.editbox.invalidate_cache();
+            }
+        } else if !self.editbox.target_row_unmapped {
+            self.flush_editbox_for_target(Some(sec));
+            self.editbox.target_row_unmapped = true;
+            self.editbox.invalidate_cache();
+        }
+    }
+
     /// Dispatches a canonical command ID (from menus, toolbar, context menu, palette, or hotkey).
     #[allow(clippy::too_many_lines)]
     pub fn execute_command(&mut self, cmd_id: &str) {
@@ -2551,6 +2809,10 @@ impl AppShell {
         if !command_keeps_colour_preview(cmd_id) {
             self.rollback_main_colour_preview();
         }
+        if self.is_filtered_empty() && Self::command_requires_visible_row(cmd_id) {
+            self.notify_filter_no_visible_rows();
+            return;
+        }
         if self.video.is_approximate()
             && (cmd_id.starts_with("time/snap/")
                 || cmd_id.starts_with("video/frame/")
@@ -2564,19 +2826,43 @@ impl AppShell {
                 self.pending_commands.push(cmd_id.to_owned());
             }
             "edit/undo" => {
+                self.flush_editbox_before_dialog();
                 if let Ok(Some(desc)) = self.doc.undo() {
+                    self.editbox.clear_pending_input_flags();
                     self.sync_grid_after_structural_edit();
                     self.sync_audio_selection_on_undo_redo();
-                    let fallback = format!("Undo: {desc}");
-                    self.set_status_localized("status-undo", &[("desc", &desc)], &fallback);
+                    if let Some(txt) = self
+                        .doc
+                        .active_line()
+                        .and_then(|r| self.doc.script().events_section()?.get_event(r))
+                        .map(ass_core::AssEvent::text)
+                    {
+                        self.editbox.refresh_original_snapshot(txt);
+                    }
+                    self.grid.scroll_to_active();
+                    let loc = localize_undo_description(&desc, &self.catalog).into_owned();
+                    let fallback = format!("Undo: {loc}");
+                    self.set_status_localized("status-undo", &[("desc", &loc)], &fallback);
                 }
             }
             "edit/redo" => {
+                self.flush_editbox_before_dialog();
                 if let Ok(Some(desc)) = self.doc.redo() {
+                    self.editbox.clear_pending_input_flags();
                     self.sync_grid_after_structural_edit();
                     self.sync_audio_selection_on_undo_redo();
-                    let fallback = format!("Redo: {desc}");
-                    self.set_status_localized("status-redo", &[("desc", &desc)], &fallback);
+                    if let Some(txt) = self
+                        .doc
+                        .active_line()
+                        .and_then(|r| self.doc.script().events_section()?.get_event(r))
+                        .map(ass_core::AssEvent::text)
+                    {
+                        self.editbox.refresh_original_snapshot(txt);
+                    }
+                    self.grid.scroll_to_active();
+                    let loc = localize_undo_description(&desc, &self.catalog).into_owned();
+                    let fallback = format!("Redo: {loc}");
+                    self.set_status_localized("status-redo", &[("desc", &loc)], &fallback);
                 }
             }
             "time/shift" => {
@@ -2652,6 +2938,7 @@ impl AppShell {
                 }
             }
             "tool/transform_framerate" => {
+                self.flush_editbox_before_dialog();
                 let video_fps = self.playback.as_ref().map(|pb| {
                     let tc = pb.timecodes();
                     if let Some((num, den)) = tc.cfr_rational() {
@@ -2685,6 +2972,8 @@ impl AppShell {
                 self.dialogs.open = Some(ActiveDialog::UpdateChecker);
             }
             "app/command_palette" => {
+                self.command_palette_query.clear();
+                self.command_palette_selected = 0;
                 self.palette_matches.clear();
                 self.palette_last_query.clear();
                 self.command_palette_open = true;
@@ -2901,21 +3190,66 @@ impl AppShell {
                 }
             }
             "edit/find" | "subtitle/find" => {
+                self.flush_editbox_before_dialog();
                 self.dialogs.find_status_msg = None;
                 self.dialogs.open = Some(ActiveDialog::Find);
             }
             "edit/find_replace" => {
+                self.flush_editbox_before_dialog();
                 self.dialogs.find_status_msg = None;
                 self.dialogs.open = Some(ActiveDialog::FindReplace);
             }
             "edit/find_next" | "subtitle/find/next" => {
+                self.flush_editbox_before_dialog();
                 self.dialogs.find_status_msg = None;
                 if self.dialogs.models.find_replace.query.is_empty() {
                     self.dialogs.open = Some(ActiveDialog::Find);
                 } else if self.hosted_by_app_core {
                     self.pending_commands.push("dialog/find/next".to_owned());
                 } else {
-                    self.dialogs.open = Some(ActiveDialog::Find);
+                    let model = self.dialogs.models.find_replace.clone();
+                    let sel_set: BTreeSet<usize> = if model.selected_only {
+                        self.doc.selection().iter().copied().collect()
+                    } else if let Some(vis) = self.grid.model.visible_slice() {
+                        vis.iter().copied().collect()
+                    } else {
+                        BTreeSet::new()
+                    };
+                    if let Ok(mut opts) = model.to_find_replace_options(&sel_set) {
+                        if !model.selected_only && self.grid.model.visible_slice().is_some() {
+                            opts.scope = ass_tools::SearchScope::Selected(&sel_set);
+                        }
+                        if let Ok(found) = ass_tools::find_next_matching_event(
+                            self.doc.script(),
+                            opts,
+                            self.doc.active_line(),
+                            self.dialogs.find_skip_comments,
+                        ) {
+                            if let Some(hit) = found {
+                                self.doc.set_selection(Some(hit), &[hit]);
+                                self.grid.model.set_selection(Some(hit), &[hit]);
+                                self.grid.scroll_to_active();
+                                self.editbox.invalidate_cache();
+                                let line_str = (hit + 1).to_string();
+                                let fallback = format!("Found match on line {line_str}");
+                                self.set_status_localized(
+                                    "dlg-find-found-line",
+                                    &[("line", &line_str)],
+                                    &fallback,
+                                );
+                            } else {
+                                self.set_status_localized(
+                                    "dlg-find-no-matches",
+                                    &[],
+                                    "No matches found.",
+                                );
+                            }
+                        } else {
+                            self.dialogs.open = Some(ActiveDialog::Find);
+                        }
+                    } else {
+                        self.dialogs.open = Some(ActiveDialog::Find);
+                    }
                 }
             }
             "tool/style_editor"
@@ -2939,6 +3273,7 @@ impl AppShell {
                 }
             }
             "tool/line/select" | "subtitle/select" => {
+                self.flush_editbox_before_dialog();
                 self.dialogs.open = Some(ActiveDialog::SelectLines);
             }
             "tool/resample" => {
@@ -2948,14 +3283,25 @@ impl AppShell {
                 self.dialogs.open = Some(ActiveDialog::Resample);
             }
             "tool/styling_assistant" | "tool/styling" => {
+                self.flush_editbox_before_dialog();
                 self.sync_styling_assistant_from_doc(true);
                 self.dialogs.open = Some(ActiveDialog::StylingAssistant);
             }
             "tool/translation_assistant" | "tool/translation" => {
+                self.flush_editbox_before_dialog();
+                if !self.can_open_translation_assistant() {
+                    self.set_status_localized(
+                        "status-translation-no-dialogue",
+                        &[],
+                        "Translation Assistant: no visible dialogue lines to translate.",
+                    );
+                    return;
+                }
                 self.sync_translation_assistant_from_doc(true);
                 self.dialogs.open = Some(ActiveDialog::TranslationAssistant);
             }
             "tool/styles_manager" | "subtitle/styles" => {
+                self.flush_editbox_before_dialog();
                 self.second_sub_ui.style_editor_targets_second = false;
                 self.dialogs.open = Some(ActiveDialog::StyleManager);
             }
@@ -2990,12 +3336,14 @@ impl AppShell {
                 self.push_pending_command_dedup("subtitle/save/as");
             }
             "edit/line/paste/over" => {
+                self.flush_editbox_before_dialog();
                 self.dialogs.open = Some(ActiveDialog::PasteOver);
                 if self.hosted_by_app_core {
                     self.pending_commands.push(cmd_id.to_owned());
                 }
             }
             "subtitle/sort/dialog" => {
+                self.flush_editbox_before_dialog();
                 let from_second = std::mem::take(&mut self.sort_from_second_menu);
                 self.sort_targets_second = from_second
                     || (self.second_sub_ui.open
@@ -3467,6 +3815,7 @@ impl AppShell {
                 }
             }
             "automation/kara_templater" | "automation/karaoke_templater" => {
+                self.flush_editbox_before_dialog();
                 let (tpl_cnt, code_cnt) =
                     dialogs_dispatch::count_karaoke_templates(self.doc.script());
                 self.dialogs.kara_template_count = tpl_cnt;
@@ -3474,6 +3823,7 @@ impl AppShell {
                 self.dialogs.open = Some(ActiveDialog::KaraokeTemplater);
             }
             "automation/kara_templater/apply" => {
+                self.flush_editbox_before_dialog();
                 self.pending_commands
                     .push("automation/kara_templater/apply".to_owned());
             }
@@ -3481,17 +3831,21 @@ impl AppShell {
             | "automation/clean_tags"
             | "automation/select_overlaps"
             | "automation/strip_tags" => {
+                self.flush_editbox_before_dialog();
                 self.run_automation_builtin_command(cmd_id);
             }
             "automation/fadeworks" => {
+                self.flush_editbox_before_dialog();
                 self.dialogs.fadeworks_fps = self.effective_video_fps();
                 self.dialogs.open = Some(ActiveDialog::FadeWorks);
             }
             "automation/blur_glow" => {
+                self.flush_editbox_before_dialog();
                 self.dialogs.video_loaded = self.playback.is_some();
                 self.dialogs.open = Some(ActiveDialog::BlurGlow);
             }
             "automation/motion_tracker" | "video/tracker" => {
+                self.flush_editbox_before_dialog();
                 self.dialogs.video_loaded = self.playback.is_some();
                 self.dialogs.motion_tracker.total_frames = self.loaded_video_frames;
                 let cur = self
@@ -3518,9 +3872,11 @@ impl AppShell {
                 self.dialogs.open = Some(ActiveDialog::MotionTracker);
             }
             "automation/clip_shape" => {
+                self.flush_editbox_before_dialog();
                 self.dialogs.open = Some(ActiveDialog::ClipShape);
             }
             "automation/svg_import" => {
+                self.flush_editbox_before_dialog();
                 self.dialogs.open = Some(ActiveDialog::SvgImport);
             }
             "app/display/full" => self.layout_state.mode = ViewMode::Full,
@@ -3928,7 +4284,7 @@ impl AppShell {
             });
         }
         let handle_hotkeys = !modal_open_now && !egui::Popup::is_any_open(ui.ctx());
-        let mut pressed = [(egui::Modifiers::NONE, Key::Space); 8];
+        let mut pressed = [(egui::Modifiers::NONE, Key::Space, None::<Key>); 8];
         let mut n_pressed = 0usize;
         let mut saw_copy = false;
         let mut saw_cut = false;
@@ -3951,11 +4307,12 @@ impl AppShell {
                 match ev {
                     egui::Event::Key {
                         key,
+                        physical_key,
                         pressed: true,
                         modifiers,
                         ..
                     } if n_pressed < pressed.len() => {
-                        pressed[n_pressed] = (*modifiers, *key);
+                        pressed[n_pressed] = (*modifiers, *key, *physical_key);
                         n_pressed += 1;
                     }
                     egui::Event::Copy => saw_copy = true,
@@ -4014,10 +4371,7 @@ impl AppShell {
                     .hotkeys_dialog
                     .capture_chord(drained[0], self.catalog.locale());
             } else if handle_hotkeys && self.settings.audio.medusa_hotkeys {
-                let text_focus = TextInputFocus::from_flags(
-                    ui.ctx().egui_wants_keyboard_input(),
-                    self.editbox.text_has_focus,
-                );
+                let text_focus = self.detect_text_input_focus(ui.ctx());
                 let audio_ok = audio_provider.is_some() && self.layout_state.mode.shows_audio();
                 let video_ok = self.layout_state.mode.shows_video()
                     || self.layout_state.detached_video.detached;
@@ -4224,7 +4578,12 @@ impl AppShell {
                                     if target_second && let Some(sec) = second_sub.as_deref() {
                                         (sec.doc.undo_description(), sec.doc.redo_description())
                                     } else {
-                                        (self.doc.undo_description(), self.doc.redo_description())
+                                        (
+                                            self.cross_doc_undo_desc
+                                                .or_else(|| self.doc.undo_description()),
+                                            self.cross_doc_redo_desc
+                                                .or_else(|| self.doc.redo_description()),
+                                        )
                                     };
                                 self.toolbar_strip.show(
                                     ui,
@@ -4408,7 +4767,26 @@ impl AppShell {
                         computed
                     }
                 };
-                let (need_w, need_h) = self.editbox.min_panel_size();
+                let (need_w, base_need_h) = self.editbox.min_panel_size();
+                if second_sub.is_none() {
+                    self.last_second_sub_panel_h = 0.0;
+                }
+                let sec_panel_h = if second_sub.is_some() {
+                    if self.last_second_sub_panel_h > 0.5 {
+                        self.last_second_sub_panel_h
+                    } else {
+                        60.0
+                    }
+                } else {
+                    0.0
+                };
+                let need_h = if base_need_h > 0.5 {
+                    base_need_h + sec_panel_h
+                } else if sec_panel_h > 0.5 {
+                    164.0 + sec_panel_h
+                } else {
+                    0.0
+                };
                 let comp = grow_edit_box(
                     comp,
                     need_w,
@@ -4661,10 +5039,6 @@ impl AppShell {
                         child.disable();
                         child.set_opacity(ui.opacity());
                     }
-                    let edit_tc = self
-                        .loaded_timecodes
-                        .as_ref()
-                        .or_else(|| self.playback.as_ref().map(PlaybackController::timecodes));
                     if let Some(ref sec) = second_sub {
                         let main_doc_id = self.doc.instance_id();
                         if self.last_second_sub_main_doc_id != Some(main_doc_id) {
@@ -4681,6 +5055,11 @@ impl AppShell {
                             &pal,
                             &self.catalog,
                         );
+                        let measured_sec_h = (child.cursor().top() - er.top()).max(0.0);
+                        if (measured_sec_h - self.last_second_sub_panel_h).abs() > 0.5 {
+                            self.last_second_sub_panel_h = measured_sec_h;
+                            child.ctx().request_repaint();
+                        }
                         if panel_act != SecondSubPanelAction::None {
                             self.second_sub_ui.pending_panel_action = panel_act;
                         }
@@ -4689,6 +5068,13 @@ impl AppShell {
                         sec.mode == second_sub::SecondSubMode::Editable
                             && sec.edit_target == second_sub::EditTarget::Second
                     });
+                    if !edit_second {
+                        self.editbox.target_row_unmapped = false;
+                    }
+                    let edit_tc = self
+                        .loaded_timecodes
+                        .as_ref()
+                        .or_else(|| self.playback.as_ref().map(PlaybackController::timecodes));
                     self.editbox.set_target_doc_slot(u8::from(edit_second));
                     if edit_second {
                         self.editbox.use_visible_row_hint = false;
@@ -4701,6 +5087,7 @@ impl AppShell {
                             .and_then(|r| self.grid.model.next_visible_row(r));
                     }
                     self.editbox.bar_row_height = self.grid.row_height.max(24.0);
+                    let prev_eb_min = self.editbox.min_panel_size();
                     if edit_second {
                         let prev_active_sec = second_sub.as_ref().and_then(|s| s.doc.active_line());
                         if let Some(ref mut sec) = second_sub
@@ -4755,12 +5142,64 @@ impl AppShell {
                                         e_ms,
                                         edited_end_only,
                                     );
-                                    child.ctx().request_repaint();
+                                }
+                            }
+                            child.ctx().request_repaint();
+                        }
+                        self.editbox.commit_advance_requested = false;
+                        if self.editbox.commit_create_next_requested {
+                            self.editbox.commit_create_next_requested = false;
+                            if let Some(ref mut sec) = second_sub {
+                                let _ = sec.doc.flush_amend();
+                                let count = sec
+                                    .doc
+                                    .script()
+                                    .events_section()
+                                    .map_or(0, ass_core::EventsSection::event_count);
+                                let active = sec.doc.active_line().unwrap_or(0);
+                                let inserted = if count == 0 {
+                                    let ev = edit_ops::build_inserted_event(
+                                        sec.doc.script(),
+                                        0,
+                                        true,
+                                        self.settings.timing.default_duration_ms,
+                                    );
+                                    edit_ops::insert_before(sec.doc.script(), 0, ev)
+                                        .map(|cmd| (0usize, cmd))
+                                } else {
+                                    let target_idx = active.min(count - 1);
+                                    let ev = edit_ops::build_inserted_event(
+                                        sec.doc.script(),
+                                        target_idx,
+                                        true,
+                                        self.settings.timing.default_duration_ms,
+                                    );
+                                    edit_ops::insert_after(sec.doc.script(), target_idx, ev)
+                                        .map(|cmd| (target_idx + 1, cmd))
+                                };
+                                match inserted {
+                                    Ok((new_idx, cmd)) => {
+                                        if let Err(err) = sec.commit_edit(
+                                            cmd,
+                                            document::CommitType::ORDER,
+                                            "insert after",
+                                        ) {
+                                            self.record_dialog_error(err.to_string());
+                                        } else {
+                                            sec.sync_index();
+                                            sec.doc.set_selection(Some(new_idx), &[new_idx]);
+                                            self.file_menu.second_sub_dirty =
+                                                sec.has_unsaved_changes();
+                                            self.editbox.target_row_unmapped = false;
+                                            self.editbox.invalidate_cache();
+                                            self.editbox.request_focus = true;
+                                            child.ctx().request_repaint();
+                                        }
+                                    }
+                                    Err(err) => self.record_dialog_error(err.to_string()),
                                 }
                             }
                         }
-                        self.editbox.commit_advance_requested = false;
-                        self.editbox.commit_create_next_requested = false;
                     } else {
                         let prev_active_main = self.doc.active_line();
                         let color_dlg_row = self.editbox.open_color_dialog_line_for(&self.doc, 0);
@@ -4905,6 +5344,12 @@ impl AppShell {
                             child.ctx().request_repaint();
                         }
                     }
+                    let next_eb_min = self.editbox.min_panel_size();
+                    if (next_eb_min.0 - prev_eb_min.0).abs() > 0.5
+                        || (next_eb_min.1 - prev_eb_min.1).abs() > 0.5
+                    {
+                        child.ctx().request_repaint();
+                    }
                     if self.editbox.request_paste {
                         self.editbox.request_paste = false;
                         self.pending_commands
@@ -4912,6 +5357,7 @@ impl AppShell {
                     }
                     if self.editbox.edit_style_requested {
                         self.editbox.edit_style_requested = false;
+                        self.flush_editbox_for_target(second_sub.as_deref_mut());
                         let target_name = self.editbox.style_buf.clone();
                         let targets_sec = edit_second && second_sub.is_some();
                         self.second_sub_ui.style_editor_targets_second = targets_sec;
@@ -4954,6 +5400,45 @@ impl AppShell {
                         Some(self.file_menu.ensure_menu_icon_atlas(&child, pal_rev, &pal));
                     self.grid.has_video = self.has_loaded_video() || self.playback.is_some();
                     self.grid.has_audio = self.has_loaded_audio();
+                    self.grid.has_clipboard = Some(self.clipboard_preview_lines > 0);
+                    let sc_key = (self.catalog.locale(), self.commands.custom_bindings_hash());
+                    if self.grid_ctx_shortcuts_key != Some(sc_key) {
+                        self.grid_ctx_shortcuts_key = Some(sc_key);
+                        let is_vi = sc_key.0 == Locale::Vi;
+                        let s = &mut self.grid.ctx_shortcuts;
+                        s.duplicate = self
+                            .commands
+                            .primary_shortcut_label("edit/line/duplicate", is_vi)
+                            .unwrap_or_default();
+                        s.split_before = self
+                            .commands
+                            .primary_shortcut_label("edit/line/split/before", is_vi)
+                            .unwrap_or_default();
+                        s.split_after = self
+                            .commands
+                            .primary_shortcut_label("edit/line/split/after", is_vi)
+                            .unwrap_or_default();
+                        s.cut = self
+                            .commands
+                            .primary_shortcut_label("edit/line/cut", is_vi)
+                            .unwrap_or_default();
+                        s.copy = self
+                            .commands
+                            .primary_shortcut_label("edit/line/copy", is_vi)
+                            .unwrap_or_default();
+                        s.paste = self
+                            .commands
+                            .primary_shortcut_label("edit/line/paste", is_vi)
+                            .unwrap_or_default();
+                        s.paste_over = self
+                            .commands
+                            .primary_shortcut_label("edit/line/paste/over", is_vi)
+                            .unwrap_or_default();
+                        s.delete = self
+                            .commands
+                            .primary_shortcut_label("edit/line/delete", is_vi)
+                            .unwrap_or_default();
+                    }
                     self.grid.is_second_sub = second_sub.as_deref().is_some_and(|sec| {
                         sec.mode == second_sub::SecondSubMode::Editable
                             && sec.edit_target == second_sub::EditTarget::Second
@@ -5009,6 +5494,9 @@ impl AppShell {
                                         self.sync_diverged_grid_selection_to_doc();
                                     }
                                 }
+                                if let Some(ref mut sec) = second_sub {
+                                    self.sync_second_sub_edit_target_for_main(sec);
+                                }
                             }
                             GridAction::Command(cmd) => self.execute_command(cmd),
                             GridAction::InsertAfterSmart => {
@@ -5058,6 +5546,18 @@ impl AppShell {
                         self.settings.interface.show_col_margins = self.grid.model.columns.margin_l
                             || self.grid.model.columns.margin_r
                             || self.grid.model.columns.margin_v;
+                        self.settings.set_unknown_bool(
+                            "grid_show_col_margin_l",
+                            self.grid.model.columns.margin_l,
+                        );
+                        self.settings.set_unknown_bool(
+                            "grid_show_col_margin_r",
+                            self.grid.model.columns.margin_r,
+                        );
+                        self.settings.set_unknown_bool(
+                            "grid_show_col_margin_v",
+                            self.grid.model.columns.margin_v,
+                        );
                         self.settings
                             .set_unknown_bool("grid_show_col_style", self.grid.model.columns.style);
                         self.settings.set_unknown_bool(
@@ -5295,7 +5795,7 @@ impl AppShell {
                 let mut reattach = false;
                 let mut new_rect: Option<(f32, f32, f32, f32)> = None;
                 let mut scrub_committed = false;
-                let mut vp_pressed = [(egui::Modifiers::NONE, Key::Space); 8];
+                let mut vp_pressed = [(egui::Modifiers::NONE, Key::Space, None::<Key>); 8];
                 let mut vp_n_pressed = 0usize;
                 let mut vp_saw_copy = false;
                 let mut vp_saw_cut = false;
@@ -5351,11 +5851,13 @@ impl AppShell {
                                     match ev {
                                         egui::Event::Key {
                                             key,
+                                            physical_key,
                                             pressed: true,
                                             modifiers,
                                             ..
                                         } if vp_n_pressed < vp_pressed.len() => {
-                                            vp_pressed[vp_n_pressed] = (*modifiers, *key);
+                                            vp_pressed[vp_n_pressed] =
+                                                (*modifiers, *key, *physical_key);
                                             vp_n_pressed += 1;
                                             vp_focused_video = true;
                                         }
@@ -6035,6 +6537,7 @@ impl AppShell {
                             false
                         };
                         if committed {
+                            self.style_editor.confirm_commit_succeeded(&updated_name);
                             self.style_editor.error_message = None;
                             self.pending_error = None;
                             self.editbox.invalidate_cache();
@@ -6328,8 +6831,20 @@ impl AppShell {
                     let prev_pass: Option<u64> = ui.ctx().data(|d| d.get_temp(pass_id));
                     let just_opened = prev_pass.is_none_or(|p| cur_pass.saturating_sub(p) > 1);
                     ui.ctx().data_mut(|d| d.insert_temp(pass_id, cur_pass));
+
+                    // Consume Up/Down/Enter BEFORE TextEdit so keyboard selection & Enter confirm
+                    // work directly from the search box (`#16`).
+                    let (nav_up, nav_down, nav_enter) = ui.input_mut(|i| {
+                        (
+                            i.consume_key(egui::Modifiers::NONE, Key::ArrowUp),
+                            i.consume_key(egui::Modifiers::NONE, Key::ArrowDown),
+                            i.consume_key(egui::Modifiers::NONE, Key::Enter),
+                        )
+                    });
+
                     let search_resp = ui.add(
                         egui::TextEdit::singleline(&mut self.command_palette_query)
+                            .desired_width(ui.available_width())
                             .hint_text(&search_hint),
                     );
                     if just_opened {
@@ -6365,33 +6880,156 @@ impl AppShell {
                             }
                         }
                         self.palette_last_query = q_lower;
+                        self.command_palette_selected = 0;
                     }
-                    let row_h = ui.spacing().interact_size.y.max(20.0);
                     let total_rows = self.palette_matches.len();
+                    let mut scrolled_nav = false;
+                    if total_rows == 0 {
+                        self.command_palette_selected = 0;
+                    } else {
+                        if self.command_palette_selected >= total_rows {
+                            self.command_palette_selected = total_rows - 1;
+                        }
+                        if nav_down {
+                            self.command_palette_selected =
+                                (self.command_palette_selected + 1).min(total_rows - 1);
+                            scrolled_nav = true;
+                        } else if nav_up {
+                            self.command_palette_selected =
+                                self.command_palette_selected.saturating_sub(1);
+                            scrolled_nav = true;
+                        } else if nav_enter
+                            && let Some(&cmd_idx) =
+                                self.palette_matches.get(self.command_palette_selected)
+                        {
+                            chosen = Some(commands::COMMANDS[cmd_idx].id);
+                        }
+                    }
+
+                    ui.add_space(4.0);
+                    let row_h = ui.spacing().interact_size.y.max(24.0);
+                    let selected_row = self.command_palette_selected;
                     let matches_ref = &self.palette_matches;
+                    let mut hovered_row: Option<usize> = None;
+                    let sel_bg = ui.visuals().selection.bg_fill;
+                    let hover_bg = ui.visuals().widgets.hovered.weak_bg_fill;
+                    let primary_col = ui.visuals().text_color();
+                    let secondary_col = ui.visuals().weak_text_color();
+                    let body_font = egui::TextStyle::Body.resolve(ui.style());
+                    let mono_font = egui::FontId::monospace((body_font.size - 1.5).max(10.0));
                     egui::ScrollArea::vertical()
                         .id_salt("hlouis_cmd_palette_scroll")
                         .max_height(300.0)
                         .show_rows(ui, row_h, total_rows, |ui, range| {
-                            for &cmd_idx in &matches_ref[range] {
+                            for (row_idx, &cmd_idx) in matches_ref[range.clone()].iter().enumerate()
+                            {
+                                let abs_idx = range.start + row_idx;
                                 let cmd = &commands::COMMANDS[cmd_idx];
                                 let lbl = label_for(cmd);
-                                ui.allocate_ui_with_layout(
+                                let is_sel = abs_idx == selected_row;
+                                let (rect, resp) = ui.allocate_exact_size(
                                     Vec2::new(ui.available_width(), row_h),
-                                    egui::Layout::left_to_right(egui::Align::Center),
-                                    |ui| {
-                                        let resp = if lbl == cmd.id {
-                                            ui.button(cmd.id)
-                                        } else {
-                                            ui.button(format!("{lbl}  ({})", cmd.id))
-                                        };
-                                        if resp.clicked() {
-                                            chosen = Some(cmd.id);
-                                        }
-                                    },
+                                    Sense::click(),
                                 );
+                                if is_sel && scrolled_nav {
+                                    resp.scroll_to_me(Some(egui::Align::Center));
+                                }
+                                if resp.hovered() {
+                                    hovered_row = Some(abs_idx);
+                                }
+                                let a11y_label = if lbl == cmd.id {
+                                    cmd.id.to_owned()
+                                } else {
+                                    format!("{lbl}  ({})", cmd.id)
+                                };
+                                resp.widget_info(|| {
+                                    egui::WidgetInfo::labeled(
+                                        egui::Role::Button,
+                                        true,
+                                        a11y_label.clone(),
+                                    )
+                                });
+                                if ui.is_rect_visible(rect) {
+                                    let painter = ui.painter();
+                                    if is_sel {
+                                        painter.rect_filled(
+                                            rect,
+                                            egui::CornerRadius::same(3),
+                                            egui::Color32::from_rgba_unmultiplied(
+                                                sel_bg.r(),
+                                                sel_bg.g(),
+                                                sel_bg.b(),
+                                                72,
+                                            ),
+                                        );
+                                    } else if resp.hovered() {
+                                        painter.rect_filled(
+                                            rect,
+                                            egui::CornerRadius::same(3),
+                                            hover_bg,
+                                        );
+                                    }
+                                    let text_y = rect.center().y;
+                                    if lbl == cmd.id {
+                                        let id_galley = painter.layout_no_wrap(
+                                            cmd.id.to_owned(),
+                                            body_font.clone(),
+                                            primary_col,
+                                        );
+                                        painter.galley(
+                                            Pos2::new(
+                                                rect.left() + 8.0,
+                                                text_y - id_galley.size().y * 0.5,
+                                            ),
+                                            id_galley,
+                                            primary_col,
+                                        );
+                                    } else {
+                                        let id_galley = painter.layout_no_wrap(
+                                            cmd.id.to_owned(),
+                                            mono_font.clone(),
+                                            secondary_col,
+                                        );
+                                        let id_w = id_galley.size().x;
+                                        let id_x = (rect.right() - 8.0 - id_w)
+                                            .max(rect.left() + rect.width() * 0.45);
+                                        let max_lbl_w = (id_x - rect.left() - 16.0).max(40.0);
+                                        let lbl_galley = ui.fonts_mut(|f| {
+                                            let mut job = egui::text::LayoutJob::single_section(
+                                                lbl.to_owned(),
+                                                egui::TextFormat::simple(
+                                                    body_font.clone(),
+                                                    primary_col,
+                                                ),
+                                            );
+                                            job.wrap.max_width = max_lbl_w;
+                                            job.wrap.max_rows = 1;
+                                            job.wrap.break_anywhere = true;
+                                            f.layout_job(job)
+                                        });
+                                        painter.galley(
+                                            Pos2::new(
+                                                rect.left() + 8.0,
+                                                text_y - lbl_galley.size().y * 0.5,
+                                            ),
+                                            lbl_galley,
+                                            primary_col,
+                                        );
+                                        painter.galley(
+                                            Pos2::new(id_x, text_y - id_galley.size().y * 0.5),
+                                            id_galley,
+                                            secondary_col,
+                                        );
+                                    }
+                                }
+                                if resp.clicked() {
+                                    chosen = Some(cmd.id);
+                                }
                             }
                         });
+                    if let Some(h_idx) = hovered_row {
+                        self.command_palette_selected = h_idx;
+                    }
                     if ui_theme::dialog_footer_buttons(ui, [(&close_btn_lbl, true, true)])[0] {
                         palette_open = false;
                     }
@@ -6696,7 +7334,8 @@ impl AppShell {
         }
     }
 
-    /// Synchronizes Styling Assistant fields from the active document line and script styles.
+    /// Synchronizes Styling Assistant fields from the active document line and script styles
+    /// (filter-scoped when a Quick Filter mask is active, `[H3]`).
     pub fn sync_styling_assistant_from_doc(&mut self, request_focus: bool) {
         let styles: Vec<String> = self
             .doc
@@ -6704,26 +7343,40 @@ impl AppShell {
             .styles()
             .map(|st| st.name().to_owned())
             .collect();
-        let total = self
-            .doc
-            .script()
-            .events_section()
-            .map_or(0, ass_core::EventsSection::event_count);
-        let active = self.doc.active_line().unwrap_or(0);
+        let vis = self.grid.model.visible_slice();
+        let (active_row, display_idx, total) = if let Some(v) = vis {
+            let act = self
+                .doc
+                .active_line()
+                .filter(|r| v.binary_search(r).is_ok())
+                .or_else(|| v.first().copied());
+            let disp = act.and_then(|r| v.binary_search(&r).ok()).unwrap_or(0);
+            (act, disp, v.len())
+        } else {
+            let count = self
+                .doc
+                .script()
+                .events_section()
+                .map_or(0, ass_core::EventsSection::event_count);
+            let act = self.doc.active_line().or_else(|| (count > 0).then_some(0));
+            (act, act.unwrap_or(0), count)
+        };
         let sa = &mut self.dialogs.styling_assistant;
         sa.available_styles = if styles.is_empty() {
             vec!["Default".to_owned()]
         } else {
             styles
         };
+        sa.error_message = None;
         sa.total_lines = total;
-        if let Some(ev) = self
-            .doc
-            .script()
-            .events_section()
-            .and_then(|s| s.get_event(active))
+        if let Some(row) = active_row
+            && let Some(ev) = self
+                .doc
+                .script()
+                .events_section()
+                .and_then(|s| s.get_event(row))
         {
-            sa.line_index = active;
+            sa.line_index = display_idx;
             sa.current_line_text = ev.text().to_owned();
             sa.current_style = ev.style().to_owned();
             sa.set_style_buf = ev.style().to_owned();
@@ -6736,36 +7389,59 @@ impl AppShell {
         sa.request_focus = request_focus;
     }
 
-    /// Synchronizes Translation Assistant fields from the active document line.
+    /// Synchronizes Translation Assistant fields from the active document line
+    /// (filter-scoped when a Quick Filter mask is active, `[H3]`).
     pub fn sync_translation_assistant_from_doc(&mut self, request_focus: bool) {
-        let total = self
-            .doc
-            .script()
-            .events_section()
-            .map_or(0, ass_core::EventsSection::event_count);
-        let active = self.doc.active_line().unwrap_or(0);
+        let vis = self.grid.model.visible_slice();
+        let (active_row, display_idx, total) = if let Some(v) = vis {
+            let act = self
+                .doc
+                .active_line()
+                .filter(|r| v.binary_search(r).is_ok())
+                .or_else(|| v.first().copied());
+            let disp = act.and_then(|r| v.binary_search(&r).ok()).unwrap_or(0);
+            (act, disp, v.len())
+        } else {
+            let count = self
+                .doc
+                .script()
+                .events_section()
+                .map_or(0, ass_core::EventsSection::event_count);
+            let act = self.doc.active_line().or_else(|| (count > 0).then_some(0));
+            (act, act.unwrap_or(0), count)
+        };
         let ta = &mut self.dialogs.translation_assistant;
         ta.skip_whitespace = self.settings.interface.skip_whitespace_translation;
-        if let Some(ev) = self
-            .doc
-            .script()
-            .events_section()
-            .and_then(|s| s.get_event(active))
+        if let Some(row) = active_row
+            && let Some(ev) = self
+                .doc
+                .script()
+                .events_section()
+                .and_then(|s| s.get_event(row))
         {
-            ta.load_line_text(active, total, ev.text());
+            ta.load_line_text(display_idx, total, ev.text());
         } else {
             ta.load_line_text(0, total, "");
         }
         ta.request_focus = request_focus;
     }
 
-    /// Returns `true` when `Translation Assistant...` can operate on the active line
-    /// (must be a `Dialogue` line with non-empty visible text outside override `{...}` blocks).
+    /// Returns `true` when `Translation Assistant...` can operate on the active visible line
+    /// (must be visible under any active Quick Filter and a `Dialogue` line with non-empty visible
+    /// text outside override `{...}` blocks).
     #[must_use]
     pub fn can_open_translation_assistant(&self) -> bool {
+        if self.is_filtered_empty() {
+            return false;
+        }
         let Some(active) = self.doc.active_line() else {
             return false;
         };
+        if let Some(vis) = self.grid.model.visible_slice()
+            && vis.binary_search(&active).is_err()
+        {
+            return false;
+        }
         let Some(ev) = self
             .doc
             .script()
@@ -6967,7 +7643,6 @@ fn is_app_core_owned_command(cmd_id: &str) -> bool {
             | "dialog/select_lines/apply_and_close"
             | "dialog/shift_times/apply"
             | "dialog/sort/apply"
-            | "dialog/style_editor/apply"
             | "dialog/styling/apply"
             | "dialog/styling/next"
             | "dialog/styling/play_audio"
@@ -7010,6 +7685,7 @@ fn is_app_core_owned_command(cmd_id: &str) -> bool {
             | "edit/line/split/video"
             | "edit/redo"
             | "edit/revert"
+            | "edit/revert_confirmed"
             | "edit/undo"
             | "file/fonts_collector/browse"
             | "file/fonts_collector/cancel"
@@ -7135,22 +7811,53 @@ fn is_app_core_owned_command(cmd_id: &str) -> bool {
 }
 
 impl AppShell {
-    /// Flushes uncommitted `EditBox` text amendments and main Frame/Time timing edits before opening
-    /// a modal dialog or triggering a file save (`H06-04` / `H10A-13`).
-    pub(crate) fn flush_editbox_before_dialog(&mut self) {
+    /// Flushes uncommitted `EditBox` text amendments and Frame/Time timing edits for the active
+    /// target (`Main` and optionally `Second` when in Mode B) before opening dialogs, saving,
+    /// sorting, or running undo/redo (`[C4]` / `[H2]` / `#7`).
+    pub fn flush_editbox_for_target(
+        &mut self,
+        second: Option<&mut second_sub::SecondSubController>,
+    ) {
         if let Err(err) = self.doc.flush_amend() {
             self.record_dialog_error(err.to_string());
         }
         if self.editbox.has_pending_time_edit() && self.editbox.target_doc_slot == 0 {
-            let tc = self
-                .loaded_timecodes
-                .as_ref()
-                .or_else(|| self.playback.as_ref().map(PlaybackController::timecodes));
-            if self.editbox.commit_pending_time_field(&mut self.doc, tc) {
+            let committed = {
+                let tc = self
+                    .loaded_timecodes
+                    .as_ref()
+                    .or_else(|| self.playback.as_ref().map(PlaybackController::timecodes));
+                self.editbox.commit_pending_time_field(&mut self.doc, tc)
+            };
+            if committed {
                 self.sync_after_editbox_timing_change();
                 self.grid.sync_times_from_script(self.doc.script());
             }
         }
+        if let Some(sec) = second {
+            if let Err(err) = sec.doc.flush_amend() {
+                self.record_dialog_error(err.to_string());
+            }
+            if self.editbox.has_pending_time_edit() && self.editbox.target_doc_slot == 1 {
+                let committed = {
+                    let tc = self
+                        .loaded_timecodes
+                        .as_ref()
+                        .or_else(|| self.playback.as_ref().map(PlaybackController::timecodes));
+                    self.editbox.commit_pending_time_field(&mut sec.doc, tc)
+                };
+                if committed {
+                    sec.sync_index();
+                    self.file_menu.second_sub_dirty = sec.has_unsaved_changes();
+                }
+            }
+        }
+    }
+
+    /// Flushes uncommitted `EditBox` text amendments and main Frame/Time timing edits before opening
+    /// a modal dialog or triggering a file save (`H06-04` / `H10A-13`).
+    pub(crate) fn flush_editbox_before_dialog(&mut self) {
+        self.flush_editbox_for_target(None);
     }
 
     /// Commits any dirty manual karaoke syllable split into [`Self::doc`] before Export reads it.
@@ -7779,19 +8486,9 @@ pub fn build_adjust_length_cmd(
 enum TextInputFocus {
     None,
     EditBox,
+    EditBoxField,
+    QuickFilter,
     OtherText,
-}
-
-impl TextInputFocus {
-    const fn from_flags(in_text: bool, in_editbox: bool) -> Self {
-        if !in_text {
-            Self::None
-        } else if in_editbox {
-            Self::EditBox
-        } else {
-            Self::OtherText
-        }
-    }
 }
 
 const fn str_fnv_hash(s: &str) -> u64 {

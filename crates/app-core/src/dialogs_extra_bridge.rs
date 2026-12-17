@@ -5,7 +5,7 @@
 use crate::{AppError, EditorApp};
 use ass_core::{EditCommand, ScriptFile, parse_ass};
 use document::{CommitType, DiskStamp, DocumentController};
-use edit_ops::{PasteOverMask, paste_over};
+use edit_ops::PasteOverMask;
 use script_props::{ScriptProperties, YCbCrMatrix, YCbCrMismatchDecision, check_ycbcr_mismatch};
 use std::collections::BTreeSet;
 use std::fs;
@@ -1011,10 +1011,25 @@ pub fn commit_type_for_paste_over_mask(mask: PasteOverMask) -> CommitType {
 
 /// Applies a [`PasteOverMask`] from `app.clipboard` over the active selection.
 pub fn apply_paste_over(app: &mut EditorApp, mask: PasteOverMask) -> Result<(), AppError> {
+    if app.shell.is_filtered_empty() {
+        app.shell.notify_filter_no_visible_rows();
+        return Ok(());
+    }
+    app.commit_pending_editbox_time_if_needed();
+    let _ = app.shell.doc.flush_amend();
+    if let Some(ref mut sec) = app.second_sub {
+        let _ = sec.doc.flush_amend();
+    }
     app.refresh_clipboard_from_host();
     let sel: Vec<usize> = app.shell.doc.selection().to_vec();
-    let cmd = paste_over(app.shell.doc.script(), &sel, &app.clipboard, mask)
-        .map_err(|e| AppError::Edit(e.to_string()))?;
+    let cmd = edit_ops::paste_over_filtered(
+        app.shell.doc.script(),
+        &sel,
+        &app.clipboard,
+        mask,
+        app.shell.grid.model.visible_slice(),
+    )
+    .map_err(|e| AppError::Edit(e.to_string()))?;
     if matches!(&cmd, EditCommand::Batch(v) if v.is_empty()) {
         return Ok(());
     }

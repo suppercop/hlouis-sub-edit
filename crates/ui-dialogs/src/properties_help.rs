@@ -9,7 +9,7 @@ use dialogs_model::{
 };
 use egui::{RichText, ScrollArea, Ui};
 use i18n_catalog::Catalog;
-use script_props::ScriptProperties;
+use script_props::{Collisions, ScriptProperties};
 use theme::Palette;
 use ui_theme::rgba;
 
@@ -55,6 +55,7 @@ pub struct PropertiesExtraState {
     pub update_details: String,
     pub layout_res_x: u32,
     pub layout_res_y: u32,
+    pub collisions: Option<Collisions>,
     pub video_loaded: bool,
     pub video_width: u32,
     pub video_height: u32,
@@ -83,6 +84,7 @@ impl PropertiesExtraState {
         self.update_details = sp.update_details;
         self.layout_res_x = sp.layout_res_x.unwrap_or(0);
         self.layout_res_y = sp.layout_res_y.unwrap_or(0);
+        self.collisions = sp.collisions;
     }
 
     /// Combines `props` and `self` into a validated [`ScriptProperties`].
@@ -103,6 +105,7 @@ impl PropertiesExtraState {
         sp.update_details.clone_from(&self.update_details);
         sp.layout_res_x = Some(self.layout_res_x);
         sp.layout_res_y = Some(self.layout_res_y);
+        sp.collisions = self.collisions;
         Ok(sp)
     }
 
@@ -461,11 +464,12 @@ pub fn show_properties_dialog(
                                     }
                                     let prefix = catalog
                                         .get("dlg-props-warn-prefix")
-                                        .unwrap_or("Warning: ");
+                                        .unwrap_or("Warning:")
+                                        .trim_end();
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(format!(
-                                                "{prefix}{}",
+                                                "{prefix} {}",
                                                 parts.join("; ")
                                             ))
                                             .color(rgba(palette.warning))
@@ -516,6 +520,37 @@ pub fn show_properties_dialog(
                             })
                             .response
                             .labelled_by(wrap_lbl.id);
+                        clip_offscreen_scroll_a11y(ui, &combo_resp);
+                    });
+                    ui.add_space(3.0);
+                    ui.horizontal(|ui| {
+                        let coll_lbl = ui.label(
+                            catalog.get("dlg-props-collisions").unwrap_or("Collisions:"),
+                        );
+                        let effective = extra.collisions.unwrap_or(Collisions::Normal);
+                        let norm_lbl = catalog
+                            .get("dlg-props-collisions-normal")
+                            .unwrap_or("Normal");
+                        let rev_lbl = catalog
+                            .get("dlg-props-collisions-reverse")
+                            .unwrap_or("Reverse");
+                        let selected_text = match effective {
+                            Collisions::Normal => norm_lbl,
+                            Collisions::Reverse => rev_lbl,
+                        };
+                        let mut picked = effective;
+                        let combo_resp = egui::ComboBox::from_id_salt("props_collisions")
+                            .selected_text(selected_text)
+                            .width((ui.available_width() - 96.0).clamp(180.0, 320.0))
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut picked, Collisions::Normal, norm_lbl);
+                                ui.selectable_value(&mut picked, Collisions::Reverse, rev_lbl);
+                            })
+                            .response
+                            .labelled_by(coll_lbl.id);
+                        if picked != effective {
+                            extra.collisions = Some(picked);
+                        }
                         clip_offscreen_scroll_a11y(ui, &combo_resp);
                     });
                     ui.add_space(3.0);

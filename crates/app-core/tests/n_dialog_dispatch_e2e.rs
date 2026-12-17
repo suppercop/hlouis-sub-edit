@@ -241,7 +241,7 @@ fn find_next_replace_one_and_replace_all_work_through_ui_and_undo() {
     }
 
     // 2. Replace on row 1 should mutate only row 1.
-    click_dialog_button(&app, "Replace next");
+    click_dialog_button(&app, "Replace Next");
     {
         let a = app.borrow();
         assert!(

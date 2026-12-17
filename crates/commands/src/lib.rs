@@ -2552,7 +2552,7 @@ mod tests {
         );
         assert_eq!(
             ftl_get("cmd-sub-insert-after-smart", true),
-            Some("Chèn dòng (Smart timing)")
+            Some("Chèn dòng (canh giờ thông minh)")
         );
 
         // Stock Aegisub fixture has only the intentional W18-UI-13 `Ctrl+D` difference on
@@ -2785,5 +2785,53 @@ mod w19_n24_tests {
             "bind in Always must record cross-context conflict with SubtitleGrid Ctrl+D: {:?}",
             reg.conflicts()
         );
+    }
+
+    #[test]
+    fn w24_host_commands_revert_and_vi_glossary() {
+        let en = include_str!("../locales/en.ftl");
+        let vi = include_str!("../locales/vi.ftl");
+
+        // #10: cmd-edit-revert descriptions must describe whole-file reload, not active-line revert
+        let en_help = ftl_get("cmd-edit-revert-help", false).expect("en revert help");
+        assert!(
+            !en_help.to_ascii_lowercase().contains("active line"),
+            "EN cmd-edit-revert-help should describe file reload: {en_help}"
+        );
+        let vi_name = ftl_get("cmd-edit-revert", true).expect("vi revert name");
+        let vi_help = ftl_get("cmd-edit-revert-help", true).expect("vi revert help");
+        assert!(
+            !vi_name.contains("dòng") && !vi_help.contains("dòng hiện tại"),
+            "VI cmd-edit-revert* should describe whole-file reload: name={vi_name}, help={vi_help}"
+        );
+
+        // #L8: VI glossary unification across commands/locales/vi.ftl
+        for forbidden in [
+            "phụ đề thứ hai",
+            "Phụ đề thứ hai",
+            "nhóm gập",
+            "Gộp dòng",
+            "Ghép lại dòng",
+            "Nhân bản",
+            "(Smart timing)",
+        ] {
+            assert!(
+                !vi.contains(forbidden),
+                "commands vi.ftl still contains deprecated term `{forbidden}`"
+            );
+        }
+        for line in vi.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some((_, val)) = trimmed.split_once('=') {
+                assert!(
+                    !val.to_ascii_lowercase().contains("timecode"),
+                    "commands vi.ftl value still contains untranslated `timecode`: {trimmed}"
+                );
+            }
+        }
+        assert!(en.contains("cmd-edit-revert ="));
     }
 }

@@ -194,7 +194,17 @@ fn sync_transform_fps_on_open(app: &mut EditorApp) {
     } else {
         None
     };
-    let has_vfr = app.shell.playback.is_some() && tc.cfr_rational().is_none();
+    let has_vfr = app
+        .shell
+        .loaded_timecodes
+        .as_ref()
+        .or_else(|| {
+            app.shell
+                .playback
+                .as_ref()
+                .map(playback::PlaybackController::timecodes)
+        })
+        .is_some_and(|t| t.cfr_rational().is_none());
     let tf = &mut app.shell.dialogs.transform_fps;
     tf.video_fps = vfps;
     tf.has_video_vfr = has_vfr;
@@ -390,7 +400,11 @@ pub(crate) fn try_run_dialog_command_with_ctx(
     cmd_id: &str,
     ctx: Option<&egui::Context>,
 ) -> Result<bool, AppError> {
+    app.commit_pending_editbox_time_if_needed();
     let _ = app.shell.doc.flush_amend();
+    if let Some(ref mut sec) = app.second_sub {
+        let _ = sec.doc.flush_amend();
+    }
     match cmd_id {
         "dialog/shift_times/apply" => {
             apply_shift_times_dialog(app)?;
@@ -408,37 +422,31 @@ pub(crate) fn try_run_dialog_command_with_ctx(
             Ok(true)
         }
         "dialog/hlouis_clean/apply" => {
+            if app.shell.is_filtered_empty() {
+                app.shell.notify_filter_no_visible_rows();
+                app.shell.dialogs.open = None;
+                return Ok(true);
+            }
             let opts = app
                 .shell
                 .pending_hlouis_clean
                 .take()
                 .unwrap_or(app.shell.dialogs.hlouis_clean_opts);
-            let sel = app.shell.doc.selection();
-            let vis_opt = app.shell.grid.model.visible_slice();
-            let sel_set: BTreeSet<usize> = if let Some(vis) = vis_opt {
-                if sel.is_empty() {
-                    vis.iter().copied().collect()
-                } else {
-                    sel.iter()
-                        .copied()
-                        .filter(|r| vis.binary_search(r).is_ok())
-                        .collect()
-                }
-            } else {
-                sel.iter().copied().collect()
-            };
-            if vis_opt.is_none() || !sel_set.is_empty() {
-                let rep = hlouis_tools::clean_whitespace(app.shell.doc.script(), &sel_set, opts);
-                if rep.changed_count > 0 {
-                    app.commit_and_sync("HLouis clean whitespace", rep.command, CommitType::TEXT)?;
-                }
-                app.shell.status_message = if app.shell.catalog.locale() == i18n_catalog::Locale::Vi
-                {
-                    rep.message_vi
-                } else {
-                    rep.message_en
-                };
+            let sel_set: BTreeSet<usize> = app.shell.doc.selection().iter().copied().collect();
+            let rep = hlouis_tools::clean_whitespace_in_scope(
+                app.shell.doc.script(),
+                &sel_set,
+                opts,
+                app.shell.grid.model.visible_slice(),
+            );
+            if rep.changed_count > 0 {
+                app.commit_and_sync("HLouis clean whitespace", rep.command, CommitType::TEXT)?;
             }
+            app.shell.status_message = if app.shell.catalog.locale() == i18n_catalog::Locale::Vi {
+                rep.message_vi
+            } else {
+                rep.message_en
+            };
             app.shell.dialogs.open = None;
             Ok(true)
         }
@@ -450,6 +458,21 @@ pub(crate) fn try_run_dialog_command_with_ctx(
                     fixed.command,
                     CommitType::TEXT,
                 )?;
+                let cnt = fixed.fixed_lines.to_string();
+                let msg = app.fmt_msg(
+                    "status-doctor-fixed-all",
+                    &[("count", &cnt)],
+                    &format!(
+                        "Template Doctor: applied {} safe fix(es).",
+                        fixed.fixed_lines
+                    ),
+                );
+                app.notify_status(msg);
+            } else {
+                app.notify_cat(
+                    "status-doctor-fixed-none",
+                    "Template Doctor: no safe fixes to apply.",
+                );
             }
             app.shell.dialogs.template_diags = lint_script(app.shell.doc.script());
             Ok(true)
@@ -832,6 +855,10 @@ fn build_shift_times_command(
 }
 
 fn apply_shift_times_dialog(app: &mut EditorApp) -> Result<(), AppError> {
+    if app.shell.is_filtered_empty() {
+        app.shell.notify_filter_no_visible_rows();
+        return Ok(());
+    }
     let need_sel = matches!(
         app.shell.dialogs.models.shift_times.affect,
         ShiftAffectKind::Selected
@@ -1292,28 +1319,44 @@ fn apply_replace_one_dialog(app: &mut EditorApp) -> Result<(), AppError> {
             select_row_synced(app, next_idx);
         }
         app.shell.grid.scroll_to_active();
-        let cnt_str = count.to_string();
-        let mut msg = String::new();
-        if !app.shell.catalog.format_into(
-            "dlg-find-replaced-count",
-            &[("count", &cnt_str)],
-            &mut msg,
-        ) {
-            msg = format!("Replaced {count} occurrence(s)");
-        }
+        let msg = format_replaced_count_msg(app, count);
         app.shell.dialogs.find_status_msg = Some(msg.clone());
         app.shell.status_message = msg;
     } else {
-        let msg = app
-            .shell
-            .catalog
-            .get("dlg-find-no-matches")
-            .unwrap_or("No matches found.")
-            .to_owned();
+        let msg = format_replaced_count_msg(app, 0);
         app.shell.dialogs.find_status_msg = Some(msg.clone());
         app.shell.status_message = msg;
     }
     Ok(())
+}
+
+fn format_replaced_count_msg(app: &EditorApp, count: usize) -> String {
+    match count {
+        0 => app
+            .shell
+            .catalog
+            .get("dlg-find-no-matches")
+            .unwrap_or("No matches found.")
+            .to_owned(),
+        1 => app
+            .shell
+            .catalog
+            .get("dlg-find-replaced-one")
+            .unwrap_or("Replaced 1 occurrence.")
+            .to_owned(),
+        _ => {
+            let cnt_str = count.to_string();
+            let mut s = String::new();
+            if !app.shell.catalog.format_into(
+                "dlg-find-replaced-count",
+                &[("count", &cnt_str)],
+                &mut s,
+            ) {
+                s = format!("Replaced {count} occurrences.");
+            }
+            s
+        }
+    }
 }
 
 fn apply_replace_all_dialog(app: &mut EditorApp) -> Result<(), AppError> {
@@ -1327,24 +1370,7 @@ fn apply_replace_all_dialog(app: &mut EditorApp) -> Result<(), AppError> {
         .to_find_replace_options(&sel_set)
         .map_err(|e| AppError::Edit(e.to_string()))?;
     let count = app.apply_find_replace(opts)?;
-    let msg = if count > 0 {
-        let cnt_str = count.to_string();
-        let mut s = String::new();
-        if !app
-            .shell
-            .catalog
-            .format_into("dlg-find-replaced-count", &[("count", &cnt_str)], &mut s)
-        {
-            s = format!("Replaced {count} occurrence(s)");
-        }
-        s
-    } else {
-        app.shell
-            .catalog
-            .get("dlg-find-no-matches")
-            .unwrap_or("No matches found.")
-            .to_owned()
-    };
+    let msg = format_replaced_count_msg(app, count);
     app.shell.dialogs.find_status_msg = Some(msg.clone());
     app.shell.status_message = msg;
     Ok(())
@@ -1395,20 +1421,22 @@ fn apply_jump_to_dialog(app: &mut EditorApp) -> Result<(), AppError> {
         &format!("Jumped to frame {target_frame}"),
     );
     app.shell.set_video_marker_for_current_frame(marker_ms);
-    let matching_row = app
-        .shell
-        .doc
-        .script()
-        .events()
-        .enumerate()
-        .find(|(idx, ev)| {
-            app.shell.grid.model.visible_index_of(*idx).is_some()
-                && ev.start().as_ms() <= target_ms.cast_unsigned()
-                && target_ms.cast_unsigned() < ev.end().as_ms()
-        })
-        .map(|(idx, _)| idx);
-    if let Some(row) = matching_row {
-        select_row_synced(app, row);
+    if app.shell.video.auto_scroll_video {
+        let matching_row = app
+            .shell
+            .doc
+            .script()
+            .events()
+            .enumerate()
+            .find(|(idx, ev)| {
+                app.shell.grid.model.visible_index_of(*idx).is_some()
+                    && ev.start().as_ms() <= target_ms.cast_unsigned()
+                    && target_ms.cast_unsigned() < ev.end().as_ms()
+            })
+            .map(|(idx, _)| idx);
+        if let Some(row) = matching_row {
+            select_row_synced(app, row);
+        }
     }
     Ok(())
 }
@@ -1440,6 +1468,8 @@ fn apply_hlouis_select_by_style(app: &mut EditorApp) {
         app.shell.doc.set_selection(active, &rows);
         app.shell.grid.model.set_selection(active, &rows);
         app.shell.grid.scroll_to_active();
+        app.shell.editbox.invalidate_cache();
+        app.sync_audio_selection_from_active_line();
         let cnt = rows.len().to_string();
         app.shell.status_message = app.fmt_msg(
             "status-style-selected-count",
@@ -1753,6 +1783,11 @@ fn step_styling_assistant(app: &mut EditorApp, delta: isize) {
 }
 
 fn apply_styling_assistant_style(app: &mut EditorApp) -> Result<(), AppError> {
+    app.shell.dialogs.styling_assistant.error_message = None;
+    if app.shell.is_filtered_empty() {
+        app.shell.notify_filter_no_visible_rows();
+        return Ok(());
+    }
     let count = app
         .shell
         .doc
@@ -1763,6 +1798,16 @@ fn apply_styling_assistant_style(app: &mut EditorApp) -> Result<(), AppError> {
         return Ok(());
     }
     let active = app.shell.doc.active_line().unwrap_or(0).min(count - 1);
+    if app
+        .shell
+        .grid
+        .model
+        .visible_slice()
+        .is_some_and(|vis| vis.binary_search(&active).is_err())
+    {
+        app.shell.notify_filter_no_visible_rows();
+        return Ok(());
+    }
     let chosen_style = app
         .shell
         .dialogs
@@ -1770,28 +1815,46 @@ fn apply_styling_assistant_style(app: &mut EditorApp) -> Result<(), AppError> {
         .set_style_buf
         .trim()
         .to_owned();
-    if !chosen_style.is_empty()
-        && let Some(ev) = app
+    if !chosen_style.is_empty() {
+        let canonical_style = app
+            .shell
+            .doc
+            .script()
+            .styles()
+            .find(|s| s.name() == chosen_style || s.name().eq_ignore_ascii_case(&chosen_style))
+            .map(|s| s.name().to_owned());
+        let Some(valid_style) = canonical_style else {
+            let msg = app.fmt_msg(
+                "err-styling-unknown-style",
+                &[("style", &chosen_style)],
+                &format!("Style '{chosen_style}' does not exist in this script."),
+            );
+            app.shell.dialogs.styling_assistant.error_message = Some(msg.clone());
+            app.shell.status_message = msg;
+            return Ok(());
+        };
+        if let Some(ev) = app
             .shell
             .doc
             .script()
             .events_section()
             .and_then(|s| s.get_event(active))
-        && ev.style() != chosen_style
-    {
-        let before = ev.clone();
-        let mut after = ev.clone();
-        after.set_style(chosen_style);
-        let cmd = EditCommand::ModifyEvent {
-            index: active,
-            before: Box::new(before),
-            after: Box::new(after),
-        };
-        app.commit_and_sync(
-            "styling assistant",
-            cmd,
-            CommitType::STYLES.union(CommitType::TEXT),
-        )?;
+            && ev.style() != valid_style
+        {
+            let before = ev.clone();
+            let mut after = ev.clone();
+            after.set_style(valid_style);
+            let cmd = EditCommand::ModifyEvent {
+                index: active,
+                before: Box::new(before),
+                after: Box::new(after),
+            };
+            app.commit_and_sync(
+                "styling assistant",
+                cmd,
+                CommitType::STYLES.union(CommitType::TEXT),
+            )?;
+        }
     }
     if let Some(next) =
         step_in_visible_slice(app.shell.grid.model.visible_slice(), count, active, 1)
@@ -1892,6 +1955,10 @@ fn step_translation_assistant(app: &mut EditorApp, delta: isize) {
 }
 
 fn apply_translation_assistant_commit(app: &mut EditorApp) -> Result<(), AppError> {
+    if app.shell.is_filtered_empty() {
+        app.shell.notify_filter_no_visible_rows();
+        return Ok(());
+    }
     let count = app
         .shell
         .doc
@@ -1902,6 +1969,16 @@ fn apply_translation_assistant_commit(app: &mut EditorApp) -> Result<(), AppErro
         return Ok(());
     }
     let active = app.shell.doc.active_line().unwrap_or(0).min(count - 1);
+    if app
+        .shell
+        .grid
+        .model
+        .visible_slice()
+        .is_some_and(|vis| vis.binary_search(&active).is_err())
+    {
+        app.shell.notify_filter_no_visible_rows();
+        return Ok(());
+    }
     app.shell.dialogs.translation_assistant.skip_whitespace =
         app.shell.settings.interface.skip_whitespace_translation;
     if app.shell.dialogs.translation_assistant.total_lines != count
@@ -1961,6 +2038,10 @@ fn apply_translation_assistant_commit(app: &mut EditorApp) -> Result<(), AppErro
 }
 
 fn apply_translation_assistant_delete(app: &mut EditorApp) -> Result<(), AppError> {
+    if app.shell.is_filtered_empty() {
+        app.shell.notify_filter_no_visible_rows();
+        return Ok(());
+    }
     let count = app
         .shell
         .doc
@@ -1971,6 +2052,16 @@ fn apply_translation_assistant_delete(app: &mut EditorApp) -> Result<(), AppErro
         return Ok(());
     }
     let active = app.shell.doc.active_line().unwrap_or(0).min(count - 1);
+    if app
+        .shell
+        .grid
+        .model
+        .visible_slice()
+        .is_some_and(|vis| vis.binary_search(&active).is_err())
+    {
+        app.shell.notify_filter_no_visible_rows();
+        return Ok(());
+    }
     let cmd = delete_selected(app.shell.doc.script(), &[active])
         .map_err(|e| AppError::Edit(e.to_string()))?;
     app.commit_and_sync(
@@ -1984,8 +2075,41 @@ fn apply_translation_assistant_delete(app: &mut EditorApp) -> Result<(), AppErro
         .script()
         .events_section()
         .map_or(0, ass_core::EventsSection::event_count);
-    if rem > 0 {
-        let next = active.min(rem - 1);
+    let next_row = if rem == 0 {
+        None
+    } else if let Some(vis) = app.shell.grid.model.visible_slice() {
+        if vis.is_empty() {
+            None
+        } else {
+            let ta = &app.shell.dialogs.translation_assistant;
+            let script = app.shell.doc.script();
+            let is_translatable = |r: usize| {
+                script
+                    .events_section()
+                    .and_then(|s| s.get_event(r))
+                    .is_some_and(|e| {
+                        e.kind() == EventKind::Dialogue && !ta.should_skip_line(e.text())
+                    })
+            };
+            let pos = vis.partition_point(|&r| r < active);
+            vis[pos..]
+                .iter()
+                .copied()
+                .find(|&r| is_translatable(r))
+                .or_else(|| {
+                    vis[..pos]
+                        .iter()
+                        .copied()
+                        .rev()
+                        .find(|&r| is_translatable(r))
+                })
+                .or_else(|| vis.get(pos).copied())
+                .or_else(|| vis.last().copied())
+        }
+    } else {
+        Some(active.min(rem - 1))
+    };
+    if let Some(next) = next_row {
         select_row_synced(app, next);
         let preview = app.shell.dialogs.translation_assistant.enable_preview;
         seek_video_to_line_if_enabled(app, next, preview);

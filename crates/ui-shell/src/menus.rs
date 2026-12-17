@@ -1714,6 +1714,81 @@ fn grid_ctx_min_inner_w(ui: &Ui, catalog: &Catalog) -> f32 {
     width
 }
 
+/// Measures the exact minimum inner width needed for an arbitrary list of `(label, shortcut,
+/// is_submenu)` menu rows so neither dynamic Undo/Redo labels nor VI submenu labels truncate
+/// with ellipsis, cached in `MENU_LAYOUT_CACHE` for zero allocations on steady-state frames.
+fn measure_menu_rows_inner_w(ui: &Ui, rows: &[(&str, &str, bool)], min_w: f32, max_w: f32) -> f32 {
+    let font_id = TextStyle::Button.resolve(ui.style());
+    let (font_size_bits, font_fam) = font_sig(&font_id);
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    for &(lbl, sc, is_sub) in rows {
+        let (a, b, len) = str_sig(lbl);
+        h1 = h1.wrapping_mul(0x0100_0000_01b3) ^ a ^ (len as u64);
+        h2 = h2.wrapping_mul(0x0000_0100_0000_01b3) ^ b;
+        let (sa, sb, slen) = str_sig(sc);
+        h1 = h1.wrapping_mul(0x0100_0000_01b3) ^ sa ^ (slen as u64) ^ u64::from(is_sub);
+        h2 = h2.wrapping_mul(0x0000_0100_0000_01b3) ^ sb;
+    }
+    let labels_sig = (h1, h2, rows.len());
+    let measured = if let Some(hit) = with_menu_layout_cache(ui.ctx(), |cache, ep, ppp| {
+        let key = SubmenuWidthCacheKey {
+            ppp_bits: ppp,
+            epoch: ep,
+            font_size_bits,
+            font_fam,
+            mode: 4,
+            labels_sig,
+        };
+        cache.submenu_widths.get(&key).copied()
+    }) {
+        hit
+    } else {
+        let color = ui.visuals().widgets.inactive.text_color();
+        let mut need = 0.0_f32;
+        ui.fonts_mut(|f| {
+            for &(lbl, sc, is_sub) in rows {
+                let lw = f
+                    .layout_no_wrap(lbl.to_owned(), font_id.clone(), color)
+                    .size()
+                    .x;
+                let trailing = if !sc.is_empty() {
+                    12.0 + f
+                        .layout_no_wrap(sc.to_owned(), font_id.clone(), color)
+                        .size()
+                        .x
+                } else if is_sub {
+                    20.0
+                } else {
+                    0.0
+                };
+                need = need.max(35.0 + lw + trailing + 10.0);
+            }
+        });
+        let w = need.ceil();
+        with_menu_layout_cache(ui.ctx(), |cache, ep, ppp| {
+            if cache.submenu_widths.len() >= 256 {
+                cache.submenu_widths.clear();
+            }
+            let key = SubmenuWidthCacheKey {
+                ppp_bits: ppp,
+                epoch: ep,
+                font_size_bits,
+                font_fam,
+                mode: 4,
+                labels_sig,
+            };
+            cache.submenu_widths.insert(key, w);
+            #[cfg(test)]
+            {
+                cache.misses += 1;
+            }
+        });
+        w
+    };
+    measured.max(min_w).min(max_w.max(min_w))
+}
+
 impl AppShell {
     #[inline]
     fn dropdown_w_from_grid_min(&self, ui: &Ui, grid_min_w: f32) -> f32 {
@@ -2138,12 +2213,10 @@ impl AppShell {
                 ui.menu_button(self.cached_menu_labels.title(1), |ui| {
                     let pal = Arc::clone(&self.cached_palette);
                     wrap_top_menu_popup(ui, &pal, top_menu_space, |ui| {
-                    ui.set_min_width(edit_inner_w);
-                    ui.set_max_width(edit_inner_w);
                     ui.spacing_mut().item_spacing.y = 1.0;
                     let tex_id = Some(self.file_menu.ensure_menu_icon_atlas(ui, theme_rev, &pal));
 
-                    // Group 1: Undo / Redo with dynamic description
+                    // Group 1: Undo / Redo with dynamic localized description
                     let target_second = second_sub.is_some_and(|sec| {
                         sec.mode == SecondSubMode::Editable && sec.edit_target == EditTarget::Second
                     });
@@ -2157,21 +2230,25 @@ impl AppShell {
                             sec.doc.redo_description(),
                         )
                     } else {
-                        (
-                            self.doc.can_undo(),
-                            self.doc.undo_description(),
-                            self.doc.can_redo(),
-                            self.doc.redo_description(),
-                        )
+                        let c_undo = self.cross_doc_undo_desc.is_some() || self.doc.can_undo();
+                        let u_desc = self
+                            .cross_doc_undo_desc
+                            .or_else(|| self.doc.undo_description());
+                        let c_redo = self.cross_doc_redo_desc.is_some() || self.doc.can_redo();
+                        let r_desc = self
+                            .cross_doc_redo_desc
+                            .or_else(|| self.doc.redo_description());
+                        (c_undo, u_desc, c_redo, r_desc)
                     };
                     let mut undo_buf = String::new();
                     if let Some(desc) = undo_desc {
+                        let loc = crate::undo_i18n::localize_undo_description(desc, &self.catalog);
                         if !self.catalog.format_into(
                             "menu-edit-undo-named",
-                            &[("action", desc)],
+                            &[("action", loc.as_ref())],
                             &mut undo_buf,
                         ) {
-                            undo_buf = format!("Undo {desc}");
+                            undo_buf = format!("Undo {loc}");
                         }
                     } else {
                         self.catalog
@@ -2179,29 +2256,15 @@ impl AppShell {
                             .unwrap_or("Nothing to undo")
                             .clone_into(&mut undo_buf);
                     }
-                    if styled_menu_item_w(
-                        ui,
-                        tex_id,
-                        Some(MenuIcon::Undo),
-                        &undo_buf,
-                        "Ctrl+Z",
-                        can_undo,
-                        edit_inner_w,
-                    )
-                    .clicked()
-                    {
-                        cmd_to_run = Some("edit/undo");
-                        ui.close();
-                    }
-
                     let mut redo_buf = String::new();
                     if let Some(desc) = redo_desc {
+                        let loc = crate::undo_i18n::localize_undo_description(desc, &self.catalog);
                         if !self.catalog.format_into(
                             "menu-edit-redo-named",
-                            &[("action", desc)],
+                            &[("action", loc.as_ref())],
                             &mut redo_buf,
                         ) {
-                            redo_buf = format!("Redo {desc}");
+                            redo_buf = format!("Redo {loc}");
                         }
                     } else {
                         self.catalog
@@ -2209,6 +2272,83 @@ impl AppShell {
                             .unwrap_or("Nothing to redo")
                             .clone_into(&mut redo_buf);
                     }
+                    let find_lbl = self
+                        .catalog
+                        .get("menu-edit-find-next")
+                        .unwrap_or("Find / Find Next");
+                    let replace_lbl = self
+                        .catalog
+                        .get("menu-edit-find-replace")
+                        .unwrap_or("Find and Replace...");
+                    let norm_all_lbl = self
+                        .catalog
+                        .get("menu-edit-normalize-tones")
+                        .unwrap_or("Normalize tone marks");
+                    let norm_sel_lbl = self
+                        .catalog
+                        .get("menu-edit-normalize-tones-sel")
+                        .unwrap_or("Normalize tone marks (selected lines)");
+                    let sel_style_dlg_lbl = self
+                        .catalog
+                        .get("menu-sub-hlouis-select-dlg")
+                        .unwrap_or("Select Lines by Style...");
+                    let sel_style_quick_lbl = self
+                        .catalog
+                        .get("menu-sub-hlouis-select-quick")
+                        .unwrap_or("Select Lines by Style (Quick)");
+                    let clean_ws_lbl = self
+                        .catalog
+                        .get("menu-sub-hlouis-clean")
+                        .unwrap_or("Clean Text & Punctuation...");
+                    let auto_save_lbl = self
+                        .catalog
+                        .get("menu-file-auto-save")
+                        .unwrap_or("Auto-Save on Close");
+
+                    // W24 #L2: dynamically widen Edit menu only when dynamic Undo/Redo labels or
+                    // localized VI items exceed `file_inner_w`, keeping default EN width flush.
+                    let edit_w = if undo_desc.is_some()
+                        || redo_desc.is_some()
+                        || self.catalog.locale() == Locale::Vi
+                    {
+                        measure_menu_rows_inner_w(
+                            ui,
+                            &[
+                                (undo_buf.as_str(), "Ctrl+Z", false),
+                                (redo_buf.as_str(), "Ctrl+Y", false),
+                                (find_lbl, "Ctrl+F / F3", false),
+                                (replace_lbl, "Ctrl+H", false),
+                                (norm_all_lbl, "", false),
+                                (norm_sel_lbl, "", false),
+                                (sel_style_dlg_lbl, "", false),
+                                (sel_style_quick_lbl, "", false),
+                                (clean_ws_lbl, "", false),
+                                (auto_save_lbl, "", false),
+                            ],
+                            edit_inner_w,
+                            460.0,
+                        )
+                    } else {
+                        edit_inner_w
+                    };
+                    ui.set_min_width(edit_w);
+                    ui.set_max_width(edit_w);
+
+                    if styled_menu_item_w(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::Undo),
+                        &undo_buf,
+                        "Ctrl+Z",
+                        can_undo,
+                        edit_w,
+                    )
+                    .clicked()
+                    {
+                        cmd_to_run = Some("edit/undo");
+                        ui.close();
+                    }
+
                     if styled_menu_item_w(
                         ui,
                         tex_id,
@@ -2216,7 +2356,7 @@ impl AppShell {
                         &redo_buf,
                         "Ctrl+Y",
                         can_redo,
-                        edit_inner_w,
+                        edit_w,
                     )
                     .clicked()
                     {
@@ -2227,10 +2367,6 @@ impl AppShell {
                     ui.separator();
 
                     // Group 2: Find / Find Next & Find and Replace...
-                    let find_lbl = self
-                        .catalog
-                        .get("menu-edit-find-next")
-                        .unwrap_or("Find / Find Next");
                     if styled_menu_item_w(
                         ui,
                         tex_id,
@@ -2238,17 +2374,13 @@ impl AppShell {
                         find_lbl,
                         "Ctrl+F / F3",
                         true,
-                        edit_inner_w,
+                        edit_w,
                     )
                     .clicked()
                     {
-                        cmd_to_run = Some("edit/find");
+                        cmd_to_run = Some("edit/find_next");
                         ui.close();
                     }
-                    let replace_lbl = self
-                        .catalog
-                        .get("menu-edit-find-replace")
-                        .unwrap_or("Find and Replace...");
                     if styled_menu_item_w(
                         ui,
                         tex_id,
@@ -2256,7 +2388,7 @@ impl AppShell {
                         replace_lbl,
                         "Ctrl+H",
                         true,
-                        edit_inner_w,
+                        edit_w,
                     )
                     .clicked()
                     {
@@ -2267,10 +2399,11 @@ impl AppShell {
                     ui.separator();
 
                     // Group 3: Tone Marks
-                    let norm_all_lbl = self
-                        .catalog
-                        .get("menu-edit-normalize-tones")
-                        .unwrap_or("Normalize tone marks");
+                    let has_active_sel = if target_second {
+                        second_sub.is_some_and(|s| !s.doc.selection().is_empty())
+                    } else {
+                        !self.doc.selection().is_empty() && !self.is_filtered_empty()
+                    };
                     if styled_menu_item_w(
                         ui,
                         tex_id,
@@ -2278,25 +2411,21 @@ impl AppShell {
                         norm_all_lbl,
                         "",
                         true,
-                        edit_inner_w,
+                        edit_w,
                     )
                     .clicked()
                     {
                         cmd_to_run = Some("edit/normalize_tone_marks");
                         ui.close();
                     }
-                    let norm_sel_lbl = self
-                        .catalog
-                        .get("menu-edit-normalize-tones-sel")
-                        .unwrap_or("Normalize tone marks (selected lines)");
                     if styled_menu_item_w(
                         ui,
                         tex_id,
                         Some(MenuIcon::NormalizeToneMarksSelected),
                         norm_sel_lbl,
                         "",
-                        true,
-                        edit_inner_w,
+                        has_active_sel,
+                        edit_w,
                     )
                     .clicked()
                     {
@@ -2307,10 +2436,8 @@ impl AppShell {
                     ui.separator();
 
                     // Group 4: Select Lines by Style / Quick / Clean Text & Punctuation
-                    let sel_style_dlg_lbl = self
-                        .catalog
-                        .get("menu-sub-hlouis-select-dlg")
-                        .unwrap_or("Select Lines by Style...");
+                    let has_visible_active =
+                        self.doc.active_line().is_some() && !self.is_filtered_empty();
                     if styled_menu_item_w(
                         ui,
                         tex_id,
@@ -2318,35 +2445,27 @@ impl AppShell {
                         sel_style_dlg_lbl,
                         "",
                         true,
-                        edit_inner_w,
+                        edit_w,
                     )
                     .clicked()
                     {
                         cmd_to_run = Some("hlouis/select_by_style_dialog");
                         ui.close();
                     }
-                    let sel_style_quick_lbl = self
-                        .catalog
-                        .get("menu-sub-hlouis-select-quick")
-                        .unwrap_or("Select Lines by Style (Quick)");
                     if styled_menu_item_w(
                         ui,
                         tex_id,
                         Some(MenuIcon::SelectByStyleQuick),
                         sel_style_quick_lbl,
                         "",
-                        true,
-                        edit_inner_w,
+                        has_visible_active,
+                        edit_w,
                     )
                     .clicked()
                     {
                         cmd_to_run = Some("hlouis/select_by_style");
                         ui.close();
                     }
-                    let clean_ws_lbl = self
-                        .catalog
-                        .get("menu-sub-hlouis-clean")
-                        .unwrap_or("Clean Text & Punctuation...");
                     if styled_menu_item_w(
                         ui,
                         tex_id,
@@ -2354,7 +2473,7 @@ impl AppShell {
                         clean_ws_lbl,
                         "",
                         true,
-                        edit_inner_w,
+                        edit_w,
                     )
                     .clicked()
                     {
@@ -2365,10 +2484,6 @@ impl AppShell {
                     ui.separator();
 
                     // Group 5: Auto-Save on Close alone at bottom (iconless checkbox aligned at gutter)
-                    let auto_save_lbl = self
-                        .catalog
-                        .get("menu-file-auto-save")
-                        .unwrap_or("Auto-Save on Close");
                     let auto_save_tip = self
                         .catalog
                         .get("menu-file-auto-save-tooltip")
@@ -2382,7 +2497,7 @@ impl AppShell {
                         &mut self.settings.general.save_on_close,
                         auto_save_lbl,
                         true,
-                        Some(edit_inner_w),
+                        Some(edit_w),
                     );
                     let _ = as_resp.on_hover_text(auto_save_tip);
                     if as_changed {
@@ -2394,23 +2509,119 @@ impl AppShell {
                 .rect,
             );
 
-            // 3. SUBTITLE MENU (Exact 3 groups; width matches shortened Edit menu)
+            // 3. SUBTITLE MENU (Exact 3 groups; dynamically widens for VI items if needed)
             self.menu_bar_btn_rects[2] = Some(
                 ui.menu_button(self.cached_menu_labels.title(2), |ui| {
                     let pal = Arc::clone(&self.cached_palette);
                     wrap_top_menu_popup(ui, &pal, top_menu_space, |ui| {
-                    ui.set_min_width(sub_inner_w);
-                    ui.set_max_width(sub_inner_w);
                     ui.spacing_mut().item_spacing.y = 1.0;
                     let tex_id = Some(self.file_menu.ensure_menu_icon_atlas(ui, theme_rev, &pal));
                     let can_open_from_video = self.can_open_subtitles_from_video();
                     let can_trans_asst = self.can_open_translation_assistant();
+                    let has_visible_rows = !self.is_filtered_empty();
+                    let has_visible_sel = !self.doc.selection().is_empty() && has_visible_rows;
 
-                    // Group 1: Styles Manager, Styling Assistant, Translation Assistant, Resample Resolution
                     let styles_mgr_lbl = self
                         .catalog
                         .get("menu-sub-styles-manager")
                         .unwrap_or("Styles Manager...");
+                    let styling_asst_lbl = self
+                        .catalog
+                        .get("menu-sub-styling-assistant")
+                        .unwrap_or("Styling Assistant...");
+                    let trans_asst_lbl = self
+                        .catalog
+                        .get("menu-sub-translation-assistant")
+                        .unwrap_or("Translation Assistant...");
+                    let res_lbl = self
+                        .catalog
+                        .get("menu-sub-resample")
+                        .unwrap_or("Resample Resolution...");
+                    let split_kara_lbl = self
+                        .catalog
+                        .get("menu-sub-split-karaoke")
+                        .unwrap_or("Split Lines (by karaoke)");
+                    let sort_all_lbl = self
+                        .catalog
+                        .get("menu-sub-sort-all")
+                        .unwrap_or("Sort All Lines");
+                    let sort_sel_lbl = self
+                        .catalog
+                        .get("menu-sub-sort-selected")
+                        .unwrap_or("Sort Selected Lines");
+                    let select_all_lbl = self
+                        .catalog
+                        .get("menu-sub-select-all")
+                        .unwrap_or("Select All");
+                    let select_vis_lbl = self
+                        .catalog
+                        .get("menu-sub-select-visible")
+                        .unwrap_or("Select Visible");
+                    let select_lines_lbl = self
+                        .catalog
+                        .get("menu-sub-select-lines")
+                        .unwrap_or("Select Lines...");
+                    let sec_open_lbl = self
+                        .catalog
+                        .get("menu-sub-second-open-full")
+                        .unwrap_or("Open Second Subtitles...");
+                    let sec_vid_lbl = self
+                        .catalog
+                        .get("menu-sub-second-open-video-full")
+                        .unwrap_or("Open Second Subtitles from Video...");
+                    let save_sec_lbl = self
+                        .catalog
+                        .get("menu-sub-second-save-full")
+                        .unwrap_or("Save Second Subtitles");
+                    let sec_mode_lbl = self
+                        .catalog
+                        .get("menu-sub-second-mode-full")
+                        .unwrap_or("Mode Second Subtitles");
+                    let sec_arrange_lbl = self
+                        .catalog
+                        .get("menu-sub-arrange-lines")
+                        .unwrap_or("Arrange Lines...");
+                    let sec_tools_lbl = self
+                        .catalog
+                        .get("menu-sub-second-tools")
+                        .unwrap_or("Second Subtitles Tools");
+                    let sec_close_lbl = self
+                        .catalog
+                        .get("menu-sub-second-close-full")
+                        .unwrap_or("Close Second Subtitles");
+
+                    let sub_w = if self.catalog.locale() == Locale::Vi {
+                        measure_menu_rows_inner_w(
+                            ui,
+                            &[
+                                (styles_mgr_lbl, "", false),
+                                (styling_asst_lbl, "", false),
+                                (trans_asst_lbl, "", false),
+                                (res_lbl, "", false),
+                                (split_kara_lbl, "", false),
+                                (sort_all_lbl, "", true),
+                                (sort_sel_lbl, "", true),
+                                (select_all_lbl, "Ctrl+A", false),
+                                (select_vis_lbl, "", false),
+                                (select_lines_lbl, "", false),
+                                (sec_open_lbl, "", false),
+                                (sec_vid_lbl, "", false),
+                                (save_sec_lbl, "", false),
+                                (sec_mode_lbl, "", true),
+                                (sec_arrange_lbl, "", false),
+                                (sec_tools_lbl, "", true),
+                                (sec_close_lbl, "", false),
+                            ],
+                            sub_inner_w,
+                            440.0,
+                        )
+                    } else {
+                        sub_inner_w
+                    };
+                    ui.set_min_width(sub_w);
+                    ui.set_max_width(sub_w);
+
+                    // Group 1: Styles Manager, Styling Assistant, Translation Assistant, Resample Resolution
                     if styled_menu_item_w(
                         ui,
                         tex_id,
@@ -2418,35 +2629,27 @@ impl AppShell {
                         styles_mgr_lbl,
                         "",
                         true,
-                        sub_inner_w,
+                        sub_w,
                     )
                     .clicked()
                     {
                         cmd_to_run = Some("tool/styles_manager");
                         ui.close();
                     }
-                    let styling_asst_lbl = self
-                        .catalog
-                        .get("menu-sub-styling-assistant")
-                        .unwrap_or("Styling Assistant...");
                     if styled_menu_item_w(
                         ui,
                         tex_id,
                         Some(MenuIcon::StylingAssistant),
                         styling_asst_lbl,
                         "",
-                        true,
-                        sub_inner_w,
+                        has_visible_rows,
+                        sub_w,
                     )
                     .clicked()
                     {
                         cmd_to_run = Some("tool/styling_assistant");
                         ui.close();
                     }
-                    let trans_asst_lbl = self
-                        .catalog
-                        .get("menu-sub-translation-assistant")
-                        .unwrap_or("Translation Assistant...");
                     if styled_menu_item_w(
                         ui,
                         tex_id,
@@ -2454,17 +2657,13 @@ impl AppShell {
                         trans_asst_lbl,
                         "",
                         can_trans_asst,
-                        sub_inner_w,
+                        sub_w,
                     )
                     .clicked()
                     {
                         cmd_to_run = Some("tool/translation_assistant");
                         ui.close();
                     }
-                    let res_lbl = self
-                        .catalog
-                        .get("menu-sub-resample")
-                        .unwrap_or("Resample Resolution...");
                     if styled_menu_item_w(
                         ui,
                         tex_id,
@@ -2472,7 +2671,7 @@ impl AppShell {
                         res_lbl,
                         "",
                         true,
-                        sub_inner_w,
+                        sub_w,
                     )
                     .clicked()
                     {
@@ -2483,18 +2682,14 @@ impl AppShell {
                     ui.separator();
 
                     // Group 2: Split Lines (by karaoke), Sort All Lines >, Sort Selected Lines >, Select All
-                    let split_kara_lbl = self
-                        .catalog
-                        .get("menu-sub-split-karaoke")
-                        .unwrap_or("Split Lines (by karaoke)");
                     if styled_menu_item_w(
                         ui,
                         tex_id,
                         Some(MenuIcon::SplitKaraoke),
                         split_kara_lbl,
                         "",
-                        true,
-                        sub_inner_w,
+                        has_visible_sel,
+                        sub_w,
                     )
                     .clicked()
                     {
@@ -2502,10 +2697,6 @@ impl AppShell {
                         ui.close();
                     }
 
-                    let sort_all_lbl = self
-                        .catalog
-                        .get("menu-sub-sort-all")
-                        .unwrap_or("Sort All Lines");
                     styled_submenu_button_w(
                         ui,
                         &pal,
@@ -2513,7 +2704,7 @@ impl AppShell {
                         Some(MenuIcon::SortAllLines),
                         sort_all_lbl,
                         true,
-                        Some(sub_inner_w),
+                        Some(sub_w),
                         |ui| {
                             let items = [
                                 ("menu-sort-start", "Start Time", "subtitle/sort/start"),
@@ -2525,12 +2716,12 @@ impl AppShell {
                             ];
                             let labels: [&str; 6] =
                                 std::array::from_fn(|i| self.catalog.get(items[i].0).unwrap_or(items[i].1));
-                            let sub_w = tight_submenu_inner_w(ui, &labels, false);
-                            ui.set_min_width(sub_w);
-                            ui.set_max_width(sub_w);
+                            let inner_sub_w = tight_submenu_inner_w(ui, &labels, false);
+                            ui.set_min_width(inner_sub_w);
+                            ui.set_max_width(inner_sub_w);
                             ui.spacing_mut().item_spacing.y = 1.0;
                             for (i, &(_, _, cmd)) in items.iter().enumerate() {
-                                if styled_menu_item_w(ui, tex_id, None, labels[i], "", true, sub_w)
+                                if styled_menu_item_w(ui, tex_id, None, labels[i], "", true, inner_sub_w)
                                     .clicked()
                                 {
                                     cmd_to_run = Some(cmd);
@@ -2540,19 +2731,14 @@ impl AppShell {
                         },
                     );
 
-                    let sort_sel_lbl = self
-                        .catalog
-                        .get("menu-sub-sort-selected")
-                        .unwrap_or("Sort Selected Lines");
-                    let has_sel = !self.doc.selection().is_empty();
                     styled_submenu_button_w(
                         ui,
                         &pal,
                         tex_id,
                         None,
                         sort_sel_lbl,
-                        has_sel,
-                        Some(sub_inner_w),
+                        has_visible_sel,
+                        Some(sub_w),
                         |ui| {
                             let items = [
                                 ("menu-sort-start", "Start Time", "subtitle/sort/selected/start"),
@@ -2564,12 +2750,12 @@ impl AppShell {
                             ];
                             let labels: [&str; 6] =
                                 std::array::from_fn(|i| self.catalog.get(items[i].0).unwrap_or(items[i].1));
-                            let sub_w = tight_submenu_inner_w(ui, &labels, false);
-                            ui.set_min_width(sub_w);
-                            ui.set_max_width(sub_w);
+                            let inner_sub_w = tight_submenu_inner_w(ui, &labels, false);
+                            ui.set_min_width(inner_sub_w);
+                            ui.set_max_width(inner_sub_w);
                             ui.spacing_mut().item_spacing.y = 1.0;
                             for (i, &(_, _, cmd)) in items.iter().enumerate() {
-                                if styled_menu_item_w(ui, tex_id, None, labels[i], "", true, sub_w)
+                                if styled_menu_item_w(ui, tex_id, None, labels[i], "", true, inner_sub_w)
                                     .clicked()
                                 {
                                     cmd_to_run = Some(cmd);
@@ -2579,10 +2765,6 @@ impl AppShell {
                         },
                     );
 
-                    let select_all_lbl = self
-                        .catalog
-                        .get("menu-sub-select-all")
-                        .unwrap_or("Select All");
                     if styled_menu_item_w(
                         ui,
                         tex_id,
@@ -2590,7 +2772,7 @@ impl AppShell {
                         select_all_lbl,
                         "Ctrl+A",
                         true,
-                        sub_inner_w,
+                        sub_w,
                     )
                     .clicked()
                     {
@@ -2598,10 +2780,6 @@ impl AppShell {
                         ui.close();
                     }
 
-                    let select_vis_lbl = self
-                        .catalog
-                        .get("menu-sub-select-visible")
-                        .unwrap_or("Select Visible");
                     if styled_menu_item_w(
                         ui,
                         tex_id,
@@ -2609,7 +2787,7 @@ impl AppShell {
                         select_vis_lbl,
                         "",
                         true,
-                        sub_inner_w,
+                        sub_w,
                     )
                     .clicked()
                     {
@@ -2617,10 +2795,6 @@ impl AppShell {
                         ui.close();
                     }
 
-                    let select_lines_lbl = self
-                        .catalog
-                        .get("menu-sub-select-lines")
-                        .unwrap_or("Select Lines...");
                     if styled_menu_item_w(
                         ui,
                         tex_id,
@@ -2628,7 +2802,7 @@ impl AppShell {
                         select_lines_lbl,
                         "",
                         true,
-                        sub_inner_w,
+                        sub_w,
                     )
                     .clicked()
                     {
@@ -2639,10 +2813,6 @@ impl AppShell {
                     ui.separator();
 
                     // Group 3: Flattened Second Subtitles items
-                    let sec_open_lbl = self
-                        .catalog
-                        .get("menu-sub-second-open-full")
-                        .unwrap_or("Open Second Subtitles...");
                     if styled_menu_item_w(
                         ui,
                         tex_id,
@@ -2650,7 +2820,7 @@ impl AppShell {
                         sec_open_lbl,
                         "",
                         true,
-                        sub_inner_w,
+                        sub_w,
                     )
                     .clicked()
                     {
@@ -2658,10 +2828,6 @@ impl AppShell {
                         ui.close();
                     }
 
-                    let sec_vid_lbl = self
-                        .catalog
-                        .get("menu-sub-second-open-video-full")
-                        .unwrap_or("Open Second Subtitles from Video...");
                     if styled_menu_item_w(
                         ui,
                         tex_id,
@@ -2669,7 +2835,7 @@ impl AppShell {
                         sec_vid_lbl,
                         "",
                         can_open_from_video,
-                        sub_inner_w,
+                        sub_w,
                     )
                     .clicked()
                     {
@@ -2680,10 +2846,6 @@ impl AppShell {
                     let sec_open = self.second_sub_ui.open;
                     let sec_editable = sec_open && self.second_sub_ui.editable;
 
-                    let save_sec_lbl = self
-                        .catalog
-                        .get("menu-sub-second-save-full")
-                        .unwrap_or("Save Second Subtitles");
                     if styled_menu_item_w(
                         ui,
                         tex_id,
@@ -2691,7 +2853,7 @@ impl AppShell {
                         save_sec_lbl,
                         "",
                         sec_editable,
-                        sub_inner_w,
+                        sub_w,
                     )
                     .clicked()
                     {
@@ -2699,10 +2861,6 @@ impl AppShell {
                         ui.close();
                     }
 
-                    let sec_mode_lbl = self
-                        .catalog
-                        .get("menu-sub-second-mode-full")
-                        .unwrap_or("Mode Second Subtitles");
                     styled_submenu_button_w(
                         ui,
                         &pal,
@@ -2710,7 +2868,7 @@ impl AppShell {
                         Some(MenuIcon::SecondSubMode),
                         sec_mode_lbl,
                         true,
-                        Some(sub_inner_w),
+                        Some(sub_w),
                         |ui| {
                             let second_ref_lbl = self
                                 .catalog
@@ -2720,10 +2878,10 @@ impl AppShell {
                                 .catalog
                                 .get("menu-sub-second-edit")
                                 .unwrap_or("Editable");
-                            let sub_w =
+                            let inner_sub_w =
                                 tight_submenu_inner_w(ui, &[second_ref_lbl, edit_lbl], true);
-                            ui.set_min_width(sub_w);
-                            ui.set_max_width(sub_w);
+                            ui.set_min_width(inner_sub_w);
+                            ui.set_max_width(inner_sub_w);
                             ui.spacing_mut().item_spacing.y = 1.0;
                             let mut ref_checked = !self.second_sub_ui.editable;
                             if styled_menu_checkbox_w(
@@ -2733,7 +2891,7 @@ impl AppShell {
                                 &mut ref_checked,
                                 second_ref_lbl,
                                 true,
-                                Some(sub_w),
+                                Some(inner_sub_w),
                             )
                             .0
                             {
@@ -2748,7 +2906,7 @@ impl AppShell {
                                 &mut edit_checked,
                                 edit_lbl,
                                 true,
-                                Some(sub_w),
+                                Some(inner_sub_w),
                             )
                             .0
                             {
@@ -2758,10 +2916,6 @@ impl AppShell {
                         },
                     );
 
-                    let sec_arrange_lbl = self
-                        .catalog
-                        .get("menu-sub-arrange-lines")
-                        .unwrap_or("Arrange Lines...");
                     if styled_menu_item_w(
                         ui,
                         tex_id,
@@ -2769,7 +2923,7 @@ impl AppShell {
                         sec_arrange_lbl,
                         "",
                         sec_editable,
-                        sub_inner_w,
+                        sub_w,
                     )
                     .clicked()
                     {
@@ -2778,10 +2932,6 @@ impl AppShell {
                         ui.close();
                     }
 
-                    let sec_tools_lbl = self
-                        .catalog
-                        .get("menu-sub-second-tools")
-                        .unwrap_or("Second Subtitles Tools");
                     styled_submenu_button_impl(
                         ui,
                         &pal,
@@ -2789,28 +2939,60 @@ impl AppShell {
                         Some(MenuIcon::SecondSubTools),
                         sec_tools_lbl,
                         true,
-                        Some(sub_inner_w),
+                        Some(sub_w),
                         SideMenu::FitSide,
                         |ui| {
-                            let def_right_x =
-                                self.default_video_pane_right_x.unwrap_or(help_right_x + 180.0);
-                            let sub_w = flush_submenu_inner_w(ui, def_right_x, 220.0);
-                            ui.set_min_width(sub_w);
-                            ui.set_max_width(sub_w);
-                            ui.spacing_mut().item_spacing.y = 1.0;
-
                             let copy_txt_lbl = self
                                 .catalog
                                 .get("menu-sub-second-copy-text")
                                 .unwrap_or("Copy Text from Second Subtitles");
+                            let use_sec_t_lbl = self
+                                .catalog
+                                .get("menu-sub-second-use-second-timing")
+                                .unwrap_or("Apply Second Timing to Main");
+                            let use_main_t_lbl = self
+                                .catalog
+                                .get("menu-sub-second-use-main-timing")
+                                .unwrap_or("Apply Main Timing to Second");
+                            let show_col_lbl = self
+                                .catalog
+                                .get("menu-sub-second-show-col")
+                                .unwrap_or("Show Second Column in Grid");
+                            let preview_sec_lbl = self
+                                .catalog
+                                .get("menu-sub-second-preview-video")
+                                .unwrap_or("Preview Second Subtitles on Video");
+                            let def_right_x =
+                                self.default_video_pane_right_x.unwrap_or(help_right_x + 180.0);
+                            let base_w = flush_submenu_inner_w(ui, def_right_x, 220.0);
+                            let tools_w = if self.catalog.locale() == Locale::Vi {
+                                measure_menu_rows_inner_w(
+                                    ui,
+                                    &[
+                                        (copy_txt_lbl, "Alt+Shift+1", false),
+                                        (use_sec_t_lbl, "Alt+Shift+2", false),
+                                        (use_main_t_lbl, "Alt+Shift+3", false),
+                                        (show_col_lbl, "", false),
+                                        (preview_sec_lbl, "", false),
+                                    ],
+                                    base_w,
+                                    460.0,
+                                )
+                            } else {
+                                base_w
+                            };
+                            ui.set_min_width(tools_w);
+                            ui.set_max_width(tools_w);
+                            ui.spacing_mut().item_spacing.y = 1.0;
+
                             if styled_menu_item_w(
                                 ui,
                                 tex_id,
                                 Some(MenuIcon::SecondSubCopyText),
                                 copy_txt_lbl,
                                 "Alt+Shift+1",
-                                sec_open,
-                                sub_w,
+                                sec_open && has_visible_rows,
+                                tools_w,
                             )
                             .clicked()
                             {
@@ -2818,18 +3000,14 @@ impl AppShell {
                                 ui.close();
                             }
 
-                            let use_sec_t_lbl = self
-                                .catalog
-                                .get("menu-sub-second-use-second-timing")
-                                .unwrap_or("Apply Second Timing to Main");
                             if styled_menu_item_w(
                                 ui,
                                 tex_id,
                                 Some(MenuIcon::SecondSubApplyTimingToMain),
                                 use_sec_t_lbl,
                                 "Alt+Shift+2",
-                                sec_open,
-                                sub_w,
+                                sec_open && has_visible_rows,
+                                tools_w,
                             )
                             .clicked()
                             {
@@ -2837,18 +3015,14 @@ impl AppShell {
                                 ui.close();
                             }
 
-                            let use_main_t_lbl = self
-                                .catalog
-                                .get("menu-sub-second-use-main-timing")
-                                .unwrap_or("Apply Main Timing to Second");
                             if styled_menu_item_w(
                                 ui,
                                 tex_id,
                                 Some(MenuIcon::SecondSubApplyMainToSecond),
                                 use_main_t_lbl,
                                 "Alt+Shift+3",
-                                sec_editable,
-                                sub_w,
+                                sec_editable && has_visible_rows,
+                                tools_w,
                             )
                             .clicked()
                             {
@@ -2859,10 +3033,6 @@ impl AppShell {
                             ui.separator();
 
                             let mut show_col_chk = self.grid.model.columns.second;
-                            let show_col_lbl = self
-                                .catalog
-                                .get("menu-sub-second-show-col")
-                                .unwrap_or("Show Second Column in Grid");
                             if styled_menu_checkbox_w(
                                 ui,
                                 tex_id,
@@ -2870,7 +3040,7 @@ impl AppShell {
                                 &mut show_col_chk,
                                 show_col_lbl,
                                 true,
-                                Some(sub_w),
+                                Some(tools_w),
                             )
                             .0
                             {
@@ -2879,10 +3049,6 @@ impl AppShell {
                             }
 
                             let mut preview_sec_chk = self.video.show_second_sub_on_video;
-                            let preview_sec_lbl = self
-                                .catalog
-                                .get("menu-sub-second-preview-video")
-                                .unwrap_or("Preview Second Subtitles on Video");
                             if styled_menu_checkbox_w(
                                 ui,
                                 tex_id,
@@ -2890,7 +3056,7 @@ impl AppShell {
                                 &mut preview_sec_chk,
                                 preview_sec_lbl,
                                 sec_editable,
-                                Some(sub_w),
+                                Some(tools_w),
                             )
                             .0
                             {
@@ -2900,10 +3066,6 @@ impl AppShell {
                         },
                     );
 
-                    let sec_close_lbl = self
-                        .catalog
-                        .get("menu-sub-second-close-full")
-                        .unwrap_or("Close Second Subtitles");
                     if styled_menu_item_w(
                         ui,
                         tex_id,
@@ -2911,7 +3073,7 @@ impl AppShell {
                         sec_close_lbl,
                         "",
                         self.second_sub_ui.open,
-                        sub_inner_w,
+                        sub_w,
                     )
                     .clicked()
                     {

@@ -41,6 +41,7 @@ pub fn show_sort_dialog(
     selected_count: usize,
     catalog: &Catalog,
 ) -> SortDialogAction {
+    let popup_was_open = egui::Popup::is_any_open(ui.ctx());
     let mut action = SortDialogAction::None;
     let can_sort_selected = selected_count >= 2;
     if !can_sort_selected {
@@ -129,6 +130,18 @@ pub fn show_sort_dialog(
         };
     } else if canc_c {
         action = SortDialogAction::Cancel;
+    } else {
+        let non_text_focused =
+            ui.ctx().memory(|m| m.focused().is_some()) && !ui.ctx().egui_wants_keyboard_input();
+        if !non_text_focused
+            && ui_theme::modal::consume_dialog_key(ui, popup_was_open, egui::Key::Enter)
+        {
+            action = SortDialogAction::Apply {
+                key: state.key,
+                reverse: state.reverse,
+                selected_only: state.selected_only,
+            };
+        }
     }
 
     action

@@ -185,7 +185,7 @@ fn e2e_find_replace_all_find_next_and_replace_one() {
 
     // 2. Replace (one) should replace only row 2.
     commits.lock().expect("lock").clear();
-    let app = click_button_and_pump(app, "Replace next");
+    let app = click_button_and_pump(app, "Replace Next");
     assert_eq!(
         app.shell
             .doc

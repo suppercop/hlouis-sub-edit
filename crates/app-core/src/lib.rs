@@ -58,7 +58,7 @@ use edit_ops::{
     toggle_comment_selected,
 };
 use egui::{Order, Ui};
-use hlouis_tools::{build_style_counts, clean_whitespace, quick_select_by_style};
+use hlouis_tools::{build_style_counts, quick_select_by_style};
 use kara_templater::strip_fx_lines;
 use media::{
     AudioColumnAdapter, AudioProvider, BasicFontProvider, DummyVideoProvider, FontProvider,
@@ -396,6 +396,10 @@ pub struct EditorApp {
     /// Mode B was forced by a recovered second subtitle instead of being chosen by the user.
     pub(crate) second_sub_editable_by_recovery: bool,
     kara_templater_job: Option<KaraTemplaterJob>,
+    /// Tracks `(main_commit_id, second_commit_id)` right after an `Alt+Shift+3` (`Use main timing`)
+    /// commit performed while `EditTarget::Main` is active so `Ctrl+Z`/`Ctrl+Y` reverts/reapplies it.
+    pub(crate) cross_doc_undo_pair: Option<(u64, u64)>,
+    pub(crate) cross_doc_redo_pair: Option<(u64, u64)>,
 }
 
 struct SaveDestinationObservation {
@@ -891,6 +895,8 @@ impl EditorApp {
             pending_drop_batch: None,
             second_sub_editable_by_recovery: false,
             kara_templater_job: None,
+            cross_doc_undo_pair: None,
+            cross_doc_redo_pair: None,
         }
         .init_headless_shell()
     }
@@ -1058,20 +1064,89 @@ impl EditorApp {
         }
     }
 
-    /// Refreshes `self.clipboard` from `shell.pending_paste_text` or `self.clipboard_reader` if
-    /// non-empty, preserving the existing internal clipboard otherwise (`Opus #28`).
+    /// Refreshes `self.clipboard` from `shell.pending_paste_text` or `self.clipboard_reader`.
+    /// When the OS clipboard returns `Some(text)` (even empty or whitespace), `self.clipboard`
+    /// updates to `text` (`W24 #8`); internal fallback is kept only when `clipboard_reader` is
+    /// `None` or returns `None` (`Opus #28`).
     pub(crate) fn refresh_clipboard_from_host(&mut self) {
-        if let Some(ext) = self.shell.pending_paste_text.take()
-            && !ext.trim().is_empty()
-        {
+        if let Some(ext) = self.shell.pending_paste_text.take() {
             self.clipboard = ext;
         } else if let Some(reader) = self.clipboard_reader
             && let Some(os_text) = reader()
-            && !os_text.trim().is_empty()
         {
             self.clipboard = os_text;
         }
-        self.shell.clipboard_preview_lines = self.clipboard.lines().count();
+        self.shell.clipboard_preview_lines = self
+            .clipboard
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .count();
+    }
+
+    pub(crate) fn clear_cross_doc_undo_state(&mut self) {
+        self.cross_doc_undo_pair = None;
+        self.cross_doc_redo_pair = None;
+        self.shell.cross_doc_undo_desc = None;
+        self.shell.cross_doc_redo_desc = None;
+    }
+
+    pub(crate) fn record_cross_doc_undo_pair(&mut self, main_cid: u64, sec_cid: u64) {
+        self.cross_doc_undo_pair = Some((main_cid, sec_cid));
+        self.cross_doc_redo_pair = None;
+        self.sync_cross_doc_undo_menu_labels();
+    }
+
+    pub(crate) fn sync_cross_doc_undo_menu_labels(&mut self) {
+        if second_sub_bridge::edit_target_is_second(self) {
+            self.clear_cross_doc_undo_state();
+            return;
+        }
+        let Some(ref sec) = self.second_sub else {
+            self.clear_cross_doc_undo_state();
+            return;
+        };
+        if sec.mode != second_sub::SecondSubMode::Editable {
+            self.clear_cross_doc_undo_state();
+            return;
+        }
+        let pair = (self.shell.doc.commit_id(), sec.doc.commit_id());
+        if self.cross_doc_undo_pair == Some(pair) && sec.doc.can_undo() {
+            self.shell.cross_doc_undo_desc = Some("Use main timing");
+        } else {
+            self.cross_doc_undo_pair = None;
+            self.shell.cross_doc_undo_desc = None;
+        }
+        if self.cross_doc_redo_pair == Some(pair) && sec.doc.can_redo() {
+            self.shell.cross_doc_redo_desc = Some("Use main timing");
+        } else {
+            self.cross_doc_redo_pair = None;
+            self.shell.cross_doc_redo_desc = None;
+        }
+    }
+
+    fn refresh_editbox_original_snapshot_for_active(&mut self, second_target: bool) {
+        let text = if second_target {
+            self.second_sub.as_ref().and_then(|sec| {
+                let row = sec.doc.active_line()?;
+                sec.doc
+                    .script()
+                    .events_section()?
+                    .get_event(row)
+                    .map(|ev| ev.text().to_owned())
+            })
+        } else {
+            self.shell.doc.active_line().and_then(|row| {
+                self.shell
+                    .doc
+                    .script()
+                    .events_section()?
+                    .get_event(row)
+                    .map(|ev| ev.text().to_owned())
+            })
+        };
+        if let Some(txt) = text {
+            self.shell.editbox.refresh_original_snapshot(&txt);
+        }
     }
 
     /// Resets the editor to a fresh blank ASS script.
@@ -5099,12 +5174,16 @@ impl EditorApp {
         cmd_id: &str,
         from_pending_queue: bool,
     ) -> Result<(), AppError> {
-        let grid = &self.shell.grid.model;
-        if matches!(cmd_id, "edit/line/delete" | "edit/line/cut")
-            && (self.shell.doc.selection().is_empty()
-                || (grid.has_filter_mask() && grid.visible_row_count() == 0))
+        if self.shell.is_filtered_empty()
+            && ui_shell::AppShell::command_requires_visible_row(cmd_id)
         {
-            // A row command cannot fall back to a hidden selection, or queue an empty Cut.
+            self.shell.notify_filter_no_visible_rows();
+            return Ok(());
+        }
+        if matches!(cmd_id, "edit/line/delete" | "edit/line/cut")
+            && self.shell.doc.selection().is_empty()
+        {
+            // A row command cannot fall back to an empty selection, or queue an empty Cut.
             return Ok(());
         }
         if self.shell.video.is_approximate()
@@ -5202,8 +5281,8 @@ impl EditorApp {
             }
             return Ok(());
         }
+        self.commit_pending_editbox_time_if_needed();
         if cmd_id != "edit/undo" && cmd_id != "edit/redo" {
-            self.commit_pending_editbox_time_if_needed();
             let _ = self.shell.doc.flush_amend();
             if let Some(ref mut sec) = self.second_sub {
                 let _ = sec.doc.flush_amend();
@@ -5220,7 +5299,9 @@ impl EditorApp {
                 if second_sub_bridge::edit_target_is_second(self)
                     && let Some(ref mut sec) = self.second_sub
                 {
+                    let desc = sec.doc.undo_description().map(str::to_owned);
                     if sec.undo().map_err(|e| AppError::Document(e.to_string()))? {
+                        self.shell.editbox.clear_pending_input_flags();
                         let _ = self.shell.editbox.invalidate_if_external_commit(&sec.doc);
                         self.shell.editbox.active_line = None;
                         self.shell.editbox.invalidate_cache();
@@ -5230,24 +5311,64 @@ impl EditorApp {
                             .as_ref()
                             .map(|pb| pb.timecodes().clone());
                         self.shell.editbox.sync_active_line(&sec.doc, tc.as_ref());
+                        self.refresh_editbox_original_snapshot_for_active(true);
+                        self.shell.grid.scroll_to_active();
                         self.second_sub_range_sync_key = None;
                         second_sub_bridge::update_second_sub_dirty_menu_flags(self);
                         if second_sub_bridge::video_target_is_second(self) {
                             self.transport.invalidate();
                         }
-                        let sec_lbl = self
-                            .shell
-                            .catalog
-                            .get("dlg-styles-second-target")
-                            .unwrap_or("second subtitle")
-                            .to_owned();
+                        let loc_desc = match desc.as_deref() {
+                            Some(d) => ui_shell::localize_undo_description(d, &self.shell.catalog)
+                                .into_owned(),
+                            None => self
+                                .shell
+                                .catalog
+                                .get("dlg-styles-second-target")
+                                .unwrap_or("second subtitle")
+                                .to_owned(),
+                        };
                         self.shell.status_message = self.fmt_msg(
                             "status-undo",
-                            &[("desc", &sec_lbl)],
-                            "Undo (second subtitle)",
+                            &[("desc", &loc_desc)],
+                            &format!("Undo: {loc_desc}"),
                         );
                     }
                     return Ok(());
+                }
+                let _ = self.shell.doc.flush_amend();
+                let main_cid = self.shell.doc.commit_id();
+                if let Some((exp_main, exp_sec)) = self.cross_doc_undo_pair
+                    && exp_main == main_cid
+                    && let Some(ref mut sec) = self.second_sub
+                    && sec.mode == second_sub::SecondSubMode::Editable
+                    && sec.doc.commit_id() == exp_sec
+                    && sec.doc.can_undo()
+                {
+                    let desc = sec.doc.undo_description().map(str::to_owned);
+                    if sec.undo().map_err(|e| AppError::Document(e.to_string()))? {
+                        sec.sync_index();
+                        let new_sec_cid = sec.doc.commit_id();
+                        self.cross_doc_undo_pair = None;
+                        self.cross_doc_redo_pair = Some((main_cid, new_sec_cid));
+                        self.second_sub_range_sync_key = None;
+                        second_sub_bridge::update_second_sub_dirty_menu_flags(self);
+                        if second_sub_bridge::video_target_is_second(self) {
+                            self.transport.invalidate();
+                        }
+                        self.sync_cross_doc_undo_menu_labels();
+                        let loc_desc = ui_shell::localize_undo_description(
+                            desc.as_deref().unwrap_or("Use main timing"),
+                            &self.shell.catalog,
+                        )
+                        .into_owned();
+                        self.shell.status_message = self.fmt_msg(
+                            "status-undo",
+                            &[("desc", &loc_desc)],
+                            &format!("Undo: {loc_desc}"),
+                        );
+                        return Ok(());
+                    }
                 }
                 if let Some((desc, backing_changed)) = self
                     .shell
@@ -5258,6 +5379,7 @@ impl EditorApp {
                     if backing_changed {
                         mkv_host::activate_mkv_history_side(self);
                     }
+                    self.shell.editbox.clear_pending_input_flags();
                     let _ = self
                         .shell
                         .editbox
@@ -5265,9 +5387,17 @@ impl EditorApp {
                     self.stage1_tracker
                         .on_undo_to_depth(self.shell.doc.undo_len());
                     self.sync_ui_from_doc();
+                    self.refresh_editbox_original_snapshot_for_active(false);
+                    self.shell.grid.scroll_to_active();
                     self.shell.sync_audio_selection_on_undo_redo();
-                    self.shell.status_message =
-                        self.fmt_msg("status-undo", &[("desc", &desc)], &format!("Undo: {desc}"));
+                    self.sync_cross_doc_undo_menu_labels();
+                    let loc_desc = ui_shell::localize_undo_description(&desc, &self.shell.catalog)
+                        .into_owned();
+                    self.shell.status_message = self.fmt_msg(
+                        "status-undo",
+                        &[("desc", &loc_desc)],
+                        &format!("Undo: {loc_desc}"),
+                    );
                 }
             }
             "edit/redo" => {
@@ -5275,7 +5405,9 @@ impl EditorApp {
                 if second_sub_bridge::edit_target_is_second(self)
                     && let Some(ref mut sec) = self.second_sub
                 {
+                    let desc = sec.doc.redo_description().map(str::to_owned);
                     if sec.redo().map_err(|e| AppError::Document(e.to_string()))? {
+                        self.shell.editbox.clear_pending_input_flags();
                         let _ = self.shell.editbox.invalidate_if_external_commit(&sec.doc);
                         self.shell.editbox.active_line = None;
                         self.shell.editbox.invalidate_cache();
@@ -5285,24 +5417,64 @@ impl EditorApp {
                             .as_ref()
                             .map(|pb| pb.timecodes().clone());
                         self.shell.editbox.sync_active_line(&sec.doc, tc.as_ref());
+                        self.refresh_editbox_original_snapshot_for_active(true);
+                        self.shell.grid.scroll_to_active();
                         self.second_sub_range_sync_key = None;
                         second_sub_bridge::update_second_sub_dirty_menu_flags(self);
                         if second_sub_bridge::video_target_is_second(self) {
                             self.transport.invalidate();
                         }
-                        let sec_lbl = self
-                            .shell
-                            .catalog
-                            .get("dlg-styles-second-target")
-                            .unwrap_or("second subtitle")
-                            .to_owned();
+                        let loc_desc = match desc.as_deref() {
+                            Some(d) => ui_shell::localize_undo_description(d, &self.shell.catalog)
+                                .into_owned(),
+                            None => self
+                                .shell
+                                .catalog
+                                .get("dlg-styles-second-target")
+                                .unwrap_or("second subtitle")
+                                .to_owned(),
+                        };
                         self.shell.status_message = self.fmt_msg(
                             "status-redo",
-                            &[("desc", &sec_lbl)],
-                            "Redo (second subtitle)",
+                            &[("desc", &loc_desc)],
+                            &format!("Redo: {loc_desc}"),
                         );
                     }
                     return Ok(());
+                }
+                let _ = self.shell.doc.flush_amend();
+                let main_cid = self.shell.doc.commit_id();
+                if let Some((exp_main, exp_sec)) = self.cross_doc_redo_pair
+                    && exp_main == main_cid
+                    && let Some(ref mut sec) = self.second_sub
+                    && sec.mode == second_sub::SecondSubMode::Editable
+                    && sec.doc.commit_id() == exp_sec
+                    && sec.doc.can_redo()
+                {
+                    let desc = sec.doc.redo_description().map(str::to_owned);
+                    if sec.redo().map_err(|e| AppError::Document(e.to_string()))? {
+                        sec.sync_index();
+                        let new_sec_cid = sec.doc.commit_id();
+                        self.cross_doc_redo_pair = None;
+                        self.cross_doc_undo_pair = Some((main_cid, new_sec_cid));
+                        self.second_sub_range_sync_key = None;
+                        second_sub_bridge::update_second_sub_dirty_menu_flags(self);
+                        if second_sub_bridge::video_target_is_second(self) {
+                            self.transport.invalidate();
+                        }
+                        self.sync_cross_doc_undo_menu_labels();
+                        let loc_desc = ui_shell::localize_undo_description(
+                            desc.as_deref().unwrap_or("Use main timing"),
+                            &self.shell.catalog,
+                        )
+                        .into_owned();
+                        self.shell.status_message = self.fmt_msg(
+                            "status-redo",
+                            &[("desc", &loc_desc)],
+                            &format!("Redo: {loc_desc}"),
+                        );
+                        return Ok(());
+                    }
                 }
                 if let Some((desc, backing_changed)) = self
                     .shell
@@ -5313,6 +5485,7 @@ impl EditorApp {
                     if backing_changed {
                         mkv_host::activate_mkv_history_side(self);
                     }
+                    self.shell.editbox.clear_pending_input_flags();
                     let _ = self
                         .shell
                         .editbox
@@ -5320,9 +5493,17 @@ impl EditorApp {
                     self.stage1_tracker
                         .on_redo_to_depth(self.shell.doc.undo_len());
                     self.sync_ui_from_doc();
+                    self.refresh_editbox_original_snapshot_for_active(false);
+                    self.shell.grid.scroll_to_active();
                     self.shell.sync_audio_selection_on_undo_redo();
-                    self.shell.status_message =
-                        self.fmt_msg("status-redo", &[("desc", &desc)], &format!("Redo: {desc}"));
+                    self.sync_cross_doc_undo_menu_labels();
+                    let loc_desc = ui_shell::localize_undo_description(&desc, &self.shell.catalog)
+                        .into_owned();
+                    self.shell.status_message = self.fmt_msg(
+                        "status-redo",
+                        &[("desc", &loc_desc)],
+                        &format!("Redo: {loc_desc}"),
+                    );
                 }
             }
             "subtitle/insert/before" => {
@@ -5535,7 +5716,7 @@ impl EditorApp {
                     self.notify_cat("status-recombine-done", "Recombined subtitle lines");
                 }
             }
-            "edit/revert" => {
+            "edit/revert" | "edit/revert_confirmed" => {
                 if let Some(path) = self.current_path.clone() {
                     self.preserving_second_on_revert = true;
                     let res = self.open_file(&path);
@@ -5544,9 +5725,12 @@ impl EditorApp {
                     }
                     self.preserving_second_on_revert = false;
                     res?;
+                    self.shell.editbox.clear_pending_input_flags();
                     if let Some(ref mut sec) = self.second_sub {
                         sec.sync_main_classes_from(self.shell.grid.model.line_class_index());
                     }
+                    let target_sec = second_sub_bridge::edit_target_is_second(self);
+                    self.refresh_editbox_original_snapshot_for_active(target_sec);
                     second_sub_bridge::update_second_sub_dirty_menu_flags(self);
                     let name = self.shell.script_name.clone();
                     let msg = self.fmt_msg(
@@ -5841,10 +6025,13 @@ impl EditorApp {
                     .events_section()
                     .and_then(|s| s.get_event(active))
                     .map_or("", AssEvent::text);
-                let byte_pos = ui_dialogs_extra::resolve_split_byte_offset(
-                    text,
-                    self.shell.editbox.cursor_char_index(),
-                );
+                // Guard against misreading the SecondSub EditBox caret when splitting a Main line.
+                let cursor_char = if second_sub_bridge::edit_target_is_second(self) {
+                    None
+                } else {
+                    self.shell.editbox.cursor_char_index()
+                };
+                let byte_pos = ui_dialogs_extra::resolve_split_byte_offset(text, cursor_char);
                 let preserve = cmd_id == "edit/line/split/preserve";
                 let mode = if preserve {
                     SplitMode::PreserveTimes(byte_pos)
@@ -5867,10 +6054,35 @@ impl EditorApp {
                 if sel_set.is_empty() {
                     sel_set.insert(active);
                 }
+                let before_count = self
+                    .shell
+                    .doc
+                    .script()
+                    .events_section()
+                    .map_or(0, ass_core::EventsSection::event_count);
                 let cmd = split_selected_by_karaoke(self.shell.doc.script(), &sel_set)
                     .map_err(|e| AppError::Edit(e.to_string()))?;
-                if !matches!(&cmd, EditCommand::Batch(v) if v.is_empty()) {
+                if matches!(&cmd, EditCommand::Batch(v) if v.is_empty()) {
+                    self.notify_cat(
+                        "status-split-karaoke-none",
+                        "Split by karaoke: no karaoke syllables found in selection.",
+                    );
+                } else {
                     self.commit_and_sync("split lines (karaoke)", cmd, CommitType::ORDER)?;
+                    let after_count = self
+                        .shell
+                        .doc
+                        .script()
+                        .events_section()
+                        .map_or(0, ass_core::EventsSection::event_count);
+                    let created = after_count.saturating_sub(before_count).max(1);
+                    let cnt = created.to_string();
+                    let msg = self.fmt_msg(
+                        "status-split-karaoke-done",
+                        &[("count", &cnt)],
+                        &format!("Split {created} line(s) by karaoke."),
+                    );
+                    self.notify_status(msg);
                 }
             }
             "edit/find_next" | "subtitle/find/next" => {
@@ -5883,15 +6095,18 @@ impl EditorApp {
             }
             "hlouis/select_by_style" => {
                 let rep = quick_select_by_style(self.shell.doc.script(), active, false);
-                let filtered_sel: Vec<usize> =
+                let (has_filter, filtered_sel) =
                     if let Some(vis) = self.shell.grid.model.visible_slice() {
-                        rep.selection
-                            .iter()
-                            .copied()
-                            .filter(|r| vis.binary_search(r).is_ok())
-                            .collect()
+                        (
+                            true,
+                            rep.selection
+                                .iter()
+                                .copied()
+                                .filter(|r| vis.binary_search(r).is_ok())
+                                .collect::<Vec<usize>>(),
+                        )
                     } else {
-                        rep.selection
+                        (false, rep.selection)
                     };
                 if !filtered_sel.is_empty() {
                     let next_active = rep
@@ -5903,51 +6118,32 @@ impl EditorApp {
                         .grid
                         .model
                         .set_selection(next_active, &filtered_sel);
+                    self.shell.editbox.invalidate_cache();
+                    self.sync_audio_selection_from_active_line();
                 }
-                self.shell.status_message =
-                    if self.shell.catalog.locale() == i18n_catalog::Locale::Vi {
-                        rep.message_vi
+                self.shell.status_message = if has_filter {
+                    if filtered_sel.is_empty() {
+                        self.shell
+                            .catalog
+                            .get("status-style-select-none")
+                            .unwrap_or("Select by Style: no matching lines.")
+                            .to_owned()
                     } else {
-                        rep.message_en
-                    };
+                        let cnt = filtered_sel.len().to_string();
+                        self.fmt_msg(
+                            "status-style-selected-count",
+                            &[("count", &cnt)],
+                            &format!("Selected {} line(s) by style", filtered_sel.len()),
+                        )
+                    }
+                } else if self.shell.catalog.locale() == i18n_catalog::Locale::Vi {
+                    rep.message_vi
+                } else {
+                    rep.message_en
+                };
             }
             "hlouis/clean_whitespace" => {
-                let vis_opt = self.shell.grid.model.visible_slice();
-                let mut sel_set: BTreeSet<usize> = if let Some(vis) = vis_opt {
-                    if sel.is_empty() {
-                        vis.iter().copied().collect()
-                    } else {
-                        sel.iter()
-                            .copied()
-                            .filter(|r| vis.binary_search(r).is_ok())
-                            .collect()
-                    }
-                } else {
-                    sel.iter().copied().collect()
-                };
-                if vis_opt.is_some() && sel_set.is_empty() {
-                    sel_set = BTreeSet::new();
-                }
-                if vis_opt.is_none() || !sel_set.is_empty() {
-                    let rep = clean_whitespace(
-                        self.shell.doc.script(),
-                        &sel_set,
-                        self.shell.dialogs.hlouis_clean_opts,
-                    );
-                    if rep.changed_count > 0 {
-                        self.commit_and_sync(
-                            "HLouis clean whitespace",
-                            rep.command,
-                            CommitType::TEXT,
-                        )?;
-                    }
-                    self.shell.status_message =
-                        if self.shell.catalog.locale() == i18n_catalog::Locale::Vi {
-                            rep.message_vi
-                        } else {
-                            rep.message_en
-                        };
-                }
+                self.shell.execute_command("hlouis/clean_whitespace");
             }
             "automation/template_doctor" => {
                 self.shell.dialogs.template_diags = lint_script(self.shell.doc.script());
@@ -5973,6 +6169,21 @@ impl EditorApp {
                         fixed.command,
                         CommitType::TEXT,
                     )?;
+                    let cnt = fixed.fixed_lines.to_string();
+                    let msg = self.fmt_msg(
+                        "status-doctor-fixed-all",
+                        &[("count", &cnt)],
+                        &format!(
+                            "Template Doctor: applied {} safe fix(es).",
+                            fixed.fixed_lines
+                        ),
+                    );
+                    self.notify_status(msg);
+                } else {
+                    self.notify_cat(
+                        "status-doctor-fixed-none",
+                        "Template Doctor: no safe fixes to apply.",
+                    );
                 }
             }
             "automation/kara_templater/apply" => {
@@ -6918,6 +7129,8 @@ impl EditorApp {
         let active = vec_sel.first().copied();
         self.shell.doc.set_selection(active, &vec_sel);
         self.shell.grid.model.set_selection(active, &vec_sel);
+        self.shell.editbox.invalidate_cache();
+        self.sync_audio_selection_from_active_line();
         Ok(vec_sel.len())
     }
 
@@ -7750,6 +7963,9 @@ impl EditorApp {
     }
 
     fn show_shell_with_bridges(&mut self, ui: &mut Ui, clock: &dyn Clock) {
+        if ui.ctx().input(|i| i.pointer.secondary_clicked()) {
+            self.refresh_clipboard_from_host();
+        }
         let is_export_open = matches!(self.shell.dialogs.open, Some(ActiveDialog::Export));
         if is_export_open {
             automation_bridge::ensure_loaded(self);
@@ -12807,6 +13023,13 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
             .collapse_internal_spaces = true;
         split_app
             .execute_command("hlouis/clean_whitespace")
+            .expect("open clean whitespace vi");
+        assert_eq!(
+            split_app.shell.dialogs.open,
+            Some(ActiveDialog::HlouisCleanWhitespace)
+        );
+        split_app
+            .execute_command("dialog/hlouis_clean/apply")
             .expect("clean whitespace vi");
         assert!(
             !split_app.shell.status_message.is_empty(),

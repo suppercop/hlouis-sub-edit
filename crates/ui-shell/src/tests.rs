@@ -2073,7 +2073,7 @@ fn w9_p3_audio_view_help_menus_and_vi_parity() {
     harness.get_by_label("Phụ đề").click();
     harness.run();
     assert!(harness.query_by_label("Xếp thứ tự dòng...").is_some());
-    assert!(harness.query_by_label("Tác vụ phụ đề thứ hai").is_some());
+    assert!(harness.query_by_label("Tác vụ phụ đề phụ").is_some());
 }
 
 fn assert_esc_cancels_prompt_and_preferences(shell: &mut AppShell) {

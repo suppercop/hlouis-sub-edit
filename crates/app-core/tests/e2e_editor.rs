@@ -159,6 +159,12 @@ fn e2e_open_ass_edit_shift_undo_redo_clean_and_save() {
 
     app.shell.dialogs.hlouis_clean_opts.collapse_internal_spaces = true;
     app.execute_command("hlouis/clean_whitespace")
+        .expect("open clean dialog");
+    assert_eq!(
+        app.shell.dialogs.open,
+        Some(ui_dialogs::ActiveDialog::HlouisCleanWhitespace)
+    );
+    app.execute_command("dialog/hlouis_clean/apply")
         .expect("clean");
     assert_eq!(
         app.shell.doc.script().events().next().expect("ev").text(),

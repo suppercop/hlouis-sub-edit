@@ -457,6 +457,21 @@ impl AsciiGalleyCache {
         ((col_cx + col_w - pill_left) + 4.0).clamp(0.0, col_w)
     }
 
+    /// Returns the horizontal screen span `(pill_left, pill_right)` of a collapsed fold's
+    /// `[+N]` pill badge for hit-testing (`#N5`), or `None` when hidden. Zero allocations.
+    #[inline]
+    pub(crate) fn fold_badge_x_range(
+        &self,
+        hidden_count: usize,
+        col_cx: f32,
+        col_w: f32,
+        ppp: f32,
+    ) -> Option<(f32, f32)> {
+        let (_, _, _, pill_left, pill_right) =
+            self.layout_fold_badge(hidden_count, col_cx, col_w, ppp)?;
+        (pill_right > pill_left + 8.0).then_some((pill_left, pill_right))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn push_fold_badge(
         &self,

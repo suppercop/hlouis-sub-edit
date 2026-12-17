@@ -186,6 +186,8 @@ pub(crate) fn sync_pre_show(app: &mut EditorApp) {
         app.shell.video.show_second_sub_on_video = false;
         app.shell.style_manager.second_sub_available = false;
         app.shell.style_manager.target_second_sub = false;
+        app.shell.editbox.target_row_unmapped = false;
+        app.sync_cross_doc_undo_menu_labels();
         return;
     };
 
@@ -224,6 +226,7 @@ pub(crate) fn sync_pre_show(app: &mut EditorApp) {
         }
         sec.set_edit_target(EditTarget::Main);
         app.shell.editbox.set_target_doc_slot(0);
+        app.shell.editbox.target_row_unmapped = false;
         app.shell.editbox.invalidate_cache();
         for err in errs {
             app.notify_error(err);
@@ -276,6 +279,7 @@ pub(crate) fn sync_pre_show(app: &mut EditorApp) {
         app.shell.audio.second_sub_range_ms = None;
         app.second_sub_range_sync_key = None;
     }
+    app.sync_cross_doc_undo_menu_labels();
 }
 
 fn process_pending_second_sort(app: &mut EditorApp) {
@@ -283,6 +287,7 @@ fn process_pending_second_sort(app: &mut EditorApp) {
     else {
         return;
     };
+    app.commit_pending_editbox_time_if_needed();
     let mut sorted_key = false;
     let mut raw_err: Option<String> = None;
     let mut invalidate_editbox = false;
@@ -905,7 +910,9 @@ impl EditorApp {
             }
         }
         self.shell.editbox.set_target_doc_slot(0);
+        self.shell.editbox.target_row_unmapped = false;
         self.shell.editbox.invalidate_cache();
+        self.clear_cross_doc_undo_state();
         if ctrl.path.is_none() {
             self.second_sub_untitled_seq = self.second_sub_untitled_seq.saturating_add(1);
         }
@@ -1075,11 +1082,16 @@ impl EditorApp {
             }
             if sec.edit_target == EditTarget::Second {
                 self.shell.editbox.set_target_doc_slot(0);
+                self.shell.editbox.target_row_unmapped = false;
                 self.shell.editbox.invalidate_cache();
             }
         }
         self.shell.second_sub_ui.editable = mode == SecondSubMode::Editable;
         self.second_sub_editable_by_recovery = false;
+        if mode == SecondSubMode::ReferenceOnly {
+            self.shell.editbox.target_row_unmapped = false;
+            self.clear_cross_doc_undo_state();
+        }
         if let Some(ref mut sec) = self.second_sub {
             sec.set_mode(mode);
             self.second_sub_range_sync_key = None;
@@ -1117,6 +1129,7 @@ impl EditorApp {
             ));
         }
         let mut switched_second = false;
+        let mut target_unmapped = false;
         if let Some(ref mut sec) = self.second_sub {
             if need_flush {
                 sec.doc.break_coalescing();
@@ -1131,26 +1144,28 @@ impl EditorApp {
             }
             sec.set_edit_target(target);
             switched_second = sec.edit_target == EditTarget::Second;
-            if switched_second
-                && let Some(row) = self.shell.doc.active_line()
-                && let Some(main_ev) = self
-                    .shell
-                    .doc
-                    .script()
-                    .events_section()
-                    .and_then(|s| s.get_event(row))
-                && let Some(hit) = sec.best_match_for_main_event(row, main_ev)
-            {
-                sec.doc
-                    .set_selection(Some(hit.second_row), &[hit.second_row]);
+            if switched_second {
+                sec.sync_index();
+                let matched = self.shell.doc.active_line().and_then(|row| {
+                    let main_ev = self.shell.doc.script().events_section()?.get_event(row)?;
+                    sec.best_match_for_main_event(row, main_ev)
+                        .map(|h| h.second_row)
+                });
+                if let Some(sec_row) = matched {
+                    sec.doc.set_selection(Some(sec_row), &[sec_row]);
+                } else {
+                    target_unmapped = true;
+                }
             }
         }
         if self.second_sub.is_some() {
             self.shell
                 .editbox
                 .set_target_doc_slot(u8::from(switched_second));
+            self.shell.editbox.target_row_unmapped = switched_second && target_unmapped;
             self.shell.editbox.invalidate_cache();
         }
+        self.sync_cross_doc_undo_menu_labels();
         for err in errs {
             self.notify_error(err);
         }
@@ -1180,9 +1195,11 @@ impl EditorApp {
             sec.set_edit_target(EditTarget::Main);
         }
         self.shell.editbox.set_target_doc_slot(0);
+        self.shell.editbox.target_row_unmapped = false;
         if was_second {
             self.shell.editbox.invalidate_cache();
         }
+        self.sync_cross_doc_undo_menu_labels();
         for err in errs {
             self.notify_error(err);
         }
@@ -1243,12 +1260,33 @@ impl EditorApp {
         }
     }
 
-    /// Button 1 (`Alt+Shift+1`): copies matched second-subtitle text into the active main line
-    /// (one undo step in the MAIN undo stack).
+    fn collect_second_sub_target_main_rows(&self) -> Vec<usize> {
+        let mut rows: Vec<usize> = self.shell.doc.selection().to_vec();
+        if rows.is_empty()
+            && let Some(active) = self.shell.doc.active_line()
+        {
+            rows.push(active);
+        }
+        if let Some(vis) = self.shell.grid.model.visible_slice() {
+            rows.retain(|r| vis.binary_search(r).is_ok());
+        }
+        rows.sort_unstable();
+        rows.dedup();
+        rows
+    }
+
+    /// Button 1 (`Alt+Shift+1`): copies matched second-subtitle text into the selected main line(s)
+    /// (one atomic undo step in the MAIN undo stack).
     pub fn second_sub_copy_text(&mut self) -> Result<bool, AppError> {
-        let Some(row) = self.shell.doc.active_line() else {
+        if self.shell.is_filtered_empty() {
+            self.shell.notify_filter_no_visible_rows();
             return Ok(false);
-        };
+        }
+        self.commit_pending_editbox_time_if_needed();
+        let rows = self.collect_second_sub_target_main_rows();
+        if rows.is_empty() {
+            return Ok(false);
+        }
         self.shell
             .doc
             .flush_amend()
@@ -1263,20 +1301,35 @@ impl EditorApp {
             ))
         })?;
         sec.sync_index();
-        let Some(cmd) = sec.build_copy_text_to_main_cmd(self.shell.doc.script(), row, None) else {
-            return Ok(false);
+        let main_script = self.shell.doc.script();
+        let mut cmds = Vec::with_capacity(rows.len());
+        for &row in &rows {
+            if let Some(cmd) = sec.build_copy_text_to_main_cmd(main_script, row, None) {
+                cmds.push(cmd);
+            }
+        }
+        let cmd = match cmds.len() {
+            0 => return Ok(false),
+            1 => cmds.pop().unwrap_or(EditCommand::Batch(Vec::new())),
+            _ => EditCommand::Batch(cmds),
         };
         self.commit_and_sync("Copy text from second subtitle", cmd, CommitType::TEXT)?;
         Ok(true)
     }
 
-    /// Button 2 (`Alt+Shift+2`): applies matched second-subtitle timing to the active main line
-    /// (one undo step in MAIN; scales `\k` tags proportionally in centiseconds if present, and
+    /// Button 2 (`Alt+Shift+2`): applies matched second-subtitle timing to the selected main line(s)
+    /// (one atomic undo step in MAIN; scales `\k` tags proportionally in centiseconds if present, and
     /// records `AudioOrTyped` Stage-1 provenance).
     pub fn second_sub_use_second_timing(&mut self) -> Result<bool, AppError> {
-        let Some(row) = self.shell.doc.active_line() else {
+        if self.shell.is_filtered_empty() {
+            self.shell.notify_filter_no_visible_rows();
             return Ok(false);
-        };
+        }
+        self.commit_pending_editbox_time_if_needed();
+        let rows = self.collect_second_sub_target_main_rows();
+        if rows.is_empty() {
+            return Ok(false);
+        }
         self.shell
             .doc
             .flush_amend()
@@ -1291,10 +1344,17 @@ impl EditorApp {
             ))
         })?;
         sec.sync_index();
-        let Some(cmd) =
-            sec.build_use_second_timing_for_main_cmd(self.shell.doc.script(), row, None)
-        else {
-            return Ok(false);
+        let main_script = self.shell.doc.script();
+        let mut cmds = Vec::with_capacity(rows.len());
+        for &row in &rows {
+            if let Some(cmd) = sec.build_use_second_timing_for_main_cmd(main_script, row, None) {
+                cmds.push(cmd);
+            }
+        }
+        let cmd = match cmds.len() {
+            0 => return Ok(false),
+            1 => cmds.pop().unwrap_or(EditCommand::Batch(Vec::new())),
+            _ => EditCommand::Batch(cmds),
         };
         let tracked = self.collect_time_edits_for_cmd(&cmd, |_, _, _| {
             crate::reconcile::TimingProvenance::AudioOrTyped
@@ -1308,35 +1368,57 @@ impl EditorApp {
         Ok(true)
     }
 
-    /// Button 3 (`Alt+Shift+3`, Mode B only): applies active main line timing to the matched
-    /// second-subtitle line (one undo step in SECOND; scales `\k` tags proportionally if present).
+    /// Button 3 (`Alt+Shift+3`, Mode B only): applies selected main line timing(s) to the matched
+    /// second-subtitle line(s) (one atomic undo step in SECOND; scales `\k` tags proportionally if
+    /// present; records cross-document Undo when invoked while editing Main so `Ctrl+Z` reverts it).
     pub fn second_sub_use_main_timing(&mut self) -> Result<bool, AppError> {
-        let Some(row) = self.shell.doc.active_line() else {
+        if self.shell.is_filtered_empty() {
+            self.shell.notify_filter_no_visible_rows();
             return Ok(false);
-        };
+        }
+        self.commit_pending_editbox_time_if_needed();
+        let rows = self.collect_second_sub_target_main_rows();
+        if rows.is_empty() {
+            return Ok(false);
+        }
         self.shell
             .doc
             .flush_amend()
             .map_err(|e| AppError::Document(self.format_document_error(&e)))?;
-        let Some(ref mut sec) = self.second_sub else {
-            return Ok(false);
+        let main_cid = self.shell.doc.commit_id();
+        let (changed, sec_cid, was_target_second) = {
+            let Some(ref mut sec) = self.second_sub else {
+                return Ok(false);
+            };
+            sec.doc.flush_amend().map_err(|e| {
+                AppError::Document(crate::EditorApp::format_document_error_with_catalog(
+                    &self.shell.catalog,
+                    &e,
+                ))
+            })?;
+            let updated = sec
+                .apply_main_timings_to_second(self.shell.doc.script(), &rows)
+                .map_err(|e| AppError::Edit(e.to_string()))?;
+            (
+                updated.len(),
+                sec.doc.commit_id(),
+                sec.mode == SecondSubMode::Editable && sec.edit_target == EditTarget::Second,
+            )
         };
-        sec.doc.flush_amend().map_err(|e| {
-            AppError::Document(crate::EditorApp::format_document_error_with_catalog(
-                &self.shell.catalog,
-                &e,
-            ))
-        })?;
-        let res = sec
-            .apply_main_timing_to_second(self.shell.doc.script(), row, None)
-            .map_err(|e| AppError::Edit(e.to_string()))?;
-        if res.is_some() {
+        if changed > 0 {
             self.second_sub_range_sync_key = None;
+            update_second_sub_dirty_menu_flags(self);
+            if was_target_second {
+                self.shell.editbox.invalidate_cache();
+                self.clear_cross_doc_undo_state();
+            } else {
+                self.record_cross_doc_undo_pair(main_cid, sec_cid);
+            }
             if video_target_is_second(self) {
                 self.transport.invalidate();
             }
         }
-        Ok(res.is_some())
+        Ok(changed > 0)
     }
 
     /// Saves the second subtitle to its current path (Mode B only).
@@ -1762,7 +1844,9 @@ impl EditorApp {
         self.shell.style_manager.second_sub_available = false;
         self.shell.style_manager.target_second_sub = false;
         self.shell.editbox.set_target_doc_slot(0);
+        self.shell.editbox.target_row_unmapped = false;
         self.shell.editbox.invalidate_cache();
+        self.clear_cross_doc_undo_state();
         if was_video_second {
             self.transport.invalidate();
         }

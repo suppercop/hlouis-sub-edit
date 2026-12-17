@@ -1336,6 +1336,39 @@ fn render_tracker_import_tab(
     action
 }
 
+fn show_clip_shape_params_grid(ui: &mut Ui, cfg: &mut ClipShapeConfig, catalog: &Catalog) {
+    let scale_lbl = catalog
+        .get("dlg-auto-clip-scale")
+        .unwrap_or("Subpixel scale (\\p):");
+    let blur_lbl = catalog
+        .get("dlg-auto-clip-blur")
+        .unwrap_or("Shape blur (\\blur):");
+    let kb_before = ui.ctx().egui_wants_keyboard_input();
+    let mut drag_lost_focus = false;
+    egui::Grid::new("clip_shape_grid")
+        .num_columns(2)
+        .spacing([10.0, 6.0])
+        .show(ui, |ui| {
+            ui.label(scale_lbl);
+            let rs = ui.add(DragValue::new(&mut cfg.scale).range(1..=8));
+            drag_lost_focus |= rs.lost_focus();
+            rs.widget_info(|| labeled_drag_info(ui.is_enabled(), f64::from(cfg.scale), scale_lbl));
+            ui.end_row();
+
+            ui.label(blur_lbl);
+            let rb = ui.add(DragValue::new(&mut cfg.blur).range(0.0..=50.0).speed(0.1));
+            drag_lost_focus |= rb.lost_focus();
+            rb.widget_info(|| labeled_drag_info(ui.is_enabled(), f64::from(cfg.blur), blur_lbl));
+            ui.end_row();
+        });
+    let kb_after = ui.ctx().egui_wants_keyboard_input();
+    if (drag_lost_focus || (kb_before && !kb_after))
+        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+    {
+        let _ = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+    }
+}
+
 /// Renders [`crate::ActiveDialog::ClipShape`].
 pub fn show_clip_shape_dialog(
     ui: &mut Ui,
@@ -1369,36 +1402,13 @@ pub fn show_clip_shape_dialog(
         );
         ui.add_space(6.0);
 
-        let scale_lbl = catalog
-            .get("dlg-auto-clip-scale")
-            .unwrap_or("Subpixel scale (\\p):");
-        let blur_lbl = catalog
-            .get("dlg-auto-clip-blur")
-            .unwrap_or("Shape blur (\\blur):");
         cyber_card_visuals(
             ui,
             catalog
                 .get("dlg-auto-clip-params")
                 .unwrap_or("Shape Parameters"),
             |ui| {
-                egui::Grid::new("clip_shape_grid")
-                    .num_columns(2)
-                    .spacing([10.0, 6.0])
-                    .show(ui, |ui| {
-                        ui.label(scale_lbl);
-                        let rs = ui.add(DragValue::new(&mut cfg.scale).range(1..=8));
-                        rs.widget_info(|| {
-                            labeled_drag_info(ui.is_enabled(), f64::from(cfg.scale), scale_lbl)
-                        });
-                        ui.end_row();
-
-                        ui.label(blur_lbl);
-                        let rb = ui.add(DragValue::new(&mut cfg.blur).range(0.0..=50.0).speed(0.1));
-                        rb.widget_info(|| {
-                            labeled_drag_info(ui.is_enabled(), f64::from(cfg.blur), blur_lbl)
-                        });
-                        ui.end_row();
-                    });
+                show_clip_shape_params_grid(ui, cfg, catalog);
                 ui.add_space(4.0);
                 ui.checkbox(
                     &mut cfg.insert_below_layer,
@@ -1467,11 +1477,15 @@ pub fn show_svg_import_dialog(
                         action = Some(DialogAction::BrowseSvgFile);
                     }
                     if let Some(path) = &st.source_path {
-                        ui.label(
-                            RichText::new(path)
-                                .small()
-                                .color(rgba(palette.text_secondary)),
-                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(path)
+                                    .small()
+                                    .color(rgba(palette.text_secondary)),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(path);
                     }
                 });
                 ui.add_space(4.0);

@@ -805,15 +805,38 @@ impl EditorApp {
         let ass_text = self.render_ass_text();
         self.video.set_subtitles_with_epoch(ass_text, epoch);
         let _ = self.composite_dummy_video_if_needed();
-        let pattern = if cfg.checkerboard {
+        let pattern_key = if cfg.checkerboard {
+            "dummy-pattern-checkerboard"
+        } else {
+            "dummy-pattern-solid"
+        };
+        let pattern_fallback = if cfg.checkerboard {
             "checkerboard"
         } else {
             "solid"
         };
-        self.notify_status(format!(
-            "Dummy video: {w}x{h}, {:.3} fps, {frame_count} frames ({pattern})",
-            cfg.fps
-        ));
+        let pattern = self
+            .shell
+            .catalog
+            .get(pattern_key)
+            .unwrap_or(pattern_fallback)
+            .to_owned();
+        let w_s = w.to_string();
+        let h_s = h.to_string();
+        let fps_s = format!("{:.3}", cfg.fps);
+        let frames_s = frame_count.to_string();
+        let msg = self.fmt_msg(
+            "status-dummy-video-loaded",
+            &[
+                ("w", &w_s),
+                ("h", &h_s),
+                ("fps", &fps_s),
+                ("frames", &frames_s),
+                ("pattern", &pattern),
+            ],
+            &format!("Dummy video: {w}x{h} @ {fps_s} fps ({frame_count} frames, {pattern})"),
+        );
+        self.notify_status(msg);
     }
 
     /// Applies stream Display Matrix rotation (`0`/`90`/`180`/`270` degrees clockwise) unless
@@ -1683,6 +1706,21 @@ impl EditorApp {
                 "Video ready: {}x{}, {} frames",
                 meta.width, meta.height, meta.frame_count
             ));
+            if let Some(name) = self
+                .video_path
+                .as_deref()
+                .and_then(Path::file_name)
+                .and_then(std::ffi::OsStr::to_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+            {
+                let msg = self.fmt_msg(
+                    "status-video-opened",
+                    &[("name", &name)],
+                    &format!("Opened video: {name}"),
+                );
+                self.shell.status_message = msg;
+            }
         }
     }
 
@@ -1787,6 +1825,15 @@ impl EditorApp {
 
     /// Processes a media event delivered by a background video/audio provider.
     pub fn handle_media_event(&mut self, ev: MediaEvent) {
+        let inferred_audio_err = matches!(ev, MediaEvent::Error(_))
+            && self.audio.is_some()
+            && !self.shell.has_loaded_audio()
+            && self.audio.as_deref().is_some_and(|a| a.duration_ms() == 0)
+            && self.shell.video_indexing_progress.is_none();
+        self.handle_media_event_from(ev, inferred_audio_err);
+    }
+
+    fn handle_media_event_from(&mut self, ev: MediaEvent, from_audio: bool) {
         match ev {
             MediaEvent::VideoReady(meta) => self.handle_video_ready_event(&meta),
 
@@ -1865,7 +1912,15 @@ impl EditorApp {
                 self.shell.audio_indexing_progress = None;
                 self.shell.audio_indexing_ratio = None;
                 self.shell.indexing_progress = None;
-                self.notify_error(e);
+                if from_audio
+                    && (!self.shell.has_loaded_audio()
+                        || self.audio.as_deref().is_some_and(|a| a.duration_ms() == 0))
+                {
+                    self.close_audio();
+                }
+                if self.notice.as_deref() != Some(e.as_str()) {
+                    self.notify_error(e);
+                }
             }
         }
     }
@@ -1916,11 +1971,20 @@ impl EditorApp {
         }
         let mut events = Vec::new();
         self.video.poll(&mut events);
+        let audio_start = events.len();
         if let Some(a) = self.audio.as_mut() {
             a.poll(&mut events);
         }
-        for ev in events {
-            self.handle_media_event(ev);
+        let mut last_err: Option<String> = None;
+        for (idx, ev) in events.into_iter().enumerate() {
+            let from_audio = idx >= audio_start;
+            if let MediaEvent::Error(ref msg) = ev {
+                if last_err.as_deref() == Some(msg.as_str()) {
+                    continue;
+                }
+                last_err = Some(msg.clone());
+            }
+            self.handle_media_event_from(ev, from_audio);
         }
 
         self.poll_scene_detection();
@@ -2404,6 +2468,9 @@ impl EditorApp {
             self.shell.doc.set_selection(Some(idx), &[idx]);
             self.shell.grid.model.set_selection(Some(idx), &[idx]);
             self.shell.grid.scroll_to_active();
+            if let Some(ref mut sec) = self.second_sub {
+                self.shell.sync_second_sub_edit_target_for_main(sec);
+            }
         }
     }
 
@@ -2655,6 +2722,7 @@ impl EditorApp {
 
     /// Detaches any loaded video/dummy provider and resets display rotation/tracking state.
     pub fn close_video(&mut self) {
+        let had_video = self.shell.has_loaded_video() || self.video_path.is_some();
         self.commit_pending_editbox_time_if_needed();
         self.stop_playback();
         self.scene_detect.cancel();
@@ -2681,6 +2749,15 @@ impl EditorApp {
         self.dismiss_audio_choice();
         self.transport.invalidate();
         self.rebuild_markers();
+        if had_video {
+            let msg = self
+                .shell
+                .catalog
+                .get("status-video-closed")
+                .unwrap_or("Closed video.")
+                .to_owned();
+            self.notify_status(msg);
+        }
     }
 
     /// View-only reattaches preserve speech overlays. A new source or track must not.

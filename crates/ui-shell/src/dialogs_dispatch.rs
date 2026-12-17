@@ -5,7 +5,8 @@ use crate::file_menu_state::UnsavedPendingAction;
 use ass_core::{EditCommand, EventKind, ScriptFile};
 use hlouis_tools::{
     apply_auto_leadin, apply_blur_and_glow, apply_clip_shape, apply_fadeworks, clean_override_tags,
-    clean_whitespace, find_overlapping_lines, import_svg_to_ass_events, strip_override_tags,
+    clean_whitespace_in_scope, find_overlapping_lines, import_svg_to_ass_events,
+    strip_override_tags,
 };
 use i18n_catalog::Locale;
 use karaskel::{TemplateKind, classify_template_effect};
@@ -177,6 +178,7 @@ impl AppShell {
                     );
                     self.record_dialog_error(msg);
                 } else {
+                    self.style_editor.confirm_commit_succeeded(&updated_name);
                     self.sync_grid_after_structural_edit();
                     self.second_sub_ui.styles_need_second_sync = true;
                     self.sync_script_style_names();
@@ -634,7 +636,12 @@ impl AppShell {
             return;
         }
         let sel: BTreeSet<usize> = self.doc.selection().iter().copied().collect();
-        let report = clean_whitespace(self.doc.script(), &sel, opts);
+        let report = clean_whitespace_in_scope(
+            self.doc.script(),
+            &sel,
+            opts,
+            self.grid.model.visible_slice(),
+        );
         if report.changed_count > 0 {
             if let Err(err) = self.doc.commit(
                 "HLouis clean whitespace",
@@ -914,6 +921,10 @@ impl AppShell {
                         self.file_menu.pending_recent_open = Some(path);
                         self.pending_commands
                             .push("subtitle/open/recent".to_owned());
+                    }
+                    Some(UnsavedPendingAction::Revert) => {
+                        self.pending_commands
+                            .push("edit/revert_confirmed".to_owned());
                     }
                     Some(UnsavedPendingAction::Exit) => {
                         self.pending_commands.push("app/exit/force".to_owned());
