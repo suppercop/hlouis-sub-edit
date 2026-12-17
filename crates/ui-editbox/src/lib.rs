@@ -3746,13 +3746,43 @@ pub fn parse_ass_colour_rgb(raw: &str) -> Option<Color32> {
 
 /// Paints a classic Aegisub `"AB"` colour-picker button: bold `"AB"` in the active style's actual
 #[inline]
+fn wcag_relative_luminance(col: Color32) -> f32 {
+    #[inline]
+    fn lin(c: u8) -> f32 {
+        let u = f32::from(c) / 255.0;
+        if u <= 0.04045 {
+            u / 12.92
+        } else {
+            ((u + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    0.2126 * lin(col.r()) + 0.7152 * lin(col.g()) + 0.0722 * lin(col.b())
+}
+
+#[inline]
+fn wcag_contrast_ratio(l1: f32, l2: f32) -> f32 {
+    (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
+}
+
+/// Picks whichever contrast ink (`DARK_INK` or `LIGHT_INK`, stepping to pure black/white only if
+/// neither reaches WCAG AA `4.5:1`) maximizes WCAG 2.1 relative-luminance contrast against `fill`.
+#[inline]
 fn contrast_ink_for_fill(fill: Color32) -> Color32 {
-    let lum =
-        (u32::from(fill.r()) * 299 + u32::from(fill.g()) * 587 + u32::from(fill.b()) * 114) / 1000;
-    if lum > 140 {
-        Color32::from_rgb(24, 28, 34)
+    const DARK_INK: Color32 = Color32::from_rgb(24, 28, 34);
+    const LIGHT_INK: Color32 = Color32::from_rgb(236, 238, 242);
+    let l_fill = wcag_relative_luminance(fill);
+    let r_dark = wcag_contrast_ratio(wcag_relative_luminance(DARK_INK), l_fill);
+    let r_light = wcag_contrast_ratio(wcag_relative_luminance(LIGHT_INK), l_fill);
+    if r_dark >= r_light {
+        if r_dark >= 4.5 {
+            DARK_INK
+        } else {
+            Color32::BLACK
+        }
+    } else if r_light >= 4.5 {
+        LIGHT_INK
     } else {
-        Color32::from_rgb(236, 238, 242)
+        Color32::WHITE
     }
 }
 
@@ -4927,29 +4957,70 @@ fn render_disabled_row_3(
         |ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
             ui.spacing_mut().interact_size.y = bar_h;
-            for lbl in [
-                catalog.get("editbox-bold-lbl").unwrap_or("Bold"),
-                catalog.get("editbox-italic-lbl").unwrap_or("Italic"),
-                catalog.get("editbox-underline-lbl").unwrap_or("Underline"),
-                catalog.get("editbox-strike-lbl").unwrap_or("Strikeout"),
-                catalog.get("editbox-font-lbl").unwrap_or("Font"),
+            for (glyph, lbl) in [
+                (
+                    RichText::new("B").strong(),
+                    catalog.get("editbox-bold-lbl").unwrap_or("Bold"),
+                ),
+                (
+                    RichText::new("I").italics(),
+                    catalog.get("editbox-italic-lbl").unwrap_or("Italic"),
+                ),
+                (
+                    RichText::new("U").underline(),
+                    catalog.get("editbox-underline-lbl").unwrap_or("Underline"),
+                ),
+                (
+                    RichText::new("S").strikethrough(),
+                    catalog.get("editbox-strike-lbl").unwrap_or("Strikeout"),
+                ),
+                (
+                    RichText::new("fn").italics(),
+                    catalog.get("editbox-font-lbl").unwrap_or("Font"),
+                ),
             ] {
-                let b = ui.add_sized(Vec2::new(24.0, btn_side), egui::Button::new(&lbl[..1]));
+                let b = ui.add_sized(Vec2::new(24.0, btn_side), egui::Button::new(glyph));
                 if a11y_enabled {
                     a11y::set_label(ui.ctx(), b.id, lbl);
                 }
             }
-            let _ = paint_ab_colour_button(
-                ui,
-                DEFAULT_COLOUR_SWATCHES[0],
-                &mut state.render_caches.ab_galleys[0],
-                generation,
-                palette,
-                catalog
-                    .get("editbox-color-1c")
-                    .unwrap_or("Primary colour (\\1c)"),
-                (a11y_enabled, btn_side),
-            );
+            ui.add_space(4.0);
+            for (idx, tip) in [
+                (
+                    0usize,
+                    catalog
+                        .get("editbox-color-1c")
+                        .unwrap_or("Primary colour (\\1c)"),
+                ),
+                (
+                    1usize,
+                    catalog
+                        .get("editbox-color-2c")
+                        .unwrap_or("Secondary colour (\\2c)"),
+                ),
+                (
+                    2usize,
+                    catalog
+                        .get("editbox-color-3c")
+                        .unwrap_or("Outline colour (\\3c)"),
+                ),
+                (
+                    3usize,
+                    catalog
+                        .get("editbox-color-4c")
+                        .unwrap_or("Shadow colour (\\4c)"),
+                ),
+            ] {
+                let _ = paint_ab_colour_button(
+                    ui,
+                    DEFAULT_COLOUR_SWATCHES[idx],
+                    &mut state.render_caches.ab_galleys[idx],
+                    generation,
+                    palette,
+                    tip,
+                    (a11y_enabled, btn_side),
+                );
+            }
             let _ = ui.radio_value(
                 &mut empty_frame_mode,
                 false,
@@ -6377,6 +6448,55 @@ pub fn show_edit_box(
                     &[]
                 };
                 let spell_sig = spell_errors_sig(active_spell);
+                let pre_cursor_sync = pending_cursor_sync.or_else(|| {
+                    state
+                        .pending_external_cursor_sync
+                        .then_some((state.last_sel_start_byte, state.last_sel_end_byte))
+                });
+                if let Some((sel_start, sel_end)) = pre_cursor_sync {
+                    let start_char = byte_to_char_idx(&state.text_buf, sel_start);
+                    let end_char = byte_to_char_idx(&state.text_buf, sel_end);
+                    let mut pre_te = TextEdit::load_state(ui.ctx(), edit_id).unwrap_or_default();
+                    pre_te.cursor.set_char_range(Some(CCursorRange::two(
+                        CCursor::new(start_char),
+                        CCursor::new(end_char),
+                    )));
+                    pre_te.store(ui.ctx(), edit_id);
+                }
+                let pre_te_sel_bytes = TextEdit::load_state(ui.ctx(), edit_id)
+                    .and_then(|st| st.cursor.char_range())
+                    .and_then(|r| {
+                        let p_c: usize = r.primary.index.into();
+                        let s_c: usize = r.secondary.index.into();
+                        (p_c != s_c).then(|| {
+                            let pb = char_to_byte_idx(&state.text_buf, p_c);
+                            let sb = char_to_byte_idx(&state.text_buf, s_c);
+                            (pb.min(sb), pb.max(sb))
+                        })
+                    })
+                    .or_else(|| {
+                        let lo = state.last_sel_start_byte;
+                        let hi = state.last_sel_end_byte;
+                        (lo < hi
+                            && hi <= state.text_buf.len()
+                            && state.text_buf.is_char_boundary(lo)
+                            && state.text_buf.is_char_boundary(hi))
+                        .then_some((lo, hi))
+                    });
+                let sec_event_this_frame = ui.ctx().input(|i| {
+                    i.pointer.button_down(egui::PointerButton::Secondary)
+                        || i.pointer.button_pressed(egui::PointerButton::Secondary)
+                        || i.pointer.button_released(egui::PointerButton::Secondary)
+                        || i.events.iter().any(|ev| {
+                            matches!(
+                                ev,
+                                egui::Event::PointerButton {
+                                    button: egui::PointerButton::Secondary,
+                                    ..
+                                }
+                            )
+                        })
+                });
                 let frame_resp = egui::Frame::new()
                     .fill(bg_fill)
                     .corner_radius(CornerRadius::same(2))
@@ -6457,22 +6577,6 @@ pub fn show_edit_box(
                                 g
                             };
 
-                        let pre_cursor_sync = pending_cursor_sync.or_else(|| {
-                            state
-                                .pending_external_cursor_sync
-                                .then_some((state.last_sel_start_byte, state.last_sel_end_byte))
-                        });
-                        if let Some((sel_start, sel_end)) = pre_cursor_sync {
-                            let start_char = byte_to_char_idx(&state.text_buf, sel_start);
-                            let end_char = byte_to_char_idx(&state.text_buf, sel_end);
-                            let mut pre_te =
-                                TextEdit::load_state(ui.ctx(), edit_id).unwrap_or_default();
-                            pre_te.cursor.set_char_range(Some(CCursorRange::two(
-                                CCursor::new(start_char),
-                                CCursor::new(end_char),
-                            )));
-                            pre_te.store(ui.ctx(), edit_id);
-                        }
                         let mut text_scroll = egui::ScrollArea::vertical()
                             .id_salt(("editbox_text_scroll", state.target_doc_slot))
                             .auto_shrink([false, false])
@@ -6574,9 +6678,34 @@ pub fn show_edit_box(
                 // toolbar clicks (B/I/U/S/AB/fn) preserve selection even when TextEdit gains focus
                 // on the following frame.
                 state.pending_external_cursor_sync = focus_handoff_pending && cursor_sync.is_some();
+                let sec_pointer_in_box = sec_event_this_frame
+                    && ui.ctx().input(|i| {
+                        i.pointer
+                            .interact_pos()
+                            .or_else(|| i.pointer.latest_pos())
+                            .is_none_or(|p| text_box_rect.contains(p))
+                    });
+                let preserve_sel_on_secondary = !output.response.changed()
+                    && (output.response.secondary_clicked() || sec_pointer_in_box)
+                    && output
+                        .cursor_range
+                        .is_some_and(|r| r.primary.index == r.secondary.index);
                 if let Some((sel_start, sel_end)) = cursor_sync {
                     let start_char = byte_to_char_idx(&state.text_buf, sel_start);
                     let end_char = byte_to_char_idx(&state.text_buf, sel_end);
+                    te_state.cursor.set_char_range(Some(CCursorRange::two(
+                        CCursor::new(start_char),
+                        CCursor::new(end_char),
+                    )));
+                    te_state_dirty = true;
+                } else if preserve_sel_on_secondary && let Some((pre_lo, pre_hi)) = pre_te_sel_bytes
+                {
+                    // Right-clicking inside Subtitle Text must keep any active selection intact so
+                    // context-menu Cut / Copy stay enabled and the highlight stays visible (`#8`).
+                    state.last_sel_start_byte = pre_lo;
+                    state.last_sel_end_byte = pre_hi;
+                    let start_char = byte_to_char_idx(&state.text_buf, pre_lo);
+                    let end_char = byte_to_char_idx(&state.text_buf, pre_hi);
                     te_state.cursor.set_char_range(Some(CCursorRange::two(
                         CCursor::new(start_char),
                         CCursor::new(end_char),
@@ -6946,6 +7075,8 @@ pub fn show_edit_box(
                         te_state_dirty = true;
                         state.set_tokenizer_for_text_buf();
                         let _ = doc.amend_text(line_idx, "cut", &state.text_buf);
+                        state.pending_external_cursor_sync = true;
+                        state.request_focus = true;
                         text_only_changed = true;
                     }
                 } else if ctx_paste {
@@ -6968,6 +7099,7 @@ pub fn show_edit_box(
                         CCursor::new(total_c),
                     )));
                     te_state_dirty = true;
+                    state.pending_external_cursor_sync = true;
                     state.request_focus = true;
                 }
 

@@ -5832,3 +5832,255 @@ fn w24_n6_assert_color_dialog_for_theme(spec: ThemeSpec) {
     );
     assert_eq!(shared.borrow().1.color_dialog.rgb_u8, [0x88, 0xFF, 0x00]);
 }
+
+#[test]
+fn w24_r1_8_context_menu_cut_and_copy_stay_enabled_on_right_click_over_selection() {
+    for locale in [Locale::En, Locale::Vi] {
+        w24_r1_8_assert_for_locale(locale);
+    }
+}
+
+fn w24_r1_8_assert_for_locale(locale: Locale) {
+    use egui_kittest::kittest::{NodeT as _, Queryable as _};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let mut script = ScriptFile::new_default();
+    script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(200),
+            "First gap line",
+        ));
+    let mut doc = DocumentController::new(script);
+    doc.set_selection(Some(0), &[0]);
+    let _ = doc.amend_text(0, "typing", "First gap line!");
+    let shared = Rc::new(RefCell::new((doc, EditBoxState::default())));
+    let shared_ui = Rc::clone(&shared);
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(locale);
+    let sub_lbl = cat
+        .get("editbox-subtitle-text")
+        .unwrap_or("Subtitle Text")
+        .to_owned();
+    let cut_lbl = cat.get("editbox-ctx-cut").unwrap_or("Cut").to_owned();
+    let copy_lbl = cat.get("editbox-ctx-copy").unwrap_or("Copy").to_owned();
+    let undo_lbl = cat.get("menu-edit-undo").unwrap_or("Undo").to_owned();
+    let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+    let mut fonts_set = false;
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(780.0, 260.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            if !fonts_set {
+                ui.ctx().set_fonts(fonts.clone());
+                fonts_set = true;
+            }
+            let mut g = shared_ui.borrow_mut();
+            let (ref mut doc, ref mut st) = *g;
+            let _ = show_edit_box(ui, doc, st, None, &pal, &cat);
+        });
+    h.run();
+
+    // 1. Ctrl+A inside Subtitle Text, then perform a real 2-frame secondary click inside it.
+    h.get_by_label(sub_lbl.as_str()).focus();
+    h.run();
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.run();
+    let sub_rect = h.get_by_label(sub_lbl.as_str()).rect();
+    let click_pos = egui::pos2(sub_rect.min.x + 28.0, sub_rect.min.y + 12.0);
+    h.input_mut().events.extend([
+        egui::Event::PointerMoved(click_pos),
+        egui::Event::PointerButton {
+            pos: click_pos,
+            button: egui::PointerButton::Secondary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]);
+    h.run();
+    h.input_mut().events.push(egui::Event::PointerButton {
+        pos: click_pos,
+        button: egui::PointerButton::Secondary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run();
+
+    let cut_btn = h.get_by_label(cut_lbl.as_str());
+    let copy_btn = h.get_by_label(copy_lbl.as_str());
+    assert!(
+        !cut_btn.accesskit_node().is_disabled(),
+        "#8 ({locale:?}): Cut must remain enabled when right-clicking over selected text"
+    );
+    assert!(
+        !copy_btn.accesskit_node().is_disabled(),
+        "#8 ({locale:?}): Copy must remain enabled when right-clicking over selected text"
+    );
+
+    // Clicking Cut removes the selected text and calls break_coalescing so Undo reverts ONLY Cut.
+    cut_btn.click();
+    h.run();
+    assert_eq!(shared.borrow().0.effective_event_text(0), Some(""));
+    h.get_by_label(sub_lbl.as_str()).click_secondary();
+    h.run();
+    h.get_by_label(undo_lbl.as_str()).click();
+    h.run();
+    assert_eq!(
+        shared.borrow().0.effective_event_text(0),
+        Some("First gap line!"),
+        "#8 ({locale:?}): Undo after context Cut must revert ONLY the Cut, preserving prior typing"
+    );
+
+    // 2. Partial word selection (`gap `) + right-click preserves partial selection for Cut/Copy.
+    w24_r1_8_assert_partial_sel_cut(&mut h, &shared, &sub_lbl, &cut_lbl, &copy_lbl);
+}
+
+fn w24_r1_8_assert_partial_sel_cut(
+    h: &mut Harness<'_>,
+    shared: &std::rc::Rc<std::cell::RefCell<(DocumentController, EditBoxState)>>,
+    sub_lbl: &str,
+    cut_lbl: &str,
+    copy_lbl: &str,
+) {
+    use egui_kittest::kittest::{NodeT as _, Queryable as _};
+    h.get_by_label(sub_lbl).focus();
+    h.run();
+    h.key_press(egui::Key::Home);
+    h.run();
+    for _ in 0..6 {
+        h.key_press(egui::Key::ArrowRight);
+        h.run();
+    }
+    for _ in 0..4 {
+        h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::ArrowRight);
+        h.run();
+    }
+    h.get_by_label(sub_lbl).click_secondary();
+    h.run();
+    assert!(!h.get_by_label(copy_lbl).accesskit_node().is_disabled());
+    h.get_by_label(cut_lbl).click();
+    h.run();
+    assert_eq!(
+        shared.borrow().0.effective_event_text(0),
+        Some("First line!")
+    );
+}
+
+#[test]
+fn w24_r1_4_contrast_ink_for_fill_meets_wcag_aa_including_magenta() {
+    fn channel_lin(c: u8) -> f64 {
+        let u = f64::from(c) / 255.0;
+        if u <= 0.04045 {
+            u / 12.92
+        } else {
+            ((u + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    fn rel_lum(col: Color32) -> f64 {
+        0.2126 * channel_lin(col.r())
+            + 0.7152 * channel_lin(col.g())
+            + 0.0722 * channel_lin(col.b())
+    }
+    fn wcag_ratio(a: Color32, b: Color32) -> f64 {
+        let la = rel_lum(a);
+        let lb = rel_lum(b);
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    let mag = Color32::from_rgb(255, 0, 255);
+    assert_eq!(
+        contrast_ink_for_fill(mag),
+        Color32::from_rgb(24, 28, 34),
+        "#4: Magenta (255,0,255) must select dark ink (5.45:1) instead of light ink (2.70:1)"
+    );
+
+    let colors = [
+        ("Green", Color32::from_rgb(0, 255, 0)),
+        ("Blue", Color32::from_rgb(0, 0, 255)),
+        ("Yellow", Color32::from_rgb(255, 255, 0)),
+        ("Magenta", mag),
+        ("Cyan", Color32::from_rgb(0, 255, 255)),
+        ("Red", Color32::from_rgb(255, 0, 0)),
+        ("White", Color32::from_rgb(255, 255, 255)),
+        ("Black", Color32::from_rgb(0, 0, 0)),
+    ];
+    for (name, fill) in colors {
+        let ink = contrast_ink_for_fill(fill);
+        let ratio = wcag_ratio(ink, fill);
+        assert!(
+            ratio >= 4.5,
+            "#4: contrast ink {ink:?} on {name} {fill:?} yielded WCAG contrast {ratio:.2}:1 (< 4.5:1)"
+        );
+    }
+}
+
+#[test]
+fn w24_r1_e1_disabled_row3_vi_no_panic_and_renders_all_four_ab_buttons() {
+    use egui_kittest::kittest::{NodeT as _, Queryable as _};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    for locale in [Locale::En, Locale::Vi] {
+        let script = ScriptFile::new_default();
+        let doc = DocumentController::new(script);
+        let st = EditBoxState::default();
+        let shared = Rc::new(RefCell::new((doc, st)));
+        let shared_ui = Rc::clone(&shared);
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cat = Catalog::for_locale(locale);
+        let tip1 = cat
+            .get("editbox-color-1c")
+            .unwrap_or("Primary colour (\\1c)")
+            .to_owned();
+        let tip2 = cat
+            .get("editbox-color-2c")
+            .unwrap_or("Secondary colour (\\2c)")
+            .to_owned();
+        let tip3 = cat
+            .get("editbox-color-3c")
+            .unwrap_or("Outline colour (\\3c)")
+            .to_owned();
+        let tip4 = cat
+            .get("editbox-color-4c")
+            .unwrap_or("Shadow colour (\\4c)")
+            .to_owned();
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+        let mut fonts_set = false;
+        let mut h = Harness::builder()
+            .with_size(Vec2::new(780.0, 260.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !fonts_set {
+                    ui.ctx().set_fonts(fonts.clone());
+                    fonts_set = true;
+                }
+                let mut g = shared_ui.borrow_mut();
+                let (ref mut doc, ref mut st) = *g;
+                let _ = show_edit_box(ui, doc, st, None, &pal, &cat);
+            });
+        h.run();
+
+        for tip in [&tip1, &tip2, &tip3, &tip4] {
+            let btn = h.query_by_label(tip.as_str()).unwrap_or_else(|| {
+                panic!("disabled Row 3 ({locale:?}) must render AB button {tip:?}")
+            });
+            assert!(btn.accesskit_node().is_disabled());
+        }
+        let glyphs: Vec<&str> = ["B", "I", "U", "S", "fn"]
+            .into_iter()
+            .filter(|g| {
+                h.output()
+                    .shapes
+                    .iter()
+                    .any(|cs| matches!(&cs.shape, egui::Shape::Text(t) if t.galley.text() == *g))
+            })
+            .collect();
+        assert_eq!(
+            glyphs,
+            vec!["B", "I", "U", "S", "fn"],
+            "disabled Row 3 ({locale:?}) must render fixed B/I/U/S/fn glyphs rather than sliced locale labels"
+        );
+    }
+}
