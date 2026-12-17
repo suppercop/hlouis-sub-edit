@@ -7084,4 +7084,278 @@ mod tests {
         .expect("eof outcome");
         assert_eq!(eof_outcome, PriorityBlockOutcome::EofEmpty);
     }
+
+    fn write_test_wav_with_declared_frames(
+        path: &Path,
+        sample_rate: u32,
+        declared_frames: usize,
+        actual_frames: usize,
+    ) {
+        let claimed_data_bytes =
+            u32::try_from(declared_frames.saturating_mul(2)).expect("claimed bytes");
+        let mut wav = Vec::with_capacity(44 + actual_frames * 2);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&claimed_data_bytes.saturating_add(36).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&claimed_data_bytes.to_le_bytes());
+        for i in 0..actual_frames {
+            let s = i16::try_from((i % 200) as isize - 100).unwrap_or(0);
+            wav.extend_from_slice(&s.to_le_bytes());
+        }
+        std::fs::write(path, &wav).expect("write test wav");
+    }
+
+    fn drive_native_audio_to_completion(audio: &mut NativeAudio) -> Vec<MediaEvent> {
+        let mut events = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            audio.poll(&mut events);
+            if audio.thread.as_ref().is_none_or(JoinHandle::is_finished) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if let Some(handle) = audio.thread.take() {
+            let _ = handle.join();
+        }
+        audio.poll(&mut events);
+        events
+    }
+
+    fn find_audio_test_ffmpeg() -> Option<PathBuf> {
+        std::env::var_os("HLOUIS_FFMPEG")
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                let native = std::env::var("HLOUIS_NATIVE_DIR").map_or_else(
+                    |_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.native"),
+                    PathBuf::from,
+                );
+                let exe = native.join("tools").join("ffmpeg.exe");
+                exe.exists().then_some(exe)
+            })
+    }
+
+    fn assert_clean_audio_completes(path: &Path, label: &str) {
+        let ctx = egui::Context::default();
+        let mut audio = NativeAudio::stream_track_with_options_and_provider(
+            path,
+            -1,
+            &ctx,
+            NativeAudioControl::new(),
+            64,
+            1,
+            crate::ProviderPreference::BestSource,
+        )
+        .expect(label);
+        let events = drive_native_audio_to_completion(&mut audio);
+        assert!(
+            !events.iter().any(|e| matches!(e, MediaEvent::Error(_))),
+            "{label}: valid file must not emit MediaEvent::Error: {events:?}"
+        );
+        assert!(
+            audio.loaded.as_ref().is_some_and(|l| l.fully_decoded),
+            "{label}: valid file must complete fully_decoded"
+        );
+        assert!(!audio.is_decoding(), "{label}: must finish decoding");
+    }
+
+    fn assert_ffmpeg_control_clips_complete(dir: &Path) {
+        let Some(ffmpeg) = find_audio_test_ffmpeg() else {
+            return;
+        };
+        let vbr_mp3 = dir.join("vbr_noxing.mp3");
+        if std::process::Command::new(&ffmpeg)
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=1.2",
+                "-c:a",
+                "libmp3lame",
+                "-q:a",
+                "4",
+                "-write_xing",
+                "0",
+            ])
+            .arg(&vbr_mp3)
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            assert_clean_audio_completes(&vbr_mp3, "valid VBR MP3 without Xing");
+        }
+
+        let valid_m4a = dir.join("valid.m4a");
+        let s_m4a = std::process::Command::new(&ffmpeg)
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=1.2",
+                "-c:a",
+                "aac",
+            ])
+            .arg(&valid_m4a)
+            .status()
+            .expect("encode m4a");
+        assert!(s_m4a.success());
+        assert_clean_audio_completes(&valid_m4a, "valid AAC M4A");
+
+        let short_audio_mkv = dir.join("short_audio_long_video.mkv");
+        let s_mkv = std::process::Command::new(&ffmpeg)
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=32x32:r=24:d=3.0",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=0.4",
+                "-map",
+                "0:v",
+                "-map",
+                "1:a",
+                "-c:v",
+                "ffv1",
+                "-c:a",
+                "pcm_s16le",
+            ])
+            .arg(&short_audio_mkv)
+            .status()
+            .expect("mux short audio mkv");
+        assert!(s_mkv.success());
+        assert_clean_audio_completes(&short_audio_mkv, "valid short-audio MKV");
+    }
+
+    #[test]
+    fn media_02_truncated_wav_with_long_header_never_marks_fully_decoded_or_done() {
+        const SR: u32 = 48_000;
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // Case A: 10.0s RIFF/data header physically truncated at 0.5s (24,000 frames -> AV_PKT_FLAG_CORRUPT).
+        // Case B: 10.0s RIFF/data header truncated on an exact 4096-byte packet boundary (12,288 frames).
+        for (name, actual_frames) in [
+            ("media02-truncated.wav", 24_000usize),
+            ("media02-truncated-aligned.wav", 12_288usize),
+        ] {
+            let wav_path = dir.path().join(name);
+            write_test_wav_with_declared_frames(&wav_path, SR, 480_000, actual_frames);
+
+            let ctx = egui::Context::default();
+            let mut audio = NativeAudio::stream_track_with_options_and_provider(
+                &wav_path,
+                -1,
+                &ctx,
+                NativeAudioControl::new(),
+                64,
+                1,
+                crate::ProviderPreference::BestSource,
+            )
+            .expect("spawn stream worker");
+            let events = drive_native_audio_to_completion(&mut audio);
+
+            assert!(
+                events.iter().any(|e| matches!(e, MediaEvent::Error(_))),
+                "{name}: truncated WAV must emit MediaEvent::Error instead of silent Done: {events:?}"
+            );
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, MediaEvent::Status(s) if s == "Audio decoded")),
+                "{name}: truncated WAV must never report Status(\"Audio decoded\"): {events:?}"
+            );
+            assert!(
+                audio.loaded.as_ref().is_none_or(|l| !l.fully_decoded),
+                "{name}: truncated WAV must never set loaded.fully_decoded = true"
+            );
+            assert!(
+                !audio.is_decoding(),
+                "{name}: decoding must stop cleanly after truncation error"
+            );
+
+            let bs_err = BestSourceAudio::open_with_progress(
+                &wav_path,
+                &BestSourceOptions {
+                    cache: media::IndexCache::Disabled,
+                    ..BestSourceOptions::default()
+                },
+                &AtomicBool::new(false),
+                |_, _| {},
+            );
+            assert!(
+                bs_err.is_err(),
+                "{name}: BestSourceAudio indexing must also reject truncated WAV"
+            );
+        }
+
+        // Controls: valid WAV, VBR MP3 without Xing, AAC M4A, and short-audio MKV must succeed cleanly.
+        let valid_wav = dir.path().join("valid.wav");
+        write_test_wav_with_declared_frames(&valid_wav, SR, 48_000, 48_000);
+        assert_clean_audio_completes(&valid_wav, "valid WAV");
+        assert_ffmpeg_control_clips_complete(dir.path());
+    }
+
+    #[test]
+    fn media_02_corrupt_header_open_error_is_never_duplicated() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let corrupt_path = dir.path().join("media02-corrupt-hdr.wav");
+        std::fs::write(&corrupt_path, b"RIFF\x24\x00\x00\x00WAVEjunk_not_fmt")
+            .expect("write corrupt wav");
+
+        let ctx = egui::Context::default();
+        let mut audio = NativeAudio::stream_track_with_options_and_provider(
+            &corrupt_path,
+            -1,
+            &ctx,
+            NativeAudioControl::new(),
+            64,
+            1,
+            crate::ProviderPreference::BestSource,
+        )
+        .expect("spawn decode worker");
+        let events = drive_native_audio_to_completion(&mut audio);
+        let error_msg = events
+            .iter()
+            .find_map(|e| match e {
+                MediaEvent::Error(msg) => Some(msg.as_str()),
+                _ => None,
+            })
+            .expect("corrupt header must emit MediaEvent::Error");
+        assert!(
+            error_msg.matches("BestSource error:").count() <= 1,
+            "open error must not duplicate BestSource prefix: {error_msg:?}"
+        );
+
+        let clip_err = match open_native_clip_reader_with_cancel(
+            &corrupt_path,
+            -1,
+            &AtomicBool::new(false),
+            None,
+        ) {
+            Ok(_) => panic!("corrupt WAV must fail open_native_clip_reader_with_cancel"),
+            Err(e) => e,
+        };
+        assert!(
+            clip_err.matches("BestSource error:").count() <= 1,
+            "clip reader open error must not duplicate BestSource prefix: {clip_err:?}"
+        );
+    }
 }
