@@ -3,11 +3,20 @@
 
 use crate::preview::{PreviewBackdrop, StylePreviewCache, StylePreviewTarget};
 use ass_core::{AssStyle, EditCommand, ScriptFile};
-use egui::{Color32, RichText, ScrollArea, Stroke, Ui, Vec2, WidgetInfo};
-use i18n_catalog::Catalog;
+use egui::{
+    Color32, ColorImage, CornerRadius, Id, Key, Modifiers, Popup, PopupAnchor, PopupCloseBehavior,
+    Rect, RectAlign, Response, RichText, Role, ScrollArea, Sense, Shape, Stroke, StrokeKind,
+    TextureHandle, TextureOptions, Ui, Vec2, Widget as _, WidgetInfo, pos2, vec2,
+};
+use i18n_catalog::{Catalog, Locale};
 use std::borrow::Cow;
-use style_editor::{AssColor, BorderStyle, StyleDraft, apply_style_edit};
+use std::fmt::Write as _;
+use style_editor::{
+    AssColor, BorderStyle, StyleDraft, StyleEditorError, apply_style_edit, find_style,
+    insert_new_style,
+};
 use theme::Palette;
+use ui_theme::color_picker::PICKER_SV_SIZE;
 use ui_theme::rgba;
 
 pub use ui_theme::{
@@ -83,12 +92,26 @@ pub enum StyleEditorAction {
 }
 
 const DEFAULT_PREVIEW_BG_RGB: [u8; 3] = [110, 133, 156];
+const PICKER_HUE_HEIGHT: f32 = 18.0;
+const PICKER_GRADIENT_N: u32 = 36;
+const FOOTER_RESERVE_H: f32 = 60.0;
+const DEFAULT_ESTIMATED_BODY_H: f32 = 334.0;
+const DEFAULT_MARGINS_ALIGN_INNER_H: f32 = 78.0;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingScriptCommit {
+    prev_original_name: String,
+    committed_name: String,
+    was_new_style: bool,
+}
 
 /// Persistent UI state for the full Style Editor dialog.
 #[derive(Debug)]
 pub struct StyleEditorState {
     pub target: StyleEditTarget,
     pub draft: StyleDraft,
+    /// `true` when editing a style not yet present in `script.styles()` (inserted on commit).
+    pub is_new_style: bool,
     /// Live filter text inside the installed-only Font family `ComboBox` popup.
     pub font_search: String,
     /// When renaming a script style, propagate the rename to event `Style` fields and `\r` tags.
@@ -103,6 +126,10 @@ pub struct StyleEditorState {
     pub error_message: Option<String>,
     /// Live RGBA texture cache keyed by draft hash.
     pub preview_cache: StylePreviewCache,
+    pending_commit: Option<PendingScriptCommit>,
+    measured_body_h: Option<f32>,
+    margins_align_inner_h: f32,
+    colors_card_rect: Option<Rect>,
 }
 
 impl Default for StyleEditorState {
@@ -121,6 +148,7 @@ impl StyleEditorState {
                 original_name: style.name().to_owned(),
             },
             draft: StyleDraft::from_style(style),
+            is_new_style: false,
             font_search: String::new(),
             propagate_rename: true,
             return_to_manager,
@@ -128,6 +156,10 @@ impl StyleEditorState {
             preview_solid_rgb: DEFAULT_PREVIEW_BG_RGB,
             error_message: None,
             preview_cache: StylePreviewCache::default(),
+            pending_commit: None,
+            measured_body_h: None,
+            margins_align_inner_h: DEFAULT_MARGINS_ALIGN_INNER_H,
+            colors_card_rect: None,
         }
     }
 
@@ -144,6 +176,7 @@ impl StyleEditorState {
                 index,
             },
             draft: StyleDraft::from_style(style),
+            is_new_style: false,
             font_search: String::new(),
             propagate_rename: false,
             return_to_manager: true,
@@ -151,43 +184,131 @@ impl StyleEditorState {
             preview_solid_rgb: DEFAULT_PREVIEW_BG_RGB,
             error_message: None,
             preview_cache: StylePreviewCache::default(),
+            pending_commit: None,
+            measured_body_h: None,
+            margins_align_inner_h: DEFAULT_MARGINS_ALIGN_INNER_H,
+            colors_card_rect: None,
         }
     }
 
-    /// Loads `style_name` from `script` (falling back to the first style or default style).
+    /// Loads `style_name` from `script` (case-insensitive / `*`-stripped lookup; creates a new
+    /// pending style when the requested style or `[V4+ Styles]` section is absent).
     pub fn load_from_script(
         &mut self,
         script: &ScriptFile,
         style_name: Option<&str>,
         return_to_manager: bool,
     ) {
-        let found = style_name
-            .and_then(|n| script.styles().find(|s| s.name() == n))
-            .or_else(|| script.styles().next());
-        let style = found.cloned().unwrap_or_else(AssStyle::default);
+        let req_clean = style_name
+            .map(|n| n.trim_start_matches('*').trim())
+            .filter(|n| !n.is_empty());
+
+        let (style, is_new_style) = if let Some(req) = req_clean {
+            if let Some(existing) = find_style(script, style_name.unwrap_or(req)) {
+                (existing.clone(), false)
+            } else {
+                let mut s = AssStyle::default();
+                s.set_name(req.to_owned());
+                (s, true)
+            }
+        } else if let Some(first) = script.styles().next() {
+            (first.clone(), false)
+        } else {
+            (AssStyle::default(), true)
+        };
+
         self.target = StyleEditTarget::Script {
             original_name: style.name().to_owned(),
         };
         self.draft = StyleDraft::from_style(&style);
+        self.is_new_style = is_new_style;
         self.font_search.clear();
         self.propagate_rename = true;
         self.return_to_manager = return_to_manager;
         self.error_message = None;
+        self.pending_commit = None;
+        self.measured_body_h = None;
         self.preview_cache.invalidate();
+    }
+
+    /// Marks the last script commit as having succeeded in the host document, updating
+    /// `original_name` and clearing `is_new_style`.
+    pub fn confirm_commit_succeeded(&mut self, committed_name: &str) {
+        if matches!(self.target, StyleEditTarget::Script { .. }) {
+            self.target = StyleEditTarget::Script {
+                original_name: committed_name.to_owned(),
+            };
+        }
+        self.is_new_style = false;
+        self.pending_commit = None;
+        self.error_message = None;
+    }
+
+    /// Reconciles a prior unconfirmed script commit with `script` when hosted by a caller that
+    /// applies commands directly without calling [`Self::confirm_commit_succeeded`].
+    fn reconcile_pending_commit(&mut self, script: &ScriptFile) {
+        let Some(pending) = self.pending_commit.take() else {
+            return;
+        };
+        if self.error_message.is_some() {
+            return;
+        }
+        let succeeded = if pending.was_new_style {
+            find_style(script, &pending.committed_name).is_some()
+        } else if pending.committed_name != pending.prev_original_name {
+            script.styles().any(|s| s.name() == pending.committed_name)
+                && !script
+                    .styles()
+                    .any(|s| s.name() == pending.prev_original_name)
+        } else {
+            false
+        };
+        if succeeded {
+            self.confirm_commit_succeeded(&pending.committed_name);
+        }
     }
 
     /// Validates and builds the commit action for the current target.
     pub fn build_commit_action(&mut self, script: &ScriptFile, close: bool) -> StyleEditorAction {
+        self.build_commit_action_with_catalog(script, close, None)
+    }
+
+    /// Validates and builds the commit action, localizing any validation error via `catalog`.
+    pub fn build_commit_action_localized(
+        &mut self,
+        script: &ScriptFile,
+        close: bool,
+        catalog: &Catalog,
+    ) -> StyleEditorAction {
+        self.build_commit_action_with_catalog(script, close, Some(catalog))
+    }
+
+    fn build_commit_action_with_catalog(
+        &mut self,
+        script: &ScriptFile,
+        close: bool,
+        catalog: Option<&Catalog>,
+    ) -> StyleEditorAction {
+        if self.error_message.is_none() {
+            self.reconcile_pending_commit(script);
+        }
         match &self.target {
             StyleEditTarget::Script { original_name } => {
                 let orig = original_name.clone();
-                match apply_style_edit(script, &orig, &mut self.draft, self.propagate_rename) {
+                let res = if self.is_new_style {
+                    insert_new_style(script, &orig, &mut self.draft, self.propagate_rename)
+                } else {
+                    apply_style_edit(script, &orig, &mut self.draft, self.propagate_rename)
+                };
+                match res {
                     Ok(command) => {
                         let updated_name = self.draft.name.clone();
                         self.error_message = None;
-                        self.target = StyleEditTarget::Script {
-                            original_name: updated_name.clone(),
-                        };
+                        self.pending_commit = Some(PendingScriptCommit {
+                            prev_original_name: orig,
+                            committed_name: updated_name.clone(),
+                            was_new_style: self.is_new_style,
+                        });
                         StyleEditorAction::CommitScriptEdit {
                             description: format!("edit style '{updated_name}'"),
                             command,
@@ -196,7 +317,7 @@ impl StyleEditorState {
                         }
                     }
                     Err(err) => {
-                        self.error_message = Some(err.to_string());
+                        self.error_message = Some(format_style_editor_error(&err, catalog));
                         StyleEditorAction::None
                     }
                 }
@@ -206,7 +327,7 @@ impl StyleEditorState {
                 index,
             } => {
                 if let Err(err) = self.draft.validate_and_clamp() {
-                    self.error_message = Some(err.to_string());
+                    self.error_message = Some(format_style_editor_error(&err, catalog));
                     return StyleEditorAction::None;
                 }
                 let mut updated = AssStyle::default();
@@ -220,6 +341,43 @@ impl StyleEditorState {
                 }
             }
         }
+    }
+}
+
+fn format_style_editor_error(err: &StyleEditorError, catalog: Option<&Catalog>) -> String {
+    let Some(cat) = catalog else {
+        return match err {
+            StyleEditorError::DuplicateName(name) => format!("Style name already exists: {name}"),
+            _ => err.to_string(),
+        };
+    };
+    match err {
+        StyleEditorError::DuplicateName(name) => match cat.locale() {
+            Locale::Vi => format!("Tên kiểu đã tồn tại: {name}"),
+            Locale::En => format!("Style name already exists: {name}"),
+        },
+        StyleEditorError::EmptyName => cat
+            .get("dlg-style-ed-invalid-name")
+            .unwrap_or(match cat.locale() {
+                Locale::Vi => "Tên kiểu không được để trống hoặc chứa dấu phẩy.",
+                Locale::En => "Style name cannot be empty or contain commas.",
+            })
+            .to_owned(),
+        StyleEditorError::MissingStylesSection => match cat.locale() {
+            Locale::Vi => "Kịch bản không có phần [V4+ Styles].".to_owned(),
+            Locale::En => "Script has no [V4+ Styles] section.".to_owned(),
+        },
+        StyleEditorError::StyleNotFound(name) => match cat.locale() {
+            Locale::Vi => format!("Không tìm thấy kiểu: {name}"),
+            Locale::En => format!("Style not found: {name}"),
+        },
+    }
+}
+
+fn localized_alpha_tooltip(catalog: &Catalog) -> &'static str {
+    match catalog.locale() {
+        Locale::Vi => "Độ trong suốt Alpha (0 = đục, 255 = trong suốt)",
+        Locale::En => "Alpha transparency (0 = opaque, 255 = transparent)",
     }
 }
 
@@ -292,12 +450,467 @@ fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct InlineColorMem {
+    h: f64,
+    s: f64,
+    v: f64,
+    last_rgb: [u8; 3],
+}
+
+#[derive(Clone, Default)]
+struct InlineHexCache {
+    last_rgb: [u8; 3],
+    hex: String,
+    initialized: bool,
+}
+
+#[derive(Clone)]
+struct InlineSvCache {
+    h_bits: u64,
+    texture: TextureHandle,
+}
+
+fn parse_hex_rgb_flexible(input: &str) -> Option<[u8; 3]> {
+    let trimmed = input.trim();
+    let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some([r, g, b])
+}
+
+fn contrast_for_rgb([r, g, b]: [u8; 3]) -> Color32 {
+    let luma = u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114;
+    if luma < 128_000 {
+        Color32::WHITE
+    } else {
+        Color32::BLACK
+    }
+}
+
+fn build_inline_sv_image(h: f64) -> ColorImage {
+    let width = PICKER_GRADIENT_N as usize + 1;
+    let mut pixels = Vec::with_capacity(width * width);
+    let inv_n = 1.0 / f64::from(PICKER_GRADIENT_N);
+    for yi in 0..=PICKER_GRADIENT_N {
+        let vt = 1.0 - f64::from(yi) * inv_n;
+        for xi in 0..=PICKER_GRADIENT_N {
+            let st = f64::from(xi) * inv_n;
+            let [r, g, b] = hsv_to_srgb(h, st, vt);
+            pixels.push(Color32::from_rgb(r, g, b));
+        }
+    }
+    ColorImage::new([width, width], pixels)
+}
+
+fn build_inline_hue_image() -> ColorImage {
+    let width = PICKER_GRADIENT_N as usize + 1;
+    let inv_n = 1.0 / f64::from(PICKER_GRADIENT_N);
+    let pixels: Vec<Color32> = (0..=PICKER_GRADIENT_N)
+        .map(|i| {
+            let [r, g, b] = hsv_to_srgb(f64::from(i) * inv_n, 1.0, 1.0);
+            Color32::from_rgb(r, g, b)
+        })
+        .collect();
+    ColorImage::new([width, 1], pixels)
+}
+
+fn paint_inline_picker_texture(
+    ui: &Ui,
+    texture: &TextureHandle,
+    dims: [usize; 2],
+    rect: Rect,
+    corner_radius: CornerRadius,
+    outline: Stroke,
+) {
+    let [width, height] = dims;
+    #[allow(clippy::cast_precision_loss)]
+    let inset = vec2(0.5 / width as f32, 0.5 / height as f32);
+    let uv = Rect::from_min_max(inset.to_pos2(), pos2(1.0 - inset.x, 1.0 - inset.y));
+    ui.painter().add(
+        egui::epaint::RectShape::filled(rect, corner_radius, Color32::WHITE)
+            .with_texture(texture.id(), uv),
+    );
+    ui.painter()
+        .rect_stroke(rect, corner_radius, outline, StrokeKind::Inside);
+}
+
+#[allow(clippy::too_many_lines)]
+fn show_style_editor_color_popup_contents(
+    ui: &mut Ui,
+    popup_id: Id,
+    srgb: &mut [u8; 3],
+    catalog: &Catalog,
+) -> bool {
+    let red_lbl = catalog.get("color-picker-red").unwrap_or("Red");
+    let green_lbl = catalog.get("color-picker-green").unwrap_or("Green");
+    let blue_lbl = catalog.get("color-picker-blue").unwrap_or("Blue");
+    let hex_lbl = catalog.get("color-picker-hex").unwrap_or("Hex:");
+    let sv_lbl = catalog
+        .get("color-picker-sv")
+        .unwrap_or("Saturation and Value");
+    let hue_lbl = catalog.get("color-picker-hue").unwrap_or("Hue");
+
+    let mut mem = ui
+        .ctx()
+        .data_mut(|d| d.get_temp::<InlineColorMem>(popup_id))
+        .unwrap_or_else(|| {
+            let (h, s, v) = srgb_to_hsv(*srgb);
+            InlineColorMem {
+                h,
+                s,
+                v,
+                last_rgb: *srgb,
+            }
+        });
+    if mem.last_rgb != *srgb {
+        let (h, s, v) = srgb_to_hsv(*srgb);
+        if s > 0.0 && v > 0.0 {
+            mem.h = h;
+        }
+        mem.s = s;
+        mem.v = v;
+        mem.last_rgb = *srgb;
+    }
+
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        let r_resp = egui::DragValue::new(&mut srgb[0])
+            .speed(0.5)
+            .prefix("R ")
+            .ui(ui);
+        r_resp.widget_info(|| labeled_drag_info(ui.is_enabled(), f64::from(srgb[0]), red_lbl));
+        changed |= r_resp.changed();
+
+        let g_resp = egui::DragValue::new(&mut srgb[1])
+            .speed(0.5)
+            .prefix("G ")
+            .ui(ui);
+        g_resp.widget_info(|| labeled_drag_info(ui.is_enabled(), f64::from(srgb[1]), green_lbl));
+        changed |= g_resp.changed();
+
+        let b_resp = egui::DragValue::new(&mut srgb[2])
+            .speed(0.5)
+            .prefix("B ")
+            .ui(ui);
+        b_resp.widget_info(|| labeled_drag_info(ui.is_enabled(), f64::from(srgb[2]), blue_lbl));
+        changed |= b_resp.changed();
+    });
+    if changed {
+        let (h, s, v) = srgb_to_hsv(*srgb);
+        if s > 0.0 && v > 0.0 {
+            mem.h = h;
+        }
+        mem.s = s;
+        mem.v = v;
+        mem.last_rgb = *srgb;
+    }
+
+    let hex_id = popup_id.with("hex_buf");
+    let mut hex_cache = ui
+        .ctx()
+        .data_mut(|d| d.get_temp::<InlineHexCache>(hex_id))
+        .unwrap_or_default();
+    let hex_widget_id = popup_id.with("hex_edit");
+    let hex_had_focus = ui.ctx().memory(|m| m.has_focus(hex_widget_id));
+    if !hex_cache.initialized || (!hex_had_focus && hex_cache.last_rgb != *srgb) {
+        hex_cache.hex.clear();
+        let _ = write!(
+            &mut hex_cache.hex,
+            "#{:02X}{:02X}{:02X}",
+            srgb[0], srgb[1], srgb[2]
+        );
+        hex_cache.last_rgb = *srgb;
+        hex_cache.initialized = true;
+    }
+    let enter_pressed = ui.input(|i| i.key_pressed(Key::Enter));
+    ui.horizontal(|ui| {
+        let lbl = ui.label(hex_lbl);
+        let resp = ui
+            .add(
+                egui::TextEdit::singleline(&mut hex_cache.hex)
+                    .id(hex_widget_id)
+                    .desired_width(84.0),
+            )
+            .labelled_by(lbl.id);
+        let submit_trigger = resp.changed()
+            || resp.lost_focus()
+            || ((resp.has_focus() || hex_had_focus) && enter_pressed);
+        if submit_trigger {
+            if let Some(parsed) = parse_hex_rgb_flexible(&hex_cache.hex) {
+                if parsed != *srgb {
+                    *srgb = parsed;
+                    let (h, s, v) = srgb_to_hsv(*srgb);
+                    if s > 0.0 && v > 0.0 {
+                        mem.h = h;
+                    }
+                    mem.s = s;
+                    mem.v = v;
+                    mem.last_rgb = *srgb;
+                    changed = true;
+                }
+                hex_cache.last_rgb = parsed;
+                if enter_pressed || resp.lost_focus() {
+                    hex_cache.hex.clear();
+                    let _ = write!(
+                        &mut hex_cache.hex,
+                        "#{:02X}{:02X}{:02X}",
+                        parsed[0], parsed[1], parsed[2]
+                    );
+                }
+            } else if resp.lost_focus() {
+                hex_cache.hex.clear();
+                let _ = write!(
+                    &mut hex_cache.hex,
+                    "#{:02X}{:02X}{:02X}",
+                    srgb[0], srgb[1], srgb[2]
+                );
+                hex_cache.last_rgb = *srgb;
+            }
+            if enter_pressed && (hex_had_focus || resp.has_focus() || resp.lost_focus()) {
+                ui.ctx()
+                    .input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+                resp.request_focus();
+            }
+        }
+    });
+    ui.ctx().data_mut(|d| d.insert_temp(hex_id, hex_cache));
+
+    let (bar_rect, _) =
+        ui.allocate_exact_size(vec2(PICKER_SV_SIZE, PICKER_HUE_HEIGHT), Sense::hover());
+    ui.painter()
+        .rect_filled(bar_rect, 2.0, Color32::from_rgb(srgb[0], srgb[1], srgb[2]));
+
+    let (sv_rect, sv_resp) =
+        ui.allocate_exact_size(Vec2::splat(PICKER_SV_SIZE), Sense::click_and_drag());
+    sv_resp.widget_info(|| WidgetInfo::labeled(Role::Slider, ui.is_enabled(), sv_lbl));
+    if let Some(mpos) = sv_resp.interact_pointer_pos() {
+        let (new_rgb, new_s, new_v) = sv_pointer_to_srgb(mem.h, mpos, sv_rect);
+        mem.s = new_s;
+        mem.v = new_v;
+        if new_rgb != *srgb {
+            *srgb = new_rgb;
+            mem.last_rgb = new_rgb;
+            changed = true;
+        }
+    }
+    if ui.is_rect_visible(sv_rect) {
+        let visuals = ui.style().interact(&sv_resp);
+        let width = PICKER_GRADIENT_N as usize + 1;
+        let h_bits = mem.h.to_bits();
+        let sv_cache_id = sv_resp.id.with("sv_tex_cache");
+        let mut sv_cache = ui
+            .ctx()
+            .data_mut(|d| d.get_temp::<InlineSvCache>(sv_cache_id));
+        let sv_tex = if let Some(entry) = &mut sv_cache {
+            if entry.h_bits != h_bits {
+                entry
+                    .texture
+                    .set(build_inline_sv_image(mem.h), TextureOptions::LINEAR);
+                entry.h_bits = h_bits;
+            }
+            entry.texture.clone()
+        } else {
+            let texture = ui.ctx().load_texture(
+                "style_ed_color_sv",
+                build_inline_sv_image(mem.h),
+                TextureOptions::LINEAR,
+            );
+            sv_cache = Some(InlineSvCache {
+                h_bits,
+                texture: texture.clone(),
+            });
+            texture
+        };
+        if let Some(entry) = sv_cache {
+            ui.ctx().data_mut(|d| d.insert_temp(sv_cache_id, entry));
+        }
+        paint_inline_picker_texture(
+            ui,
+            &sv_tex,
+            [width, width],
+            sv_rect,
+            visuals.corner_radius,
+            visuals.bg_stroke,
+        );
+        #[allow(clippy::cast_possible_truncation)]
+        let cx = sv_rect.left() + (mem.s as f32) * sv_rect.width();
+        #[allow(clippy::cast_possible_truncation)]
+        let cy = sv_rect.bottom() - (mem.v as f32) * sv_rect.height();
+        let picked = Color32::from_rgb(srgb[0], srgb[1], srgb[2]);
+        ui.painter().add(egui::epaint::CircleShape {
+            center: pos2(cx, cy),
+            radius: 7.0,
+            fill: picked,
+            stroke: Stroke::new(1.5, contrast_for_rgb(*srgb)),
+        });
+    }
+
+    let (hue_rect, hue_resp) = ui.allocate_exact_size(
+        vec2(PICKER_SV_SIZE, PICKER_HUE_HEIGHT),
+        Sense::click_and_drag(),
+    );
+    hue_resp.widget_info(|| WidgetInfo::labeled(Role::Slider, ui.is_enabled(), hue_lbl));
+    if let Some(mpos) = hue_resp.interact_pointer_pos() {
+        let new_h = hue_pointer_to_h(mpos, hue_rect);
+        mem.h = new_h;
+        let new_rgb = hsv_to_srgb(mem.h, mem.s, mem.v);
+        if new_rgb != *srgb {
+            *srgb = new_rgb;
+            mem.last_rgb = new_rgb;
+            changed = true;
+        }
+    }
+    if ui.is_rect_visible(hue_rect) {
+        let visuals = ui.style().interact(&hue_resp);
+        let width = PICKER_GRADIENT_N as usize + 1;
+        let hue_cache_id = Id::unique("style_ed_color_hue_tex");
+        let hue_tex = ui
+            .ctx()
+            .data_mut(|d| d.get_temp::<TextureHandle>(hue_cache_id))
+            .unwrap_or_else(|| {
+                let t = ui.ctx().load_texture(
+                    "style_ed_color_hue",
+                    build_inline_hue_image(),
+                    TextureOptions::LINEAR,
+                );
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(hue_cache_id, t.clone()));
+                t
+            });
+        paint_inline_picker_texture(
+            ui,
+            &hue_tex,
+            [width, 1],
+            hue_rect,
+            visuals.corner_radius,
+            visuals.bg_stroke,
+        );
+        #[allow(clippy::cast_possible_truncation)]
+        let hx = hue_rect.left() + (mem.h as f32) * hue_rect.width();
+        let r = hue_rect.height() / 4.0;
+        let hue_rgb = hsv_to_srgb(mem.h, 1.0, 1.0);
+        ui.painter().add(Shape::convex_polygon(
+            vec![
+                pos2(hx, hue_rect.center().y),
+                pos2(hx + r, hue_rect.bottom()),
+                pos2(hx - r, hue_rect.bottom()),
+            ],
+            Color32::from_rgb(hue_rgb[0], hue_rgb[1], hue_rgb[2]),
+            Stroke::new(1.2, contrast_for_rgb(hue_rgb)),
+        ));
+    }
+
+    ui.ctx().data_mut(|d| d.insert_temp(popup_id, mem));
+    changed
+}
+
+#[allow(clippy::too_many_arguments)]
+fn style_editor_color_button(
+    ui: &mut Ui,
+    id_key: &str,
+    a11y_label: &str,
+    srgb: &mut [u8; 3],
+    size: Vec2,
+    preferred_align: RectAlign,
+    alternatives: &'static [RectAlign],
+    anchor_rect_override: Option<Rect>,
+    catalog: &Catalog,
+) -> Response {
+    let popup_id = ui.make_persistent_id(("hlouis_style_ed_color_picker", id_key));
+    let open = Popup::is_id_open(ui.ctx(), popup_id);
+
+    let (rect, mut button_response) = ui.allocate_exact_size(size, Sense::click());
+    button_response.widget_info(|| {
+        let mut info = WidgetInfo::labeled(
+            Role::ColorWell,
+            ui.is_enabled(),
+            if a11y_label.is_empty() {
+                catalog.get("color-picker-color").unwrap_or("Color")
+            } else {
+                a11y_label
+            },
+        );
+        let [r, g, b] = *srgb;
+        info.current_text_value = Some(format!("#{r:02x}{g:02x}{b:02x}ff"));
+        info
+    });
+
+    if ui.is_rect_visible(rect) {
+        let visuals = if open {
+            &ui.visuals().widgets.open
+        } else {
+            ui.style().interact(&button_response)
+        };
+        let draw_rect = rect.expand(visuals.expansion);
+        let stroke_width = 1.0;
+        let corner_radius = visuals.corner_radius;
+        ui.painter().rect_filled(
+            draw_rect.shrink(stroke_width),
+            corner_radius,
+            Color32::from_rgb(srgb[0], srgb[1], srgb[2]),
+        );
+        ui.painter().rect_stroke(
+            draw_rect,
+            corner_radius,
+            (stroke_width, visuals.bg_fill),
+            StrokeKind::Inside,
+        );
+    }
+
+    if ui.style().explanation_tooltips {
+        let hover_lbl = catalog
+            .get("color-picker-hover-edit")
+            .unwrap_or("Click to edit color");
+        button_response = button_response.on_hover_text(hover_lbl);
+    }
+
+    if open || button_response.clicked() {
+        let mut popup = Popup::from_toggle_button_response(&button_response)
+            .id(popup_id)
+            .align(preferred_align)
+            .align_alternatives(alternatives)
+            .gap(6.0)
+            .close_behavior(PopupCloseBehavior::CloseOnClickOutside);
+        if let Some(anchor_rect) = anchor_rect_override {
+            popup = popup.anchor(PopupAnchor::ParentRect(anchor_rect));
+        }
+        popup.show(|ui| {
+            if show_style_editor_color_popup_contents(ui, popup_id, srgb, catalog) {
+                button_response.mark_changed();
+            }
+        });
+    }
+
+    button_response
+}
+
+const STYLE_COLOR_POPUP_ALIGNS: [RectAlign; 4] = [
+    RectAlign::RIGHT_START,
+    RectAlign::RIGHT_END,
+    RectAlign::LEFT_START,
+    RectAlign::TOP_END,
+];
+const PREVIEW_BG_POPUP_ALIGNS: [RectAlign; 3] = [
+    RectAlign::LEFT_END,
+    RectAlign::TOP_END,
+    RectAlign::LEFT_START,
+];
+
+#[allow(clippy::too_many_arguments)]
 fn show_color_column(
     ui: &mut Ui,
+    id_key: &str,
     title: &str,
     alpha_a11y_suffix: &str,
+    alpha_tooltip: &str,
     col: &mut AssColor,
     swatch_w: f32,
+    colors_card_rect: Option<Rect>,
     catalog: &Catalog,
 ) {
     ui.vertical_centered(|ui| {
@@ -305,11 +918,15 @@ fn show_color_column(
         // W22: a header never breaks mid-word ("Secondar/y"); the column budget fits it.
         ui.add(egui::Label::new(title).wrap_mode(egui::TextWrapMode::Extend));
         let mut rgb = [col.r, col.g, col.b];
-        if exact_color_edit_button_srgb_sized_localized(
+        if style_editor_color_button(
             ui,
+            id_key,
             title,
             &mut rgb,
             Vec2::new(swatch_w, 20.0),
+            RectAlign::RIGHT_START,
+            &STYLE_COLOR_POPUP_ALIGNS,
+            colors_card_rect,
             catalog,
         )
         .changed()
@@ -318,13 +935,16 @@ fn show_color_column(
             col.g = rgb[1];
             col.b = rgb[2];
         }
-        let alpha_resp = ui.add_sized(
-            Vec2::new(swatch_w, 19.0),
-            egui::DragValue::new(&mut col.alpha).range(0..=255),
-        );
+        let alpha_resp = ui
+            .add_sized(
+                Vec2::new(swatch_w, 19.0),
+                egui::DragValue::new(&mut col.alpha).range(0..=255),
+            )
+            .on_hover_text(alpha_tooltip);
         alpha_resp.widget_info(|| {
             let mut info = WidgetInfo::drag_value(ui.is_enabled(), f64::from(col.alpha));
-            info.label = Some(format!("{title} {alpha_a11y_suffix}"));
+            let clean_title = title.trim_end_matches(':').trim();
+            info.label = Some(format!("{clean_title}: {alpha_a11y_suffix}"));
             info
         });
     });
@@ -418,8 +1038,12 @@ fn show_name_group(
         let name_lbl = ui.label(
             RichText::new(catalog.get("dlg-style-ed-name").unwrap_or("Style name:")).strong(),
         );
-        ui.add(egui::TextEdit::singleline(&mut state.draft.name).desired_width(f32::INFINITY))
+        let name_resp = ui
+            .add(egui::TextEdit::singleline(&mut state.draft.name).desired_width(f32::INFINITY))
             .labelled_by(name_lbl.id);
+        if name_resp.changed() {
+            state.error_message = None;
+        }
 
         if let StyleEditTarget::Storage {
             ref catalog_name, ..
@@ -543,7 +1167,11 @@ fn show_font_group(
                         .speed(0.5)
                         .range(1.0..=1000.0),
                 );
-                let sz_a11y = catalog.get("dlg-style-ed-size").unwrap_or("Size:");
+                let sz_a11y = catalog
+                    .get("dlg-style-ed-size")
+                    .unwrap_or("Size:")
+                    .trim_end_matches(':')
+                    .trim();
                 sz_resp.widget_info(|| {
                     labeled_drag_info(ui.is_enabled(), state.draft.fontsize, sz_a11y)
                 });
@@ -584,14 +1212,17 @@ fn show_colors_group(
     palette: &Palette,
     catalog: &Catalog,
 ) {
-    crate::hud::cyber_card_compact(
+    let colors_card_rect = state.colors_card_rect;
+    let ((), rect) = crate::hud::cyber_card_compact_min_h(
         ui,
         palette,
         catalog
             .get("dlg-style-ed-colors-section")
             .unwrap_or("Colors"),
+        0.0,
         |ui, _| {
             let alpha_a11y = catalog.get("dlg-style-ed-alpha-a11y").unwrap_or("Alpha");
+            let alpha_tooltip = localized_alpha_tooltip(catalog);
             let primary_lbl = catalog.get("dlg-style-ed-hdr-primary").unwrap_or("Primary");
             let secondary_lbl = catalog
                 .get("dlg-style-ed-hdr-secondary")
@@ -599,42 +1230,55 @@ fn show_colors_group(
             let outline_col_lbl = catalog.get("dlg-style-ed-hdr-outline").unwrap_or("Outline");
             let shadow_col_lbl = catalog.get("dlg-style-ed-hdr-shadow").unwrap_or("Shadow");
             ui.columns(4, |cols| {
-                let swatch_w = (cols[0].available_width() - 4.0).clamp(48.0, 66.0);
+                let swatch_w = (cols[0].available_width() - 2.0).clamp(42.0, 66.0);
                 show_color_column(
                     &mut cols[0],
+                    "primary",
                     primary_lbl,
                     alpha_a11y,
+                    alpha_tooltip,
                     &mut state.draft.primary_color,
                     swatch_w,
+                    colors_card_rect,
                     catalog,
                 );
                 show_color_column(
                     &mut cols[1],
+                    "secondary",
                     secondary_lbl,
                     alpha_a11y,
+                    alpha_tooltip,
                     &mut state.draft.secondary_color,
                     swatch_w,
+                    colors_card_rect,
                     catalog,
                 );
                 show_color_column(
                     &mut cols[2],
+                    "outline",
                     outline_col_lbl,
                     alpha_a11y,
+                    alpha_tooltip,
                     &mut state.draft.outline_color,
                     swatch_w,
+                    colors_card_rect,
                     catalog,
                 );
                 show_color_column(
                     &mut cols[3],
+                    "shadow",
                     shadow_col_lbl,
                     alpha_a11y,
+                    alpha_tooltip,
                     &mut state.draft.back_color,
                     swatch_w,
+                    colors_card_rect,
                     catalog,
                 );
             });
         },
     );
+    state.colors_card_rect = Some(rect);
 }
 
 fn show_margin_column(ui: &mut Ui, header: &str, a11y_label: &str, value: &mut i32, box_w: f32) {
@@ -653,13 +1297,15 @@ fn show_margins_group(
     state: &mut StyleEditorState,
     palette: &Palette,
     catalog: &Catalog,
-) {
-    crate::hud::cyber_card_compact(
+    min_inner_h: f32,
+) -> Rect {
+    crate::hud::cyber_card_compact_min_h(
         ui,
         palette,
         catalog
             .get("dlg-style-ed-margins-group")
             .unwrap_or("Margins"),
+        min_inner_h,
         |ui, _| {
             let left_hdr = catalog
                 .get("dlg-style-ed-margin-left-hdr")
@@ -680,7 +1326,7 @@ fn show_margins_group(
                 .get("dlg-style-ed-margin-v-a11y")
                 .unwrap_or("Margin Vertical");
             ui.columns(3, |mcols| {
-                let box_w = (mcols[0].available_width() - 4.0).clamp(38.0, 56.0);
+                let box_w = (mcols[0].available_width() - 2.0).clamp(30.0, 56.0);
                 show_margin_column(
                     &mut mcols[0],
                     left_hdr,
@@ -704,7 +1350,8 @@ fn show_margins_group(
                 );
             });
         },
-    );
+    )
+    .1
 }
 
 fn show_alignment_group(
@@ -712,26 +1359,34 @@ fn show_alignment_group(
     state: &mut StyleEditorState,
     palette: &Palette,
     catalog: &Catalog,
-) {
-    crate::hud::cyber_card_compact(
+    min_inner_h: f32,
+) -> Rect {
+    crate::hud::cyber_card_compact_min_h(
         ui,
         palette,
         catalog
             .get("dlg-style-ed-align-group")
             .unwrap_or("Alignment"),
+        min_inner_h,
         |ui, _| {
             ui.spacing_mut().item_spacing.y = 2.0;
             ui.spacing_mut().interact_size.y = 18.0;
+            let radio_gap = if ui.available_width() < 102.0 {
+                3.0
+            } else {
+                6.0
+            };
             for row in ALIGNMENT_GRID {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.spacing_mut().item_spacing.x = radio_gap;
                     for (an, label) in row {
                         ui.radio_value(&mut state.draft.alignment, an, label);
                     }
                 });
             }
         },
-    );
+    )
+    .1
 }
 
 fn show_margins_and_alignment_row(
@@ -742,8 +1397,11 @@ fn show_margins_and_alignment_row(
 ) {
     let sub_gap = 6.0;
     let total_sub_w = ui.available_width();
-    let margins_w = ((total_sub_w - sub_gap) * 0.58).max(150.0);
-    let align_w = (total_sub_w - sub_gap - margins_w).max(110.0);
+    let margins_w = ((total_sub_w - sub_gap) * 0.56).max(122.0);
+    let align_w = (total_sub_w - sub_gap - margins_w).max(96.0);
+    let min_inner_h = state.margins_align_inner_h;
+    let mut m_rect = Rect::NOTHING;
+    let mut a_rect = Rect::NOTHING;
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = sub_gap;
         ui.allocate_ui_with_layout(
@@ -751,7 +1409,7 @@ fn show_margins_and_alignment_row(
             egui::Layout::top_down(egui::Align::Min),
             |ui| {
                 ui.set_max_width(margins_w);
-                show_margins_group(ui, state, palette, catalog);
+                m_rect = show_margins_group(ui, state, palette, catalog, min_inner_h);
             },
         );
         ui.allocate_ui_with_layout(
@@ -759,10 +1417,15 @@ fn show_margins_and_alignment_row(
             egui::Layout::top_down(egui::Align::Min),
             |ui| {
                 ui.set_max_width(align_w);
-                show_alignment_group(ui, state, palette, catalog);
+                a_rect = show_alignment_group(ui, state, palette, catalog, min_inner_h);
             },
         );
     });
+    let actual_inner_h = (m_rect.height().max(a_rect.height()) - 8.0).max(76.0);
+    if (actual_inner_h - state.margins_align_inner_h).abs() > 0.5 {
+        state.margins_align_inner_h = actual_inner_h;
+        ui.ctx().request_repaint();
+    }
 }
 
 fn show_right_column(
@@ -868,10 +1531,11 @@ fn show_misc_drag_cell(
     label_text: &str,
     a11y_label: &str,
     current_value: f64,
+    drag_w: f32,
     drag: egui::DragValue<'_>,
 ) {
     let lbl = ui.label(label_text);
-    let resp = ui.add_sized(Vec2::new(76.0, 22.0), drag);
+    let resp = ui.add_sized(Vec2::new(drag_w, 22.0), drag);
     resp.widget_info(|| labeled_drag_info(ui.is_enabled(), current_value, a11y_label));
     resp.labelled_by(lbl.id);
 }
@@ -889,9 +1553,14 @@ fn show_misc_group(
             .get("dlg-style-ed-misc-group")
             .unwrap_or("Miscellaneous"),
         |ui, _| {
+            let drag_w = if ui.available_width() < 285.0 {
+                54.0
+            } else {
+                76.0
+            };
             egui::Grid::new("style_ed_misc_grid")
                 .num_columns(4)
-                .spacing(Vec2::new(8.0, 5.0))
+                .spacing(Vec2::new(if drag_w < 60.0 { 6.0 } else { 8.0 }, 5.0))
                 .show(ui, |ui| {
                     show_misc_drag_cell(
                         ui,
@@ -900,6 +1569,7 @@ fn show_misc_group(
                             .get("dlg-style-ed-scale-x-a11y")
                             .unwrap_or("Scale X percent"),
                         state.draft.scale_x,
+                        drag_w,
                         egui::DragValue::new(&mut state.draft.scale_x)
                             .speed(0.5)
                             .range(0.0..=10_000.0)
@@ -912,6 +1582,7 @@ fn show_misc_group(
                             .get("dlg-style-ed-scale-y-a11y")
                             .unwrap_or("Scale Y percent"),
                         state.draft.scale_y,
+                        drag_w,
                         egui::DragValue::new(&mut state.draft.scale_y)
                             .speed(0.5)
                             .range(0.0..=10_000.0)
@@ -926,6 +1597,7 @@ fn show_misc_group(
                             .get("dlg-style-ed-rotation-a11y")
                             .unwrap_or("Rotation angle"),
                         state.draft.angle,
+                        drag_w,
                         egui::DragValue::new(&mut state.draft.angle)
                             .speed(0.5)
                             .range(-3600.0..=3600.0)
@@ -938,6 +1610,7 @@ fn show_misc_group(
                             .get("dlg-style-ed-spacing-a11y")
                             .unwrap_or("Letter spacing"),
                         state.draft.spacing,
+                        drag_w,
                         egui::DragValue::new(&mut state.draft.spacing)
                             .speed(0.1)
                             .range(-1000.0..=1000.0)
@@ -997,7 +1670,7 @@ fn show_preview_group(
         |ui, prev_hdr_id| {
             // Derive preview width from deterministic column allocation minus 2x8 px compact
             // card margin so initial sizing passes don't trigger redundant duplicate preview renders.
-            let display_w = (col_w - 16.0).max(220.0);
+            let display_w = (col_w - 22.0).max(200.0);
             let display_h = 92.0_f32;
             let ppp = ui.ctx().pixels_per_point().clamp(1.0, 4.0);
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -1043,11 +1716,15 @@ fn show_preview_group(
                 let bg_a11y = catalog
                     .get("dlg-style-ed-preview-bg-a11y")
                     .unwrap_or("Preview backdrop color");
-                if exact_color_edit_button_srgb_sized_localized(
+                if style_editor_color_button(
                     ui,
+                    "preview_bg",
                     bg_a11y,
                     &mut state.preview_solid_rgb,
                     Vec2::new(swatch_w, 22.0),
+                    RectAlign::LEFT_END,
+                    &PREVIEW_BG_POPUP_ALIGNS,
+                    None,
                     catalog,
                 )
                 .changed()
@@ -1069,8 +1746,65 @@ const CARD_OVERRUN: f32 = 24.0;
 /// auto-sized window that width is last frame's content, and feeding it back made the editor
 /// creep wider frame after frame, so its buttons moved under the pointer.
 const MODAL_CHROME_W: f32 = 22.0;
+const MODAL_CHROME_H: f32 = 52.0;
 
-/// Renders the full Aegisub-style 2-column non-scrolling Style Editor dialog contents into `ui`.
+struct EditorLayoutGeometry {
+    body_max_h: f32,
+    needs_scroll: bool,
+    bounded_w: f32,
+    left_w: f32,
+    right_w: f32,
+}
+
+fn compute_editor_layout_geometry(ui: &Ui, state: &StyleEditorState) -> EditorLayoutGeometry {
+    let max_win = ui_theme::modal::clamped_modal_max_size(ui_theme::modal::client_rect(ui.ctx()));
+    let viewport_inner_h = (max_win.y - MODAL_CHROME_H).max(90.0);
+    let avail_h = ui.available_height();
+    let height_budget = if avail_h.is_finite() {
+        viewport_inner_h.max(avail_h)
+    } else {
+        viewport_inner_h
+    };
+    let est_body_h = state.measured_body_h.unwrap_or(DEFAULT_ESTIMATED_BODY_H);
+    let needs_scroll = height_budget < est_body_h + FOOTER_RESERVE_H;
+    let body_max_h = (viewport_inner_h - FOOTER_RESERVE_H - 4.0).max(90.0);
+    let scroll_gutter = if needs_scroll {
+        ui.spacing().scroll.allocated_width().max(14.0)
+    } else {
+        0.0
+    };
+    // W22 D5: budget the cards' overrun; the width comes from the widest the dialog may be.
+    let max_inner_w = max_win.x - MODAL_CHROME_W;
+    let bounded_w = if ui.available_width().is_finite() {
+        (max_inner_w.min(ui.available_width()) - 1.0).max(200.0)
+    } else {
+        max_inner_w
+    };
+    let col_gap = 10.0;
+    let (left_w, right_w) = if needs_scroll {
+        let aw = (bounded_w - CARD_OVERRUN - scroll_gutter - 4.0).clamp(440.0, 720.0);
+        let lw = ((aw - col_gap) * 0.45).clamp(218.0, 320.0);
+        let rw = (aw - col_gap - lw).clamp(212.0, 400.0);
+        (lw, rw)
+    } else {
+        let aw = (max_inner_w - CARD_OVERRUN).clamp(536.0, 720.0);
+        // W22: 45 % keeps the four colour columns wide enough for their headers at 725 lp.
+        let lw = ((aw - col_gap) * 0.45).clamp(250.0, 320.0);
+        let rw = (aw - col_gap - lw).clamp(276.0, 400.0);
+        (lw, rw)
+    };
+    EditorLayoutGeometry {
+        body_max_h,
+        needs_scroll,
+        bounded_w,
+        left_w,
+        right_w,
+    }
+}
+
+/// Renders the full Aegisub-style 2-column Style Editor dialog contents into `ui`, falling
+/// back to a vertical `ScrollArea` when the viewport is too compact so `[OK] [Cancel] [Apply] [Help]`
+/// stay pinned and reachable.
 pub fn show_style_editor(
     ui: &mut Ui,
     state: &mut StyleEditorState,
@@ -1080,66 +1814,76 @@ pub fn show_style_editor(
     palette: &Palette,
     catalog: &Catalog,
 ) -> StyleEditorAction {
+    state.reconcile_pending_commit(script);
     let popup_was_open = egui::Popup::is_any_open(ui.ctx());
-    let mut action = StyleEditorAction::None;
-    let border = rgba(palette.border);
-    let warning_color = rgba(palette.warning);
-    let error_color = rgba(palette.error);
     let trimmed_name = state.draft.name.trim();
     let name_valid = !trimmed_name.is_empty() && !trimmed_name.contains(',');
-
-    // W22 D5: budget the cards' overrun; the width comes from the widest the dialog may be.
-    let max_inner_w =
-        ui_theme::modal::clamped_modal_max_size(ui_theme::modal::client_rect(ui.ctx())).x
-            - MODAL_CHROME_W;
-    let avail_w = (max_inner_w - CARD_OVERRUN).clamp(536.0, 720.0);
-    let col_gap = 10.0;
-    // W22: 45 % keeps the four colour columns wide enough for their headers at 725 lp.
-    let left_w = ((avail_w - col_gap) * 0.45).clamp(250.0, 320.0);
-    let right_w = (avail_w - col_gap - left_w).clamp(276.0, 400.0);
+    let geom = compute_editor_layout_geometry(ui, state);
     let script_play_res_y = script
         .script_info()
         .and_then(|s| s.get("PlayResY"))
         .and_then(|v| v.trim().parse::<u32>().ok())
         .filter(|&y| y > 0)
         .unwrap_or(1080);
-
     let col_ctx = EditorColumnCtx {
         script,
         catalog,
         palette,
-        warning_color,
-        error_color,
-        border,
+        warning_color: rgba(palette.warning),
+        error_color: rgba(palette.error),
+        border: rgba(palette.border),
     };
-    ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = col_gap;
+    let draw_body = |ui: &mut Ui, state: &mut StyleEditorState| {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            ui.allocate_ui_with_layout(
+                Vec2::new(geom.left_w, 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_max_width(geom.left_w);
+                    show_left_column(ui, state, col_ctx, available_fonts, name_valid);
+                },
+            );
+            ui.allocate_ui_with_layout(
+                Vec2::new(geom.right_w, 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_max_width(geom.right_w);
+                    show_right_column(
+                        ui,
+                        state,
+                        col_ctx,
+                        StylePreviewParams {
+                            col_w: geom.right_w,
+                            script_play_res_y,
+                            preview_target,
+                        },
+                    );
+                },
+            );
+        })
+        .response
+        .rect
+        .height()
+    };
+
+    if geom.needs_scroll {
         ui.allocate_ui_with_layout(
-            Vec2::new(left_w, 0.0),
+            Vec2::new(geom.bounded_w, geom.body_max_h),
             egui::Layout::top_down(egui::Align::Min),
             |ui| {
-                ui.set_max_width(left_w);
-                show_left_column(ui, state, col_ctx, available_fonts, name_valid);
+                let scroll_out = ScrollArea::both()
+                    .id_salt("style_ed_compact_scroll")
+                    .max_width(geom.bounded_w)
+                    .max_height(geom.body_max_h)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| draw_body(ui, state));
+                state.measured_body_h = Some(scroll_out.content_size.y);
             },
         );
-        ui.allocate_ui_with_layout(
-            Vec2::new(right_w, 0.0),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| {
-                ui.set_max_width(right_w);
-                show_right_column(
-                    ui,
-                    state,
-                    col_ctx,
-                    StylePreviewParams {
-                        col_w: right_w,
-                        script_play_res_y,
-                        preview_target,
-                    },
-                );
-            },
-        );
-    });
+    } else {
+        state.measured_body_h = Some(draw_body(ui, state));
+    }
 
     let ok_lbl = catalog.get("btn-ok").unwrap_or("OK");
     let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
@@ -1155,17 +1899,16 @@ pub fn show_style_editor(
         ],
     );
     if ok_c {
-        action = state.build_commit_action(script, true);
-    } else if cancel_c || ui_theme::modal::consume_dialog_key(ui, popup_was_open, egui::Key::Escape)
-    {
-        action = StyleEditorAction::Cancel;
+        state.build_commit_action_localized(script, true, catalog)
+    } else if cancel_c || ui_theme::modal::consume_dialog_key(ui, popup_was_open, Key::Escape) {
+        StyleEditorAction::Cancel
     } else if apply_c {
-        action = state.build_commit_action(script, false);
+        state.build_commit_action_localized(script, false, catalog)
     } else if help_c {
-        action = StyleEditorAction::OpenHelp;
+        StyleEditorAction::OpenHelp
+    } else {
+        StyleEditorAction::None
     }
-
-    action
 }
 
 #[cfg(test)]
@@ -1531,6 +2274,684 @@ mod tests {
         assert!(
             preview_rect.right() <= 760.0,
             "Style Editor stretched horizontally across wide window: preview_rect={preview_rect:?}"
+        );
+    }
+
+    fn assert_compact_footer_in_panel(script: &ScriptFile, locale: i18n_catalog::Locale) {
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable as _;
+        use theme::ThemeSpec;
+
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cat = Catalog::for_locale(locale);
+        let ok_lbl = cat.get("btn-ok").unwrap_or("OK");
+        let mut init_st = StyleEditorState::default();
+        init_st.load_from_script(script, Some("Default"), false);
+        let st_rc = std::rc::Rc::new(std::cell::RefCell::new(init_st));
+        let last_act = std::rc::Rc::new(std::cell::RefCell::new(None::<StyleEditorAction>));
+        let scroll_geom = std::rc::Rc::new(std::cell::Cell::new((false, 0.0_f32)));
+        let st_ui = std::rc::Rc::clone(&st_rc);
+        let act_ui = std::rc::Rc::clone(&last_act);
+        let geom_ui = std::rc::Rc::clone(&scroll_geom);
+        let script_c = script.clone();
+        let cat_ui = cat.clone();
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+        let mut inited = false;
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(600.0, 380.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !inited {
+                    ui.ctx().set_fonts(fonts.clone());
+                    inited = true;
+                }
+                let mut st = st_ui.borrow_mut();
+                let geom = compute_editor_layout_geometry(ui, &st);
+                geom_ui.set((geom.needs_scroll, geom.body_max_h));
+                let a = show_style_editor(ui, &mut st, &script_c, &[], None, &pal, &cat_ui);
+                if !matches!(a, StyleEditorAction::None) {
+                    *act_ui.borrow_mut() = Some(a);
+                }
+            });
+        harness.run();
+        let (compact_scroll, compact_scroll_h) = scroll_geom.get();
+        assert!(
+            compact_scroll && compact_scroll_h >= 190.0,
+            "compact 600x380 panel scroll_h={compact_scroll_h} must be >= 190.0 (needs_scroll={compact_scroll})"
+        );
+        for key in ["btn-ok", "btn-cancel", "btn-apply", "btn-help"] {
+            let lbl = cat.get(key).unwrap_or(key);
+            let rect = harness.get_by_label(lbl).rect();
+            assert!(
+                rect.is_positive() && rect.bottom() <= 380.0 && rect.right() <= 600.0,
+                "compact 600x380 footer button {lbl:?} clipped: rect={rect:?} ({locale:?})"
+            );
+        }
+        harness.get_by_label(ok_lbl).click();
+        harness.run();
+        assert!(matches!(
+            *last_act.borrow(),
+            Some(StyleEditorAction::CommitScriptEdit { close: true, .. })
+        ));
+    }
+
+    fn assert_compact_footer_in_modal(script: &ScriptFile, locale: i18n_catalog::Locale) {
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable as _;
+        use theme::ThemeSpec;
+
+        let pal_m = theme::palette(ThemeSpec::Dark);
+        let cat = Catalog::for_locale(locale);
+        let ok_lbl = cat.get("btn-ok").unwrap_or("OK");
+        let mut modal_st = StyleEditorState::default();
+        modal_st.load_from_script(script, Some("Default"), false);
+        let st_rc_m = std::rc::Rc::new(std::cell::RefCell::new(modal_st));
+        let last_act_m = std::rc::Rc::new(std::cell::RefCell::new(None::<StyleEditorAction>));
+        let scroll_geom_m = std::rc::Rc::new(std::cell::Cell::new((false, 0.0_f32)));
+        let st_ui_m = std::rc::Rc::clone(&st_rc_m);
+        let act_ui_m = std::rc::Rc::clone(&last_act_m);
+        let geom_ui_m = std::rc::Rc::clone(&scroll_geom_m);
+        let script_m = script.clone();
+        let cat_m = cat.clone();
+        let fonts_m = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+        let mut inited_m = false;
+        let mut harness_m = Harness::builder()
+            .with_size(Vec2::new(600.0, 380.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                let modal_id = ui.scope_id().with("w24_h5_compact_modal");
+                let ctx = ui.ctx();
+                if !inited_m {
+                    ctx.set_fonts(fonts_m.clone());
+                    inited_m = true;
+                }
+                let (inner, _) = ui_theme::show_modal_dialog_window_with_min(
+                    ctx,
+                    modal_id,
+                    "Style Editor",
+                    "Close",
+                    Vec2::new(720.0, 405.0),
+                    Vec2::new(600.0, 360.0),
+                    false,
+                    &pal_m,
+                    |ui| {
+                        let mut st = st_ui_m.borrow_mut();
+                        let geom = compute_editor_layout_geometry(ui, &st);
+                        geom_ui_m.set((geom.needs_scroll, geom.body_max_h));
+                        show_style_editor(ui, &mut st, &script_m, &[], None, &pal_m, &cat_m)
+                    },
+                );
+                if let Some(a) = inner
+                    && !matches!(a, StyleEditorAction::None)
+                {
+                    *act_ui_m.borrow_mut() = Some(a);
+                }
+            });
+        harness_m.run();
+        let (compact_scroll_m, compact_scroll_h_m) = scroll_geom_m.get();
+        assert!(
+            compact_scroll_m && compact_scroll_h_m >= 190.0,
+            "compact 600x380 modal scroll_h={compact_scroll_h_m} must be >= 190.0 (needs_scroll={compact_scroll_m})"
+        );
+        for key in ["btn-ok", "btn-cancel", "btn-apply", "btn-help"] {
+            let lbl = cat.get(key).unwrap_or(key);
+            let rect = harness_m.get_by_label(lbl).rect();
+            assert!(
+                rect.is_positive() && rect.bottom() <= 380.0 && rect.right() <= 600.0,
+                "compact 600x380 modal footer {lbl:?} clipped: rect={rect:?} ({locale:?})"
+            );
+        }
+        harness_m.get_by_label(ok_lbl).click();
+        harness_m.run();
+        assert!(matches!(
+            *last_act_m.borrow(),
+            Some(StyleEditorAction::CommitScriptEdit { close: true, .. })
+        ));
+    }
+
+    #[test]
+    fn w24_h5_star_ci_missing_style_no_premature_mutate_and_compact_footer() {
+        use i18n_catalog::Locale;
+
+        // 1. `*default` (star-prefixed + different ASCII case) must match `Default` even when `Sign` is first.
+        let script = ass_core::parse_ass(
+            "[Script Info]\nScriptType: v4.00+\n\n\
+             [V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+             Style: Sign,Tahoma,36,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,8,10,10,10,1\n\
+             Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n",
+        )
+        .value;
+        let mut state = StyleEditorState::default();
+        state.load_from_script(&script, Some("*default"), false);
+        assert_eq!(
+            state.draft.name, "Default",
+            "*default must match existing Default style, not fall back to first style Sign"
+        );
+        assert_eq!(
+            state.target,
+            StyleEditTarget::Script {
+                original_name: "Default".to_owned(),
+            }
+        );
+
+        // 2. Missing style & missing [V4+ Styles] (e.g. .srt/.vtt SecondSub) must insert cleanly on commit.
+        let mut srt_like = ass_core::parse_ass(
+            "[Script Info]\nScriptType: v4.00+\n\n\
+             [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+             Dialogue: 0,0:00:01.00,0:00:03.00,SecondSub,,0,0,0,,Line 1\n",
+        )
+        .value;
+        state.load_from_script(&srt_like, Some("SecondSub"), false);
+        assert_eq!(state.draft.name, "SecondSub");
+        let act = state.build_commit_action(&srt_like, true);
+        let StyleEditorAction::CommitScriptEdit {
+            command,
+            updated_name,
+            ..
+        } = act
+        else {
+            panic!(
+                "missing style on script without [V4+ Styles] must build CommitScriptEdit, got err={:?}",
+                state.error_message
+            );
+        };
+        assert_eq!(updated_name, "SecondSub");
+        command
+            .apply(&mut srt_like)
+            .expect("insert style onto srt-like script");
+        assert!(srt_like.styles().any(|s| s.name() == "SecondSub"));
+
+        // 3. Premature original_name mutation: build_commit_action must NOT mutate target.original_name before host commit.
+        let mut rename_state = StyleEditorState::default();
+        rename_state.load_from_script(&script, Some("Default"), false);
+        rename_state.draft.name = "DefaultRenamed".to_owned();
+        let rename_act = rename_state.build_commit_action(&script, false);
+        assert!(matches!(
+            rename_act,
+            StyleEditorAction::CommitScriptEdit { .. }
+        ));
+        assert_eq!(
+            rename_state.target,
+            StyleEditTarget::Script {
+                original_name: "Default".to_owned(),
+            },
+            "build_commit_action must not mutate target.original_name before host confirms commit"
+        );
+        // Simulating failed host commit: retry against unchanged `&script` still succeeds.
+        rename_state.error_message = Some("host commit failed".to_owned());
+        let retry_act = rename_state.build_commit_action(&script, true);
+        assert!(
+            matches!(retry_act, StyleEditorAction::CommitScriptEdit { .. }),
+            "retrying after failed host commit must still find original style Default, err={:?}",
+            rename_state.error_message
+        );
+        // Once host commit succeeds, confirm_commit_succeeded updates original_name and clears state.
+        rename_state.confirm_commit_succeeded("DefaultRenamed");
+        assert_eq!(
+            rename_state.target,
+            StyleEditTarget::Script {
+                original_name: "DefaultRenamed".to_owned(),
+            }
+        );
+        assert!(!rename_state.is_new_style);
+        assert!(rename_state.pending_commit.is_none());
+        assert!(rename_state.error_message.is_none());
+
+        // 4. Compact window (1200x760 @ 2x DPI = 600x380 logical): footer [OK] [Cancel] [Apply] [Help] stays pinned & reachable.
+        for locale in [Locale::En, Locale::Vi] {
+            assert_compact_footer_in_panel(&script, locale);
+            assert_compact_footer_in_modal(&script, locale);
+        }
+    }
+
+    #[test]
+    fn w24_l1_4_alpha_a11y_separator_tooltip_and_size_a11y_no_colon() {
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable as _;
+        use i18n_catalog::Locale;
+        use theme::ThemeSpec;
+
+        for (locale, expected_alpha_lbl, expected_size_lbl, expected_tip_sub) in [
+            (Locale::Vi, "Chính: Độ trong suốt Alpha", "Cỡ chữ", "255"),
+            (Locale::En, "Primary: Alpha", "Size", "255 = transparent"),
+        ] {
+            let script = ScriptFile::new_default();
+            let pal = theme::palette(ThemeSpec::Light);
+            let cat = Catalog::for_locale(locale);
+            let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+            let st_rc = std::rc::Rc::new(std::cell::RefCell::new(StyleEditorState::default()));
+            let st_ui = std::rc::Rc::clone(&st_rc);
+            let mut inited = false;
+            let mut harness = Harness::builder()
+                .with_size(Vec2::new(800.0, 480.0))
+                .with_accessibility_check(false)
+                .build_ui(move |ui| {
+                    if !inited {
+                        ui.ctx().set_fonts(fonts.clone());
+                        inited = true;
+                    }
+                    let mut st = st_ui.borrow_mut();
+                    let _ = show_style_editor(ui, &mut st, &script, &[], None, &pal, &cat);
+                });
+            harness.run();
+
+            let alpha_node = harness
+                .query_by_label(expected_alpha_lbl)
+                .unwrap_or_else(|| panic!("missing alpha a11y label {expected_alpha_lbl:?}"));
+            assert!(
+                harness.query_by_label(expected_size_lbl).is_some(),
+                "missing size a11y label without colon {expected_size_lbl:?}"
+            );
+            assert!(
+                harness
+                    .query_by_label(&format!("{expected_size_lbl}:"))
+                    .is_none(),
+                "size a11y label must not retain trailing colon"
+            );
+
+            alpha_node.hover();
+            harness.run();
+            assert!(
+                harness
+                    .query_all_by_label_contains(expected_tip_sub)
+                    .next()
+                    .is_some(),
+                "hovering alpha spinner must show 0=opaque..255=transparent tooltip (expected {expected_tip_sub:?}, locale={locale:?})"
+            );
+        }
+    }
+
+    fn collect_text_pos(shape: &Shape, needle: &str) -> Option<Pos2> {
+        match shape {
+            Shape::Text(t) if t.galley.text() == needle => Some(t.pos),
+            Shape::Vec(v) => v.iter().find_map(|s| collect_text_pos(s, needle)),
+            _ => None,
+        }
+    }
+
+    fn collect_rects(shape: &Shape, out_rects: &mut Vec<Rect>) {
+        match shape {
+            Shape::Rect(r) => out_rects.push(r.rect),
+            Shape::Vec(v) => {
+                for s in v {
+                    collect_rects(s, out_rects);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn assert_vi_dup_error_and_clear_on_edit(script: &ScriptFile) {
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable as _;
+        use i18n_catalog::Locale;
+        use theme::ThemeSpec;
+
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cat_vi = Catalog::for_locale(Locale::Vi);
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+        let mut init_st = StyleEditorState::default();
+        init_st.load_from_script(script, Some("Sign"), false);
+        init_st.draft.name = "Default".to_owned();
+        let st_rc = std::rc::Rc::new(std::cell::RefCell::new(init_st));
+        let st_ui = std::rc::Rc::clone(&st_rc);
+        let script_c = script.clone();
+        let mut inited = false;
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(800.0, 480.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !inited {
+                    ui.ctx().set_fonts(fonts.clone());
+                    inited = true;
+                }
+                let mut st = st_ui.borrow_mut();
+                let _ = show_style_editor(ui, &mut st, &script_c, &[], None, &pal, &cat_vi);
+            });
+        harness.run();
+        harness.get_by_label("Áp dụng").click();
+        harness.run();
+        let err = st_rc
+            .borrow()
+            .error_message
+            .clone()
+            .expect("duplicate error must be set");
+        assert!(
+            !err.contains("style name already exists") && err.contains("Default"),
+            "VI duplicate error leaked raw English: {err:?}"
+        );
+        harness.get_by_label("Tên kiểu:").click();
+        harness.run();
+        harness.get_by_label("Tên kiểu:").type_text("1");
+        harness.run();
+        assert!(st_rc.borrow().error_message.is_none());
+    }
+
+    fn assert_inline_color_popup_hex_enter(
+        script: &ScriptFile,
+        locale: i18n_catalog::Locale,
+        in_modal: bool,
+        primary_lbl: &str,
+        alpha_lbl: &str,
+        align_lbl: &str,
+    ) {
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable as _;
+        use theme::ThemeSpec;
+
+        let pal = theme::palette(ThemeSpec::Light);
+        let cat = Catalog::for_locale(locale);
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+        let mut init_st = StyleEditorState::default();
+        init_st.load_from_script(script, Some("Default"), false);
+        let st_rc = std::rc::Rc::new(std::cell::RefCell::new(init_st));
+        let st_ui = std::rc::Rc::clone(&st_rc);
+        let script_c = script.clone();
+        let mut inited = false;
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(820.0, 520.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !inited {
+                    ui.ctx().set_fonts(fonts.clone());
+                    inited = true;
+                }
+                if in_modal {
+                    let modal_id = ui.scope_id().with("w24_s10_color_popup_modal");
+                    let _ = ui_theme::show_modal_dialog_window_with_min(
+                        ui.ctx(),
+                        modal_id,
+                        "Style Editor",
+                        "Close",
+                        Vec2::new(740.0, 440.0),
+                        Vec2::new(560.0, 320.0),
+                        false,
+                        &pal,
+                        |ui| {
+                            let mut st = st_ui.borrow_mut();
+                            let _ =
+                                show_style_editor(ui, &mut st, &script_c, &[], None, &pal, &cat);
+                        },
+                    );
+                } else {
+                    let mut st = st_ui.borrow_mut();
+                    let _ = show_style_editor(ui, &mut st, &script_c, &[], None, &pal, &cat);
+                }
+            });
+        harness.run();
+
+        let alpha_rect = harness.get_by_label(alpha_lbl).rect();
+        let align_rect = harness.get_by_label(align_lbl).rect();
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::ColorWell, primary_lbl)
+            .click();
+        harness.run();
+
+        let hex_rect = harness.get_by_label("Hex:").rect();
+        assert!(
+            !hex_rect.intersects(alpha_rect) && !hex_rect.intersects(align_rect),
+            "color popup Hex ({hex_rect:?}) overlapped {alpha_lbl} ({alpha_rect:?}) or {align_lbl} ({align_rect:?}) in {locale:?}"
+        );
+
+        harness.get_by_label("Hex:").click();
+        harness.run();
+        harness.key_combination_modifiers(egui::Modifiers::COMMAND, &[egui::Key::A]);
+        harness.run();
+        harness.get_by_label("Hex:").type_text("#22CC44");
+        harness.key_press(egui::Key::Enter);
+        harness.run();
+
+        let col = st_rc.borrow().draft.primary_color;
+        assert_eq!((col.r, col.g, col.b), (0x22, 0xCC, 0x44));
+    }
+
+    fn assert_margins_align_cards_even(
+        script: &ScriptFile,
+        locale: i18n_catalog::Locale,
+        margins_lbl: &str,
+        align_lbl: &str,
+    ) {
+        use theme::ThemeSpec;
+
+        let pal = theme::palette(ThemeSpec::Light);
+        let cat = Catalog::for_locale(locale);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(
+            &ui_theme::FontConfig::default(),
+        ));
+        let mut st = StyleEditorState::default();
+        st.load_from_script(script, Some("Default"), false);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 500.0));
+        let mut out = egui::FullOutput::default();
+        for _ in 0..2 {
+            out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let _ = show_style_editor(ui, &mut st, script, &[], None, &pal, &cat);
+                        let _ = ui.ctx().accesskit_node_builder(egui::Id::NULL, |_| {});
+                    });
+                },
+            );
+            out.textures_delta.clear();
+        }
+        let m_pos = out
+            .shapes
+            .iter()
+            .find_map(|cs| collect_text_pos(&cs.shape, margins_lbl))
+            .expect("margins header pos");
+        let a_pos = out
+            .shapes
+            .iter()
+            .find_map(|cs| collect_text_pos(&cs.shape, align_lbl))
+            .expect("alignment header pos");
+        let mut all_rects = Vec::new();
+        for cs in &out.shapes {
+            collect_rects(&cs.shape, &mut all_rects);
+        }
+        let margins_hdr_rect = Rect::from_min_size(m_pos, Vec2::splat(10.0));
+        let align_hdr_rect = Rect::from_min_size(a_pos, Vec2::splat(10.0));
+        let find_card = |inner: Rect| -> Rect {
+            all_rects
+                .iter()
+                .copied()
+                .filter(|r| {
+                    r.contains(inner.center())
+                        && r.width() > 90.0
+                        && r.width() < 260.0
+                        && r.height() > 50.0
+                        && r.height() < 160.0
+                })
+                .min_by(|a, b| a.area().total_cmp(&b.area()))
+                .expect("card rect enclosing header")
+        };
+        let m_card = find_card(margins_hdr_rect);
+        let a_card = find_card(align_hdr_rect);
+        assert!(
+            (m_card.bottom() - a_card.bottom()).abs() <= 1.0,
+            "Margins ({m_card:?}) and Alignment ({a_card:?}) bottom mismatch in {locale:?}"
+        );
+    }
+
+    #[test]
+    fn w24_s6_s10_localized_dup_clear_on_edit_color_hex_enter_non_overlap_and_even_margins_align() {
+        use i18n_catalog::Locale;
+
+        let script = ass_core::parse_ass(
+            "[Script Info]\nScriptType: v4.00+\n\n\
+             [V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+             Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\
+             Style: Sign,Arial,36,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,8,10,10,10,1\n",
+        )
+        .value;
+        assert_vi_dup_error_and_clear_on_edit(&script);
+        assert_inline_color_popup_hex_enter(
+            &script,
+            Locale::En,
+            false,
+            "Primary",
+            "Primary: Alpha",
+            "Alignment (\\an)",
+        );
+        assert_inline_color_popup_hex_enter(
+            &script,
+            Locale::En,
+            true,
+            "Primary",
+            "Primary: Alpha",
+            "Alignment (\\an)",
+        );
+        assert_inline_color_popup_hex_enter(
+            &script,
+            Locale::Vi,
+            true,
+            "Chính",
+            "Chính: Độ trong suốt Alpha",
+            "Căn lề (\\an)",
+        );
+        assert_margins_align_cards_even(&script, Locale::En, "Margins", "Alignment (\\an)");
+        assert_margins_align_cards_even(&script, Locale::Vi, "Lề", "Căn lề (\\an)");
+    }
+
+    fn assert_modal_1440x900_no_clip_for_locale(
+        script: &ScriptFile,
+        locale: i18n_catalog::Locale,
+        preview_lbl: &str,
+    ) {
+        use egui::accesskit::Role;
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable as _;
+        use theme::ThemeSpec;
+
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cat = Catalog::for_locale(locale);
+        let mut init_st = StyleEditorState::default();
+        init_st.load_from_script(script, Some("Default"), false);
+        init_st.draft.name = "DefaultEdited".to_owned();
+        init_st.error_message = Some(match locale {
+            i18n_catalog::Locale::Vi => "Tên kiểu đã tồn tại: Sign".to_owned(),
+            i18n_catalog::Locale::En => "Style name already exists: Sign".to_owned(),
+        });
+        let st_rc = std::rc::Rc::new(std::cell::RefCell::new(init_st));
+        let needs_scroll_seen = std::rc::Rc::new(std::cell::Cell::new(false));
+        let st_ui = std::rc::Rc::clone(&st_rc);
+        let ns_ui = std::rc::Rc::clone(&needs_scroll_seen);
+        let script_c = script.clone();
+        let cat_ui = cat.clone();
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+        let mut inited = false;
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(1440.0, 900.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                let modal_id = ui.scope_id().with("w24_fix1_1440x900_modal");
+                let ctx = ui.ctx();
+                if !inited {
+                    ctx.set_fonts(fonts.clone());
+                    inited = true;
+                }
+                let _ = ui_theme::show_modal_dialog_window_with_min(
+                    ctx,
+                    modal_id,
+                    "Style Editor",
+                    "Close",
+                    Vec2::new(720.0, 405.0),
+                    Vec2::new(600.0, 360.0),
+                    false,
+                    &pal,
+                    |ui| {
+                        let mut st = st_ui.borrow_mut();
+                        let geom = compute_editor_layout_geometry(ui, &st);
+                        ns_ui.set(geom.needs_scroll);
+                        let _ = show_style_editor(ui, &mut st, &script_c, &[], None, &pal, &cat_ui);
+                    },
+                );
+            });
+        harness.run();
+
+        assert!(
+            !needs_scroll_seen.get(),
+            "Style Editor must NOT enable compact ScrollArea on 1440x900 screen ({locale:?})"
+        );
+        let ok_rect = harness
+            .get_by_label(cat.get("btn-ok").unwrap_or("OK"))
+            .rect();
+        for key in ["btn-ok", "btn-cancel", "btn-apply", "btn-help"] {
+            let btn_rect = harness.get_by_label(cat.get(key).unwrap_or(key)).rect();
+            assert!(btn_rect.is_positive() && btn_rect.bottom() <= 900.0);
+        }
+        for radio in ["1", "2", "3"] {
+            let r_rect = harness
+                .get_by_role_and_label(Role::RadioButton, radio)
+                .rect();
+            assert!(
+                r_rect.is_positive()
+                    && r_rect.bottom() < ok_rect.top()
+                    && !r_rect.intersects(ok_rect),
+                "Alignment radio {radio:?} clipped or overlapping footer: r_rect={r_rect:?} ok={ok_rect:?} ({locale:?})"
+            );
+        }
+        let preview_input = harness
+            .get_by_role_and_label(Role::TextInput, preview_lbl)
+            .rect();
+        assert!(
+            preview_input.is_positive()
+                && preview_input.bottom() < ok_rect.top()
+                && !preview_input.intersects(ok_rect),
+            "Preview text input clipped or overlapping footer: preview={preview_input:?} ok={ok_rect:?} ({locale:?})"
+        );
+    }
+
+    #[test]
+    fn w24_fix1_modal_1440x900_no_scroll_clipping() {
+        use i18n_catalog::Locale;
+
+        let script = ass_core::parse_ass(
+            "[Script Info]\nScriptType: v4.00+\n\n\
+             [V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+             Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\
+             Style: Sign,Arial,36,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,8,10,10,10,1\n",
+        )
+        .value;
+        assert_modal_1440x900_no_clip_for_locale(&script, Locale::En, "Preview");
+        assert_modal_1440x900_no_clip_for_locale(&script, Locale::Vi, "Xem trước");
+    }
+
+    #[test]
+    fn w24_fix1_reconcile_case_only_rename() {
+        let mut script = ass_core::parse_ass(
+            "[Script Info]\nScriptType: v4.00+\n\n\
+             [V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+             Style: default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n",
+        )
+        .value;
+        let mut state = StyleEditorState::default();
+        state.load_from_script(&script, Some("default"), false);
+        assert_eq!(
+            state.target,
+            StyleEditTarget::Script {
+                original_name: "default".to_owned(),
+            }
+        );
+        state.draft.name = "Default".to_owned();
+        let StyleEditorAction::CommitScriptEdit { command, .. } =
+            state.build_commit_action(&script, false)
+        else {
+            panic!("expected CommitScriptEdit, err={:?}", state.error_message);
+        };
+        command
+            .apply(&mut script)
+            .expect("apply case-only rename command");
+        state.reconcile_pending_commit(&script);
+        assert_eq!(
+            state.target,
+            StyleEditTarget::Script {
+                original_name: "Default".to_owned(),
+            },
+            "reconcile_pending_commit must detect case-only rename default -> Default"
         );
     }
 }

@@ -137,6 +137,49 @@ impl YCbCrMatrix {
     }
 }
 
+/// ASS `Collisions` header values (`Normal` / `Reverse`, matching `src/dialog_properties.cpp`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Collisions {
+    /// `Normal`: newer subtitles appear above older colliding subtitles (ASS default).
+    #[default]
+    Normal,
+    /// `Reverse`: newer subtitles appear below older colliding subtitles.
+    Reverse,
+}
+
+impl Collisions {
+    /// Strictly parses `"Normal"` or `"Reverse"` (ASCII case-insensitive), returning `None` for
+    /// unrecognized values.
+    #[must_use]
+    pub fn try_from_ass(s: &str) -> Option<Self> {
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("Normal") {
+            Some(Self::Normal)
+        } else if t.eq_ignore_ascii_case("Reverse") {
+            Some(Self::Reverse)
+        } else {
+            None
+        }
+    }
+
+    /// Parses an ASS `Collisions` value string, falling back to [`Self::Normal`] when
+    /// unrecognized. Prefer [`Self::try_from_ass`] or
+    /// [`ScriptProperties::from_script_with_warnings`] when invalid inputs should be reported.
+    #[must_use]
+    pub fn from_ass(s: &str) -> Self {
+        Self::try_from_ass(s).unwrap_or_default()
+    }
+
+    /// Formats as canonical ASS header value (`"Normal"` or `"Reverse"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "Normal",
+            Self::Reverse => "Reverse",
+        }
+    }
+}
+
 /// Parses an ASS boolean header (`"yes"` or `"1"` -> `true`, matching libass/Aegisub).
 #[inline]
 fn parse_ass_bool(s: &str) -> bool {
@@ -144,7 +187,7 @@ fn parse_ass_bool(s: &str) -> bool {
     t.eq_ignore_ascii_case("yes") || t == "1"
 }
 
-/// Maps a `[Script Info]` key to its slot index `0..16`, or `None` if not a tracked property.
+/// Maps a `[Script Info]` key to its slot index `0..17`, or `None` if not a tracked property.
 #[inline]
 fn info_key_slot(key: &str) -> Option<usize> {
     let first = key.as_bytes().first()?.to_ascii_lowercase();
@@ -165,6 +208,7 @@ fn info_key_slot(key: &str) -> Option<usize> {
         (b's', 21) if key.eq_ignore_ascii_case("ScaledBorderAndShadow") => Some(13),
         (b'y', 12) if key.eq_ignore_ascii_case("YCbCr Matrix") => Some(14),
         (b'k', 7) if key.eq_ignore_ascii_case("Kerning") => Some(15),
+        (b'c', 10) if key.eq_ignore_ascii_case("Collisions") => Some(16),
         _ => None,
     }
 }
@@ -210,16 +254,16 @@ fn format_u32_stack(mut v: u32, buf: &mut [u8; 10]) -> &str {
     std::str::from_utf8(&buf[pos..]).unwrap_or("0")
 }
 
-/// Extracts the first-match value for all 16 tracked `[Script Info]` slots in a single pass.
+/// Extracts the first-match value for all 17 tracked `[Script Info]` slots in a single pass.
 #[inline]
-fn extract_existing_slots(info: &KeyValueSection) -> [Option<&str>; 16] {
-    let mut existing: [Option<&str>; 16] = [None; 16];
-    let mut seen_mask = 0u16;
+fn extract_existing_slots(info: &KeyValueSection) -> [Option<&str>; 17] {
+    let mut existing: [Option<&str>; 17] = [None; 17];
+    let mut seen_mask = 0u32;
     for entry in &info.entries {
         if let KeyValueEntry::KeyValue { key, value, .. } = entry
             && let Some(slot) = info_key_slot(key)
         {
-            let bit = 1u16 << slot;
+            let bit = 1u32 << slot;
             if (seen_mask & bit) == 0 {
                 seen_mask |= bit;
                 existing[slot] = Some(value.as_str());
@@ -268,6 +312,7 @@ pub struct ScriptProperties {
     pub layout_res_x: Option<u32>,
     pub layout_res_y: Option<u32>,
     pub wrap_style: Option<WrapStyle>,
+    pub collisions: Option<Collisions>,
     pub scaled_border_and_shadow: Option<bool>,
     pub ycbcr_matrix: Option<YCbCrMatrix>,
     pub kerning: bool,
@@ -290,6 +335,102 @@ impl ScriptProperties {
         (props, warnings)
     }
 
+    #[inline]
+    fn parse_res_u32(
+        value: &str,
+        key_name: &str,
+        warnings: &mut Option<&mut Vec<String>>,
+    ) -> Option<u32> {
+        if let Ok(v) = value.trim().parse::<u32>() {
+            Some(v)
+        } else {
+            if let Some(w) = warnings.as_deref_mut() {
+                w.push(format!(
+                    "`{key_name}: {value}` is not a valid resolution; it was ignored"
+                ));
+            }
+            None
+        }
+    }
+
+    #[inline]
+    fn apply_info_slot(
+        &mut self,
+        slot: usize,
+        value: &str,
+        warnings: &mut Option<&mut Vec<String>>,
+    ) {
+        match slot {
+            0 => self.title = Some(value.to_owned()),
+            1 => value.clone_into(&mut self.original_script),
+            2 => value.clone_into(&mut self.original_translation),
+            3 => value.clone_into(&mut self.original_editing),
+            4 => value.clone_into(&mut self.original_timing),
+            5 => value.clone_into(&mut self.synch_point),
+            6 => value.clone_into(&mut self.updated_by),
+            7 => value.clone_into(&mut self.update_details),
+            8 => {
+                if let Some(v) = Self::parse_res_u32(value, "PlayResX", warnings) {
+                    self.play_res_x = v;
+                }
+            }
+            9 => {
+                if let Some(v) = Self::parse_res_u32(value, "PlayResY", warnings) {
+                    self.play_res_y = v;
+                }
+            }
+            10 => {
+                if let Some(v) = Self::parse_res_u32(value, "LayoutResX", warnings) {
+                    self.layout_res_x = Some(v);
+                }
+            }
+            11 => {
+                if let Some(v) = Self::parse_res_u32(value, "LayoutResY", warnings) {
+                    self.layout_res_y = Some(v);
+                }
+            }
+            12 => {
+                if let Some(ws) = WrapStyle::try_from_str_ass(value) {
+                    self.wrap_style = Some(ws);
+                } else {
+                    self.wrap_style = Some(WrapStyle::default());
+                    if let Some(w) = warnings.as_deref_mut() {
+                        w.push(format!(
+                            "`WrapStyle: {value}` is not a valid wrap style (expected 0..=3); defaulted to 0"
+                        ));
+                    }
+                }
+            }
+            13 => self.scaled_border_and_shadow = Some(parse_ass_bool(value)),
+            14 => {
+                if let Some(matrix) = YCbCrMatrix::try_from_ass(value) {
+                    self.ycbcr_matrix = Some(matrix);
+                } else {
+                    self.ycbcr_matrix = Some(YCbCrMatrix::None);
+                    if let Some(w) = warnings.as_deref_mut() {
+                        w.push(format!(
+                            "`YCbCr Matrix: {value}` is not a recognized matrix; defaulted to None"
+                        ));
+                    }
+                }
+            }
+            15 => self.kerning = parse_ass_bool(value),
+            16 => {
+                if let Some(col) = Collisions::try_from_ass(value) {
+                    self.collisions = Some(col);
+                } else {
+                    self.collisions = Some(Collisions::Normal);
+                    if let Some(w) = warnings.as_deref_mut() {
+                        w.push(format!(
+                            "`Collisions: {value}` is not a recognized collision mode (expected Normal or Reverse); defaulted to Normal"
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn from_script_inner(script: &ScriptFile, mut warnings: Option<&mut Vec<String>>) -> Self {
         let mut props = Self::default();
         let Some(info) = script.script_info() else {
@@ -301,7 +442,7 @@ impl ScriptProperties {
 
         // Single-pass scan over `[Script Info]` entries; `seen_mask` preserves first-match-wins
         // semantics matching `KeyValueSection::get`.
-        let mut seen_mask = 0u16;
+        let mut seen_mask = 0u32;
         for entry in &info.entries {
             let KeyValueEntry::KeyValue { key, value, .. } = entry else {
                 continue;
@@ -309,89 +450,12 @@ impl ScriptProperties {
             let Some(slot) = info_key_slot(key) else {
                 continue;
             };
-            let bit = 1u16 << slot;
+            let bit = 1u32 << slot;
             if (seen_mask & bit) != 0 {
                 continue;
             }
             seen_mask |= bit;
-
-            match slot {
-                0 => props.title = Some(value.clone()),
-                1 => value.clone_into(&mut props.original_script),
-                2 => value.clone_into(&mut props.original_translation),
-                3 => value.clone_into(&mut props.original_editing),
-                4 => value.clone_into(&mut props.original_timing),
-                5 => value.clone_into(&mut props.synch_point),
-                6 => value.clone_into(&mut props.updated_by),
-                7 => value.clone_into(&mut props.update_details),
-                8 => match value.trim().parse::<u32>() {
-                    Ok(v) => props.play_res_x = v,
-                    Err(_) => {
-                        if let Some(w) = warnings.as_deref_mut() {
-                            w.push(format!(
-                                "`PlayResX: {value}` is not a valid resolution; it was ignored"
-                            ));
-                        }
-                    }
-                },
-                9 => match value.trim().parse::<u32>() {
-                    Ok(v) => props.play_res_y = v,
-                    Err(_) => {
-                        if let Some(w) = warnings.as_deref_mut() {
-                            w.push(format!(
-                                "`PlayResY: {value}` is not a valid resolution; it was ignored"
-                            ));
-                        }
-                    }
-                },
-                10 => match value.trim().parse::<u32>() {
-                    Ok(v) => props.layout_res_x = Some(v),
-                    Err(_) => {
-                        if let Some(w) = warnings.as_deref_mut() {
-                            w.push(format!(
-                                "`LayoutResX: {value}` is not a valid resolution; it was ignored"
-                            ));
-                        }
-                    }
-                },
-                11 => match value.trim().parse::<u32>() {
-                    Ok(v) => props.layout_res_y = Some(v),
-                    Err(_) => {
-                        if let Some(w) = warnings.as_deref_mut() {
-                            w.push(format!(
-                                "`LayoutResY: {value}` is not a valid resolution; it was ignored"
-                            ));
-                        }
-                    }
-                },
-                12 => {
-                    if let Some(ws) = WrapStyle::try_from_str_ass(value) {
-                        props.wrap_style = Some(ws);
-                    } else {
-                        props.wrap_style = Some(WrapStyle::default());
-                        if let Some(w) = warnings.as_deref_mut() {
-                            w.push(format!(
-                                "`WrapStyle: {value}` is not a valid wrap style (expected 0..=3); defaulted to 0"
-                            ));
-                        }
-                    }
-                }
-                13 => props.scaled_border_and_shadow = Some(parse_ass_bool(value)),
-                14 => {
-                    if let Some(matrix) = YCbCrMatrix::try_from_ass(value) {
-                        props.ycbcr_matrix = Some(matrix);
-                    } else {
-                        props.ycbcr_matrix = Some(YCbCrMatrix::None);
-                        if let Some(w) = warnings.as_deref_mut() {
-                            w.push(format!(
-                                "`YCbCr Matrix: {value}` is not a recognized matrix; defaulted to None"
-                            ));
-                        }
-                    }
-                }
-                15 => props.kerning = parse_ass_bool(value),
-                _ => {}
-            }
+            props.apply_info_slot(slot, value, &mut warnings);
         }
         props
     }
@@ -483,7 +547,7 @@ impl ScriptProperties {
 
     fn push_optional_layout_and_render_changes(
         &self,
-        existing: &[Option<&str>; 16],
+        existing: &[Option<&str>; 17],
         changes: &mut Vec<ScriptInfoChange>,
         removals: &mut Vec<(&'static str, String)>,
         num_buf: &mut [u8; 10],
@@ -536,6 +600,15 @@ impl ScriptProperties {
                 key: "Kerning",
                 before: existing[15].map(ToOwned::to_owned),
                 after: if self.kerning { "yes" } else { "no" }.to_owned(),
+            });
+        }
+        if let Some(collisions) = self.collisions
+            && existing[16].and_then(Collisions::try_from_ass) != Some(collisions)
+        {
+            changes.push(ScriptInfoChange {
+                key: "Collisions",
+                before: existing[16].map(ToOwned::to_owned),
+                after: collisions.as_str().to_owned(),
             });
         }
     }
@@ -1198,5 +1271,64 @@ mod tests {
             ),
             ResMismatchDecision::PromptUser { .. }
         ));
+    }
+
+    #[test]
+    fn w24_n6_collisions_normal_reverse_roundtrip_case_warning_and_undo() {
+        // 1. Absent Collisions stays None and does not synthesize a header.
+        let raw_absent = "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n";
+        let script_absent = ass_core::parse_ass(raw_absent).value;
+        let props_absent = ScriptProperties::from_script(&script_absent);
+        assert_eq!(props_absent.collisions, None);
+        assert!(
+            props_absent
+                .build_edit(&script_absent)
+                .expect("edit")
+                .is_empty()
+        );
+
+        // 2. Case-insensitive existing Collisions round-trips with zero spurious diff.
+        let mut script = ass_core::parse_ass(
+            "[Script Info]\nScriptType: v4.00+\nCollisions: reverse\nPlayResX: 1920\nPlayResY: 1080\n",
+        )
+        .value;
+        let mut props = ScriptProperties::from_script(&script);
+        assert_eq!(props.collisions, Some(Collisions::Reverse));
+        assert!(props.build_edit(&script).expect("noop edit").is_empty());
+
+        // 3. Updating Collisions goes cleanly through UndoHistory and reverts to original string.
+        props.collisions = Some(Collisions::Normal);
+        let cmd = props
+            .build_edit(&script)
+            .expect("edit")
+            .to_command()
+            .expect("change");
+        let mut history = ass_core::UndoHistory::default();
+        history.execute(&mut script, cmd).expect("execute");
+        assert_eq!(
+            ScriptProperties::from_script(&script).collisions,
+            Some(Collisions::Normal)
+        );
+        assert_eq!(
+            script.script_info().and_then(|i| i.get("Collisions")),
+            Some("Normal")
+        );
+        assert!(history.undo(&mut script).expect("undo"));
+        assert_eq!(
+            ScriptProperties::from_script(&script).collisions,
+            Some(Collisions::Reverse)
+        );
+        assert_eq!(
+            script.script_info().and_then(|i| i.get("Collisions")),
+            Some("reverse")
+        );
+
+        // 4. Invalid Collisions surfaces a warning in from_script_with_warnings.
+        let bad_script = ass_core::parse_ass("[Script Info]\nCollisions: Diagonal\n").value;
+        let (bad_props, warnings) = ScriptProperties::from_script_with_warnings(&bad_script);
+        assert_eq!(bad_props.collisions, Some(Collisions::Normal));
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("Collisions"));
+        assert_eq!(Collisions::from_ass("Diagonal"), Collisions::Normal);
     }
 }
