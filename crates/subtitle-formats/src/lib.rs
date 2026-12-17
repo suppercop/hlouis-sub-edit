@@ -537,6 +537,187 @@ fn decode_with_options<'a>(
     }
 }
 
+fn has_unambiguous_binary_magic(bytes: &[u8]) -> bool {
+    if bytes.starts_with(b"\x7FELF")
+        || bytes.starts_with(b"\x89PNG\r\n\x1A\n")
+        || bytes.starts_with(b"PK\x03\x04")
+        || bytes.starts_with(b"PK\x05\x06")
+        || bytes.starts_with(b"PK\x07\x08")
+        || bytes.starts_with(b"7z\xBC\xAF\x27\x1C")
+        || bytes.starts_with(b"Rar!\x1A\x07")
+        || bytes.starts_with(b"\x1F\x8B\x08")
+        || bytes.starts_with(b"\xFD7zXZ\x00")
+        || bytes.starts_with(b"\x28\xB5\x2F\xFD")
+        || bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3])
+        || bytes.starts_with(b"OggS\x00")
+        || bytes.starts_with(b"SQLite format 3\0")
+        || bytes.starts_with(b"\x00asm")
+        || bytes.starts_with(b"%PDF-1.")
+        || bytes.starts_with(b"%PDF-2.")
+    {
+        return true;
+    }
+    if bytes.len() >= 4
+        && bytes.starts_with(&[0xFF, 0xD8, 0xFF])
+        && matches!(bytes[3], 0xDB | 0xE0..=0xEF | 0xC0..=0xC4 | 0xFE)
+    {
+        return true;
+    }
+    if (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"))
+        && bytes[6..bytes.len().min(64)]
+            .iter()
+            .any(|&b| b == 0 || (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r')))
+    {
+        return true;
+    }
+    if bytes.starts_with(b"BZh")
+        && bytes.get(3).is_some_and(u8::is_ascii_digit)
+        && bytes.get(4..10) == Some(b"\x31\x41\x59\x26\x53\x59")
+    {
+        return true;
+    }
+    if bytes.starts_with(b"fLaC")
+        && bytes.len() >= 16
+        && bytes.get(4).is_some_and(|&b| matches!(b, 0x00 | 0x80))
+    {
+        return true;
+    }
+    if bytes.len() >= 12
+        && &bytes[0..4] == b"RIFF"
+        && matches!(&bytes[8..12], b"WEBP" | b"WAVE" | b"AVI ")
+    {
+        return true;
+    }
+    if bytes.len() >= 12 && bytes[0..3] == [0, 0, 0] && bytes[3] >= 12 && &bytes[4..8] == b"ftyp" {
+        return true;
+    }
+    if bytes.starts_with(b"ID3")
+        && bytes.len() >= 10
+        && matches!(bytes[3], 2..=4)
+        && bytes[4] < 0xFF
+        && (bytes[6] | bytes[7] | bytes[8] | bytes[9]) < 0x80
+        && bytes[..bytes.len().min(64)].contains(&0)
+    {
+        return true;
+    }
+    if bytes.starts_with(b"MZ") {
+        if bytes.len() >= 64 {
+            let pe_off = u32::from_le_bytes([bytes[60], bytes[61], bytes[62], bytes[63]]) as usize;
+            if pe_off.checked_add(4).and_then(|end| bytes.get(pe_off..end)) == Some(b"PE\x00\x00") {
+                return true;
+            }
+        }
+        if bytes[..bytes.len().min(64)]
+            .iter()
+            .any(|&b| b == 0 || (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r')))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn validate_decoded_subtitle_text(
+    text: &str,
+    check_fffd: bool,
+) -> Result<(), SubtitleFormatError> {
+    let bytes = text.as_bytes();
+    if !check_fffd
+        && bytes
+            .iter()
+            .all(|&b| (0x20..0x7F).contains(&b) || matches!(b, b'\t' | b'\n' | b'\r'))
+    {
+        return Ok(());
+    }
+
+    let mut i = 0usize;
+    let mut fffd_count = 0usize;
+    let mut non_ws_chars = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x80 {
+            if matches!(b, 0x00..=0x08 | 0x0B..=0x0C | 0x0E..=0x1F | 0x7F) {
+                return Err(SubtitleFormatError::ParseError(
+                    "binary or control characters are not valid subtitle text".to_owned(),
+                ));
+            }
+            if check_fffd && !matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+                non_ws_chars += 1;
+            }
+            i += 1;
+        } else if b == 0xC2
+            && bytes
+                .get(i + 1)
+                .is_some_and(|&b1| (0x80..=0x9F).contains(&b1))
+        {
+            return Err(SubtitleFormatError::ParseError(
+                "binary or control characters are not valid subtitle text".to_owned(),
+            ));
+        } else if b == 0xEF && bytes.get(i + 1) == Some(&0xBF) {
+            match bytes.get(i + 2).copied() {
+                Some(0xBE | 0xBF) => {
+                    return Err(SubtitleFormatError::ParseError(
+                        "binary or control characters are not valid subtitle text".to_owned(),
+                    ));
+                }
+                Some(0xBD) if check_fffd => {
+                    fffd_count += 1;
+                    non_ws_chars += 1;
+                }
+                _ if check_fffd => {
+                    non_ws_chars += 1;
+                }
+                _ => {}
+            }
+            i = (i + 3).min(bytes.len());
+        } else {
+            let step = match b {
+                0xC2..=0xDF => 2,
+                0xE0..=0xEF => 3,
+                0xF0..=0xF4 => 4,
+                _ => 1,
+            };
+            if check_fffd {
+                non_ws_chars += 1;
+            }
+            i = (i + step).min(bytes.len());
+        }
+    }
+
+    if check_fffd
+        && fffd_count > 0
+        && (fffd_count == non_ws_chars
+            || (non_ws_chars <= 32 && fffd_count * 4 >= non_ws_chars)
+            || (fffd_count >= 4 && fffd_count * 8 >= non_ws_chars))
+    {
+        return Err(SubtitleFormatError::ParseError(
+            "binary data or unrecognized character encoding cannot be loaded as subtitles"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Returns `true` when `bytes` looks like a binary container or decodes into
+/// NUL/control binary payload rather than valid subtitle text.
+///
+/// Valid UTF-16 LE/BE and UTF-32 LE/BE streams (both with and without a BOM)
+/// are decoded before checking for NUL/control bytes so they are never falsely
+/// flagged as binary.
+#[must_use]
+pub fn is_invalid_binary_subtitle(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    if has_unambiguous_binary_magic(bytes) {
+        return true;
+    }
+    let Ok((text, _, _, warn)) = decode_with_options(bytes, None) else {
+        return true;
+    };
+    validate_decoded_subtitle_text(&text, warn.is_some()).is_err()
+}
+
 /// Decodes raw bytes using auto-detection or `opts.encoding` and parses the subtitle file.
 pub fn open_subtitle_bytes(
     bytes: &[u8],
@@ -557,6 +738,11 @@ pub fn open_subtitle_bytes(
             warnings,
         });
     }
+    if has_unambiguous_binary_magic(bytes) {
+        return Err(SubtitleFormatError::ParseError(
+            "binary file cannot be loaded as text subtitles".to_owned(),
+        ));
+    }
 
     let (text, detected_encoding, has_bom, enc_warning) =
         if format == SubtitleFormat::WebVtt && opts.encoding.is_none() {
@@ -572,7 +758,8 @@ pub fn open_subtitle_bytes(
             });
             decode_with_options(bytes, label)?
         };
-    let mut res = open_subtitle_text(&text, format, opts)?;
+    validate_decoded_subtitle_text(&text, enc_warning.is_some())?;
+    let mut res = open_subtitle_text_unchecked(&text, format, opts)?;
     res.detected_encoding = detected_encoding;
     res.script.has_bom = has_bom;
     if let Some(w) = enc_warning {
@@ -583,6 +770,18 @@ pub fn open_subtitle_bytes(
 
 /// Parses subtitle text in the specified [`SubtitleFormat`].
 pub fn open_subtitle_text(
+    text: &str,
+    format: SubtitleFormat,
+    opts: &OpenOptions,
+) -> Result<OpenResult, SubtitleFormatError> {
+    if text.is_empty() {
+        return Err(SubtitleFormatError::EmptyInput);
+    }
+    validate_decoded_subtitle_text(text, false)?;
+    open_subtitle_text_unchecked(text, format, opts)
+}
+
+fn open_subtitle_text_unchecked(
     text: &str,
     format: SubtitleFormat,
     opts: &OpenOptions,
@@ -932,7 +1131,11 @@ fn write_subtitle_bytes_inner(
         )
     });
     if !has_bom && matches!(target, TargetWriteEncoding::Whatwg(enc) if enc == UTF_8) {
-        return Ok(text.into_bytes());
+        let mut bytes = text.into_bytes();
+        if bom_override == Some(false) && bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            bytes.drain(..3);
+        }
+        return Ok(bytes);
     }
     encode_text_with_target(&text, target, has_bom, allow_lossy).map(|(bytes, _)| bytes)
 }

@@ -107,6 +107,54 @@ fn maybe_section_header(raw_line: &str, current: Option<&Section>) -> Option<Sec
     valid_header.then(|| start_section(raw_line, trimmed))
 }
 
+#[derive(Default)]
+struct SeenSections {
+    events: bool,
+    styles: bool,
+}
+
+#[inline]
+fn handle_section_header(
+    next_sec: &Section,
+    seen: &mut SeenSections,
+    ev_default_fmt: &mut bool,
+    ev_cols: &mut CustomEventColumns,
+    style_cols: &mut Vec<StyleCol>,
+    line_no: usize,
+    warnings: &mut Vec<ParseWarning>,
+) {
+    match next_sec {
+        Section::Events(ev_sec) => {
+            if seen.events {
+                warnings.push(ParseWarning {
+                    line: line_no,
+                    message: format!(
+                        "Duplicate {} section header; earlier events section will be shadowed",
+                        ev_sec.header.trim()
+                    ),
+                });
+            }
+            seen.events = true;
+            *ev_default_fmt = true;
+            ev_cols.reset();
+        }
+        Section::Styles(styles_sec) => {
+            if seen.styles {
+                warnings.push(ParseWarning {
+                    line: line_no,
+                    message: format!(
+                        "Duplicate {} section header; earlier styles section will be shadowed",
+                        styles_sec.header.trim()
+                    ),
+                });
+            }
+            seen.styles = true;
+            style_cols.clear();
+        }
+        _ => {}
+    }
+}
+
 fn parse_ass_inner(input: &str, strip_bom: bool) -> ParseOutcome<ScriptFile> {
     let (has_bom, body) = if strip_bom {
         match input.strip_prefix('\u{FEFF}') {
@@ -128,6 +176,7 @@ fn parse_ass_inner(input: &str, strip_bom: bool) -> ParseOutcome<ScriptFile> {
     let mut ev_default_fmt = true;
     let mut ev_cols = CustomEventColumns::default();
     let mut style_cols: Vec<StyleCol> = Vec::new();
+    let mut seen_sections = SeenSections::default();
     let mut events_reserve_budget = (body.len() / 100).saturating_add(8);
     let mut id_batch = EventIdBatch::new();
 
@@ -146,12 +195,15 @@ fn parse_ass_inner(input: &str, strip_bom: bool) -> ParseOutcome<ScriptFile> {
             if let Some(sec) = current.take() {
                 sections.push(sec);
             }
-            if matches!(next_sec, Section::Events(_)) {
-                ev_default_fmt = true;
-                ev_cols.reset();
-            } else if matches!(next_sec, Section::Styles(_)) {
-                style_cols.clear();
-            }
+            handle_section_header(
+                &next_sec,
+                &mut seen_sections,
+                &mut ev_default_fmt,
+                &mut ev_cols,
+                &mut style_cols,
+                line_no,
+                &mut warnings,
+            );
             current = Some(next_sec);
             continue;
         }

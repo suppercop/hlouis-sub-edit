@@ -12822,7 +12822,7 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
         assert!(!app.close_confirmed);
         let saved = fs::read_to_string(path).unwrap();
         assert!(saved.contains("After") && saved.contains("Untouched"));
-        assert!(!saved.contains("sign-A") && !saved.contains("position:"));
+        assert!(saved.contains("sign-A") && saved.contains("position:72%"));
         let sec = app.second_sub.as_ref().unwrap();
         assert!(!sec.doc.is_dirty());
         assert!(sec.autosave_enqueued_commit.is_none());

@@ -246,9 +246,15 @@ fn event_format_modes_reset_at_section_boundaries() {
         "same section"
     );
     assert_eq!(by_section[3].event_count(), 0);
-    assert_eq!(parsed.warnings.len(), 2, "{:?}", parsed.warnings);
-    assert!(parsed.warnings[0].message.contains("Multiple Text"));
-    assert!(parsed.warnings[1].message.contains("preserved verbatim"));
+    assert_eq!(parsed.warnings.len(), 5, "{:?}", parsed.warnings);
+    assert!(parsed.warnings[0].message.contains("Duplicate [Events]"));
+    assert_eq!(parsed.warnings[0].line, 6);
+    assert!(parsed.warnings[1].message.contains("Multiple Text"));
+    assert!(parsed.warnings[2].message.contains("Duplicate [Events]"));
+    assert_eq!(parsed.warnings[2].line, 9);
+    assert!(parsed.warnings[3].message.contains("Duplicate [Events]"));
+    assert_eq!(parsed.warnings[3].line, 14);
+    assert!(parsed.warnings[4].message.contains("preserved verbatim"));
     assert_eq!(serialize_ass_bytes(&parsed.value), raw.as_bytes());
 }
 

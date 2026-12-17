@@ -83,6 +83,7 @@ pub fn open_txt_with_options(
     if text.is_empty() {
         return Err(SubtitleFormatError::EmptyInput);
     }
+    crate::validate_decoded_subtitle_text(text, false)?;
 
     // Only a header identifies an auxiliary file. Later lines may be real comments
     // (including continuation lines produced by our own TXT exporter).

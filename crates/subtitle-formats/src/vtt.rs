@@ -4,10 +4,12 @@
 //! reusing `mkv_import::srt_text_to_ass_into` for inline HTML tag conversion.
 
 use ass_core::{
-    AssEvent, AssTime, RawOverrideItem, ScriptFile, decode_bytes_cow, scan_override_block,
+    AssEvent, AssTime, RawOverrideItem, RawSection, ScriptFile, Section, decode_bytes_cow,
+    scan_override_block,
 };
 use mkv_import::srt_text_to_ass_into;
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
 /// Parses a `WebVTT` timestamp (`HH:MM:SS.mmm` or `MM:SS.mmm`) into [`AssTime`].
@@ -59,20 +61,289 @@ fn parse_vtt_time(raw: &str) -> Option<AssTime> {
     Some(AssTime::from_ms_rounded(total_ms))
 }
 
+const VTT_META_SECTION: &str = "[WebVTT Metadata]";
+
+fn is_vtt_header_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed == "WEBVTT" || trimmed.starts_with("WEBVTT ") || trimmed.starts_with("WEBVTT\t")
+}
+
+fn is_vtt_timing_line(line: &str) -> bool {
+    let Some((lhs, rhs_full)) = line.trim().split_once("-->") else {
+        return false;
+    };
+    let rhs = rhs_full.split_whitespace().next().unwrap_or("");
+    parse_vtt_time(lhs).is_some() && parse_vtt_time(rhs).is_some()
+}
+
+fn is_vtt_note_line(trimmed: &str) -> bool {
+    trimmed == "NOTE" || trimmed.starts_with("NOTE ") || trimmed.starts_with("NOTE\t")
+}
+
 /// Returns `true` when `trimmed` starts a `WebVTT` non-cue block (`NOTE`, `STYLE`, or `REGION`),
 /// without falsely matching cue identifiers that merely begin with those letters (e.g. `NOTE1`,
 /// `STYLE_OP`, `REGION_2`).
 fn is_vtt_non_cue_block(trimmed: &str, next_line: Option<&str>) -> bool {
-    let is_note =
-        trimmed == "NOTE" || trimmed.starts_with("NOTE ") || trimmed.starts_with("NOTE\t");
-    if is_note {
+    if is_vtt_note_line(trimmed) {
         return true;
     }
-    if (trimmed == "STYLE" || trimmed == "REGION") && !next_line.is_some_and(|n| n.contains("-->"))
-    {
+    if (trimmed == "STYLE" || trimmed == "REGION") && !next_line.is_some_and(is_vtt_timing_line) {
         return true;
     }
     false
+}
+
+fn escape_vtt_meta_field(s: &str, out: &mut String) {
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+fn unescape_vtt_meta_field(s: &str) -> String {
+    if !s.contains('\\') {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('\\') | None => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+#[derive(Default)]
+struct VttMetadataBuilder {
+    header_line: Option<String>,
+    header_meta: Vec<String>,
+    pre_blocks: Vec<String>,
+    pending_notes: Vec<String>,
+    notes: Vec<(Option<u64>, String)>,
+    cues: Vec<(u64, String, String)>,
+    seen_any_cue: bool,
+}
+
+impl VttMetadataBuilder {
+    fn has_any(&self) -> bool {
+        self.header_line.is_some()
+            || !self.header_meta.is_empty()
+            || !self.pre_blocks.is_empty()
+            || !self.pending_notes.is_empty()
+            || !self.notes.is_empty()
+            || !self.cues.is_empty()
+    }
+
+    fn push_non_cue_block(&mut self, is_note: bool, block: String) {
+        if is_note && self.seen_any_cue {
+            self.pending_notes.push(block);
+        } else {
+            self.pre_blocks.push(block);
+        }
+    }
+
+    fn bind_cue(&mut self, stable_id: u64, cue_id: &str, cue_settings: &str) {
+        self.seen_any_cue = true;
+        for note in self.pending_notes.drain(..) {
+            self.notes.push((Some(stable_id), note));
+        }
+        if !cue_id.is_empty() || !cue_settings.is_empty() {
+            self.cues
+                .push((stable_id, cue_id.to_owned(), cue_settings.to_owned()));
+        }
+    }
+
+    fn into_section(mut self) -> Section {
+        for note in self.pending_notes.drain(..) {
+            self.notes.push((None, note));
+        }
+        let mut lines = Vec::new();
+        if let Some(hdr) = &self.header_line {
+            let mut line = String::from("H\t");
+            escape_vtt_meta_field(hdr, &mut line);
+            lines.push(line);
+        }
+        for hm in &self.header_meta {
+            let mut line = String::from("HM\t");
+            escape_vtt_meta_field(hm, &mut line);
+            lines.push(line);
+        }
+        for block in &self.pre_blocks {
+            let mut line = String::from("PRE\t");
+            escape_vtt_meta_field(block, &mut line);
+            lines.push(line);
+        }
+        for (anchor, note) in &self.notes {
+            let mut line = match anchor {
+                Some(id) => format!("NOTE\t{id}\t"),
+                None => String::from("NOTE\tEND\t"),
+            };
+            escape_vtt_meta_field(note, &mut line);
+            lines.push(line);
+        }
+        for (id, cue_id, settings) in &self.cues {
+            let mut line = format!("CUE\t{id}\t");
+            escape_vtt_meta_field(cue_id, &mut line);
+            line.push('\t');
+            escape_vtt_meta_field(settings, &mut line);
+            lines.push(line);
+        }
+        Section::Unknown(RawSection {
+            header: VTT_META_SECTION.to_owned(),
+            lines,
+        })
+    }
+}
+
+struct ParsedVttMetadata {
+    header_line: Option<String>,
+    header_meta: Vec<String>,
+    pre_blocks: Vec<String>,
+    notes_by_cue: HashMap<u64, Vec<String>>,
+    trailing_notes: Vec<String>,
+    cues: HashMap<u64, (String, String)>,
+}
+
+fn parse_vtt_meta_cue_line(rest: &str) -> Option<(u64, String, String)> {
+    let (id_str, pair) = rest.split_once('\t')?;
+    let Ok(id) = id_str.parse::<u64>() else {
+        return None;
+    };
+    let (cue_id, settings) = pair.split_once('\t')?;
+    Some((
+        id,
+        unescape_vtt_meta_field(cue_id),
+        unescape_vtt_meta_field(settings),
+    ))
+}
+
+fn extract_vtt_metadata(script: &ScriptFile) -> Option<ParsedVttMetadata> {
+    let raw = script.sections.iter().rev().find_map(|s| match s {
+        Section::Unknown(r) if r.header.trim() == VTT_META_SECTION => Some(r),
+        _ => None,
+    })?;
+    let mut meta = ParsedVttMetadata {
+        header_line: None,
+        header_meta: Vec::new(),
+        pre_blocks: Vec::new(),
+        notes_by_cue: HashMap::new(),
+        trailing_notes: Vec::new(),
+        cues: HashMap::new(),
+    };
+    for line in &raw.lines {
+        if let Some(rest) = line.strip_prefix("H\t") {
+            meta.header_line = Some(unescape_vtt_meta_field(rest));
+        } else if let Some(rest) = line.strip_prefix("HM\t") {
+            meta.header_meta.push(unescape_vtt_meta_field(rest));
+        } else if let Some(rest) = line.strip_prefix("PRE\t") {
+            meta.pre_blocks.push(unescape_vtt_meta_field(rest));
+        } else if let Some((anchor, body)) =
+            line.strip_prefix("NOTE\t").and_then(|r| r.split_once('\t'))
+        {
+            let note = unescape_vtt_meta_field(body);
+            if anchor == "END" {
+                meta.trailing_notes.push(note);
+            } else if let Ok(id) = anchor.parse::<u64>() {
+                meta.notes_by_cue.entry(id).or_default().push(note);
+            }
+        } else if let Some((id, cue_id, settings)) =
+            line.strip_prefix("CUE\t").and_then(parse_vtt_meta_cue_line)
+        {
+            meta.cues.insert(id, (cue_id, settings));
+        }
+    }
+    Some(meta)
+}
+
+fn collect_vtt_block(lines: &[&str], i: &mut usize) -> String {
+    let start_idx = *i;
+    *i += 1;
+    while *i < lines.len() && !lines[*i].trim().is_empty() {
+        *i += 1;
+    }
+    let mut block = String::new();
+    for line in &lines[start_idx..*i] {
+        if !block.is_empty() {
+            block.push('\n');
+        }
+        block.push_str(line.trim_end());
+    }
+    block
+}
+
+fn parse_vtt_header(
+    lines: &[&str],
+    i: &mut usize,
+    meta: &mut VttMetadataBuilder,
+    warnings: &mut Vec<String>,
+) {
+    while *i < lines.len() && lines[*i].trim().is_empty() {
+        *i += 1;
+    }
+    if *i < lines.len() && is_vtt_header_line(lines[*i]) {
+        let hdr = lines[*i].trim_start().trim_end();
+        if hdr != "WEBVTT" {
+            meta.header_line = Some(hdr.to_owned());
+        }
+        *i += 1;
+        while *i < lines.len() && !lines[*i].trim().is_empty() {
+            if is_vtt_timing_line(lines[*i]) {
+                warnings.push("WebVTT header is missing blank line before first cue".to_owned());
+                break;
+            }
+            meta.header_meta.push(lines[*i].trim_end().to_owned());
+            *i += 1;
+        }
+    } else if *i < lines.len() {
+        warnings.push("WebVTT file is missing the WEBVTT header".to_owned());
+    }
+}
+
+fn parse_vtt_timing_fields<'a>(
+    timing_line: &'a str,
+    lines: &[&str],
+    i: &mut usize,
+    warnings: &mut Vec<String>,
+) -> Option<(AssTime, AssTime, &'a str)> {
+    let Some((lhs, rhs_full)) = timing_line.split_once("-->") else {
+        warnings.push(format!("line {}: malformed WebVTT timing line", *i + 1));
+        *i += 1;
+        while *i < lines.len() && !lines[*i].trim().is_empty() {
+            *i += 1;
+        }
+        return None;
+    };
+    let rhs_trimmed = rhs_full.trim_start();
+    let (rhs, cue_settings) = match rhs_trimmed.find(char::is_whitespace) {
+        Some(pos) => (&rhs_trimmed[..pos], rhs_trimmed[pos..].trim()),
+        None => (rhs_trimmed, ""),
+    };
+    let (Some(start), Some(end)) = (parse_vtt_time(lhs), parse_vtt_time(rhs)) else {
+        warnings.push(format!("line {}: invalid WebVTT timestamp", *i + 1));
+        *i += 1;
+        while *i < lines.len() && !lines[*i].trim().is_empty() {
+            *i += 1;
+        }
+        return None;
+    };
+    Some((start, end, cue_settings))
 }
 
 /// Parses a `WebVTT` document from UTF-8 text into a [`ScriptFile`] with default styles and
@@ -86,18 +357,8 @@ pub fn parse_vtt(input: &str) -> (ScriptFile, Vec<String>) {
     script.line_ending = line_ending;
     let lines: Vec<&str> = crate::split_lines_any(text).collect();
     let mut i = 0usize;
-
-    while i < lines.len() && lines[i].trim().is_empty() {
-        i += 1;
-    }
-    if i < lines.len() && lines[i].trim_start().starts_with("WEBVTT") {
-        i += 1;
-        while i < lines.len() && !lines[i].trim().is_empty() {
-            i += 1;
-        }
-    } else if i < lines.len() {
-        warnings.push("WebVTT file is missing the WEBVTT header".to_owned());
-    }
+    let mut meta = VttMetadataBuilder::default();
+    parse_vtt_header(&lines, &mut i, &mut meta, &mut warnings);
 
     let mut ass_buf = String::with_capacity(128);
     let mut raw_cue = String::with_capacity(128);
@@ -111,44 +372,33 @@ pub fn parse_vtt(input: &str) -> (ScriptFile, Vec<String>) {
         }
         let next_line = lines.get(i + 1).copied();
         if is_vtt_non_cue_block(trimmed, next_line) {
-            i += 1;
-            while i < lines.len() && !lines[i].trim().is_empty() {
-                i += 1;
-            }
+            let block = collect_vtt_block(&lines, &mut i);
+            meta.push_non_cue_block(is_vtt_note_line(trimmed), block);
             continue;
         }
 
-        let timing_line = if trimmed.contains("-->") {
-            trimmed
+        let (cue_id, timing_line) = if trimmed.contains("-->") {
+            ("", trimmed)
         } else if next_line.is_some_and(|n| n.contains("-->")) {
             i += 1;
-            lines[i].trim()
+            (trimmed, lines[i].trim())
         } else {
             i += 1;
             continue;
         };
 
-        let Some((lhs, rhs_full)) = timing_line.split_once("-->") else {
-            warnings.push(format!("line {}: malformed WebVTT timing line", i + 1));
-            i += 1;
-            while i < lines.len() && !lines[i].trim().is_empty() {
-                i += 1;
-            }
-            continue;
-        };
-        let rhs = rhs_full.split_whitespace().next().unwrap_or("");
-        let (Some(start), Some(end)) = (parse_vtt_time(lhs), parse_vtt_time(rhs)) else {
-            warnings.push(format!("line {}: invalid WebVTT timestamp", i + 1));
-            i += 1;
-            while i < lines.len() && !lines[i].trim().is_empty() {
-                i += 1;
-            }
+        let Some((start, end, cue_settings)) =
+            parse_vtt_timing_fields(timing_line, &lines, &mut i, &mut warnings)
+        else {
             continue;
         };
 
         i += 1;
         raw_cue.clear();
         while i < lines.len() && !lines[i].trim().is_empty() {
+            if is_vtt_timing_line(lines[i]) {
+                break;
+            }
             if !raw_cue.is_empty() {
                 raw_cue.push('\n');
             }
@@ -161,7 +411,14 @@ pub fn parse_vtt(input: &str) -> (ScriptFile, Vec<String>) {
         if end < start {
             warnings.push("WebVTT cue ends earlier than start, clamped".to_owned());
         }
-        sec.push_event(AssEvent::dialogue(start, end.max(start), ass_buf.clone()));
+        let ev = AssEvent::dialogue(start, end.max(start), ass_buf.clone());
+        let stable_id = ev.stable_id();
+        sec.push_event(ev);
+        meta.bind_cue(stable_id, cue_id, cue_settings);
+    }
+
+    if meta.has_any() {
+        script.sections.push(meta.into_section());
     }
 
     if script.events_section().is_none_or(|e| e.event_count() == 0) {
@@ -191,6 +448,14 @@ pub(crate) fn decode_vtt_bytes(bytes: &[u8]) -> (Cow<'_, str>, &'static str, boo
         || bytes.starts_with(&[0xFE, 0xFF])
     {
         let (cow, enc) = decode_bytes_cow(bytes);
+        return (
+            cow,
+            enc.name,
+            enc.has_bom,
+            crate::replacement_warning(enc.name, enc.had_errors),
+        );
+    }
+    if let Some((cow, enc)) = ass_core::charset::decode_bomless_wide(bytes) {
         return (
             cow,
             enc.name,
@@ -585,11 +850,64 @@ fn write_vtt_cue_text(text: &str, out: &mut String) {
     w.close_all(out);
 }
 
+fn write_vtt_with_meta(
+    dialogues: &crate::non_ass::OrderedDialogues<'_>,
+    meta: &ParsedVttMetadata,
+    out: &mut String,
+) {
+    out.push_str(meta.header_line.as_deref().unwrap_or("WEBVTT"));
+    out.push('\n');
+    for hm in &meta.header_meta {
+        out.push_str(hm);
+        out.push('\n');
+    }
+    out.push('\n');
+    for block in &meta.pre_blocks {
+        out.push_str(block);
+        out.push_str("\n\n");
+    }
+    for ev in dialogues.iter() {
+        let sid = ev.stable_id();
+        if let Some(notes) = meta.notes_by_cue.get(&sid) {
+            for note in notes {
+                out.push_str(note);
+                out.push_str("\n\n");
+            }
+        }
+        let cue_meta = meta.cues.get(&sid);
+        if let Some(cue_id) = cue_meta
+            .map(|(id, _)| id.as_str())
+            .filter(|id| !id.is_empty())
+        {
+            out.push_str(cue_id);
+            out.push('\n');
+        }
+        format_vtt_time(ev.start(), out);
+        out.push_str(" --> ");
+        format_vtt_time(ev.end(), out);
+        if let Some(settings) = cue_meta.map(|(_, s)| s.as_str()).filter(|s| !s.is_empty()) {
+            out.push(' ');
+            out.push_str(settings);
+        }
+        out.push('\n');
+        write_vtt_cue_text(ev.text(), out);
+        out.push_str("\n\n");
+    }
+    for note in &meta.trailing_notes {
+        out.push_str(note);
+        out.push_str("\n\n");
+    }
+}
+
 /// Serializes `script` as a `WebVTT` (`.vtt`) string.
 #[must_use]
 pub fn write_vtt(script: &ScriptFile) -> String {
     let dialogues = crate::non_ass::order_dialogues(script);
     let mut out = String::with_capacity(dialogues.len() * 64 + 16);
+    if let Some(meta) = extract_vtt_metadata(script) {
+        write_vtt_with_meta(&dialogues, &meta, &mut out);
+        return out;
+    }
     out.push_str("WEBVTT\n\n");
     for ev in dialogues.iter() {
         format_vtt_time(ev.start(), &mut out);
