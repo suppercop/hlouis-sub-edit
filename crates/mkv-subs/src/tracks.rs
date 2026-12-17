@@ -74,14 +74,16 @@ impl SubtitleCodec {
     }
 }
 
-/// Matroska `ContentCompression` algorithm (`ContentCompAlgo` `0x4254`).
+/// Matroska `ContentEncoding` algorithm (`ContentCompAlgo` `0x4254` or `ContentEncodingType`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompressionAlgo {
     /// Algorithm 0: zlib deflate.
     Zlib,
     /// Algorithm 3: header stripping (prepend `settings` bytes to every frame).
     HeaderStripping(Vec<u8>),
-    /// Unsupported compression algorithm ID.
+    /// Matroska track encryption (`ContentEncodingType == 1`), not supported for text extraction.
+    Encrypted,
+    /// Unsupported compression algorithm or encoding type ID.
     Unsupported(u64),
 }
 
@@ -115,6 +117,29 @@ impl TrackInfo {
     #[must_use]
     pub fn display_language(&self) -> Option<&str> {
         self.language_bcp47.as_deref().or(self.language.as_deref())
+    }
+
+    /// Returns `true` when every declared content encoding can be decoded cleanly (no encryption or
+    /// unsupported algorithms).
+    #[inline]
+    #[must_use]
+    pub fn has_supported_encoding(&self) -> bool {
+        !self.encodings.iter().any(|enc| {
+            matches!(
+                enc.algo,
+                CompressionAlgo::Encrypted | CompressionAlgo::Unsupported(_)
+            )
+        })
+    }
+
+    /// Returns `true` when this track is a supported, unencrypted subtitle track that can be
+    /// imported.
+    #[inline]
+    #[must_use]
+    pub fn is_importable_subtitle(&self) -> bool {
+        self.track_type == TrackType::Subtitle
+            && self.subtitle_codec.is_supported_text()
+            && self.has_supported_encoding()
     }
 }
 
@@ -922,6 +947,11 @@ fn parse_content_encodings<R: Read + Seek>(
 
             if enc_type == 1 {
                 is_encrypted = true;
+                out.push(ContentEncodingInfo {
+                    order,
+                    scope,
+                    algo: CompressionAlgo::Encrypted,
+                });
             } else if enc_type == 0 {
                 out.push(ContentEncodingInfo {
                     order,

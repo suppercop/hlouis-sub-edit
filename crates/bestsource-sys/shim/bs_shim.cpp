@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <climits>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstdarg>
@@ -19,6 +20,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -45,10 +47,12 @@
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
+#include <libavutil/buffer.h>
 #include <libavutil/dict.h>
 #include <libavutil/display.h>
 #include <libavutil/dovi_meta.h>
 #include <libavutil/downmix_info.h>
+#include <libavutil/error.h>
 #include <libavutil/frame.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_d3d11va.h>
@@ -2749,6 +2753,85 @@ bool ShouldAbortOnCacheMiss() noexcept {
     return g_abort_on_cache_miss;
 }
 
+static bool WavDataEndExceedsFile(AVFormatContext *Format) noexcept {
+    if (!Format || !Format->iformat || !Format->iformat->name ||
+        strcmp(Format->iformat->name, "wav") != 0 || !Format->pb)
+        return false;
+    AVIOContext *Pb = Format->pb;
+    if (!(Pb->seekable & AVIO_SEEKABLE_NORMAL))
+        return false;
+    const int64_t FileSize = avio_size(Pb);
+    if (FileSize <= 12)
+        return false;
+    const int64_t SavedPos = avio_tell(Pb);
+    const auto Restore = [&]() noexcept {
+        if (SavedPos >= 0)
+            avio_seek(Pb, SavedPos, SEEK_SET);
+    };
+    if (avio_seek(Pb, 0, SEEK_SET) < 0) {
+        Restore();
+        return false;
+    }
+    uint8_t Hdr[12]{};
+    if (avio_read(Pb, Hdr, 12) != 12) {
+        Restore();
+        return false;
+    }
+    if (memcmp(Hdr, "RIFF", 4) != 0 || memcmp(Hdr + 8, "WAVE", 4) != 0) {
+        Restore();
+        return false;
+    }
+    int64_t Pos = 12;
+    bool Truncated = false;
+    for (int Chunk = 0; Chunk < 64 && Pos + 8 <= FileSize; ++Chunk) {
+        uint8_t Ch[8]{};
+        if (avio_seek(Pb, Pos, SEEK_SET) < 0 || avio_read(Pb, Ch, 8) != 8)
+            break;
+        const uint32_t Size = static_cast<uint32_t>(Ch[4]) |
+                              (static_cast<uint32_t>(Ch[5]) << 8) |
+                              (static_cast<uint32_t>(Ch[6]) << 16) |
+                              (static_cast<uint32_t>(Ch[7]) << 24);
+        const int64_t PayloadStart = Pos + 8;
+        if (memcmp(Ch, "data", 4) == 0) {
+            if (Size > 0 && Size != 0xFFFFFFFFu) {
+                const int64_t DeclaredEnd = PayloadStart + static_cast<int64_t>(Size);
+                Truncated = DeclaredEnd > FileSize;
+            }
+            break;
+        }
+        const uint64_t Padded = (static_cast<uint64_t>(Size) + 1ull) & ~1ull;
+        if (Padded > static_cast<uint64_t>(FileSize - PayloadStart))
+            break;
+        Pos = PayloadStart + static_cast<int64_t>(Padded);
+    }
+    Restore();
+    return Truncated;
+}
+
+bool IsTruncatedContainerAtEof(AVFormatContext *Format, int Track, int64_t CurrentSample,
+                               int SampleRate, bool Seeked, bool LastPacketCorrupt) noexcept {
+    if (!Format || Seeked)
+        return false;
+    if (LastPacketCorrupt)
+        return true;
+    if (!Format->iformat || !Format->iformat->name)
+        return false;
+    if (strcmp(Format->iformat->name, "wav") == 0)
+        return WavDataEndExceedsFile(Format);
+    if (strcmp(Format->iformat->name, "flac") == 0 && Track >= 0 &&
+        static_cast<unsigned>(Track) < Format->nb_streams && SampleRate > 0) {
+        const AVStream *St = Format->streams[Track];
+        if (St && St->duration > 0 && St->time_base.num > 0 && St->time_base.den > 0) {
+            const int64_t ExpectedSamples =
+                av_rescale_q(St->duration, St->time_base, AVRational{1, SampleRate});
+            if (ExpectedSamples > SampleRate && CurrentSample >= 0 &&
+                CurrentSample + SampleRate < ExpectedSamples)
+                return true;
+        }
+    }
+    return false;
+}
+
 bool ShouldRetryReadPacket(const AVFormatContext *Format, int Rc, int64_t PrevPos,
                            int &ReadErrors) noexcept {
     if (Rc == AVERROR_EOF || !Format || !Format->pb || Format->pb->error ||
@@ -2788,7 +2871,12 @@ static bool HasMpegtsExtension(const char *Path) noexcept {
 // FFmpeg's format auto-prober stops at PROBE_BUF_MAX (1 MiB) before demuxer-level resync runs,
 // so MPEG-TS/M2TS files with >1 MiB leading zero gaps require falling back to an explicit
 // "mpegts" input format retry alongside 64 MiB resync_size.
+using TestOpenInputFn = int (*)(AVFormatContext **ctx, const char *path_utf8, AVDictionary **opts) noexcept;
+inline thread_local TestOpenInputFn g_test_open_input = nullptr;
+
 int OpenInput(AVFormatContext **Ctx, const char *PathUtf8, AVDictionary **Opts) noexcept {
+    if (g_test_open_input)
+        return g_test_open_input(Ctx, PathUtf8, Opts);
     const bool MpegtsCandidate = HasMpegtsExtension(PathUtf8);
     AVDictionary *BackupOpts = nullptr;
     if (MpegtsCandidate) {
@@ -3707,15 +3795,30 @@ static void WriteDisplayFrame(const AVFrame *F, const bs_frame_props &Props, uin
     std::copy_n(sws_getCoefficients(out->matrix), 4, out->coefficients);
 }
 
-static std::unique_ptr<bs_retained_display_frame> CloneRetainedDisplayFrame(const AVFrame *F) {
+struct AvFrameDeleter {
+    void operator()(AVFrame *p) const noexcept {
+        av_frame_free(&p);
+    }
+};
+
+template <typename AllocFn>
+static std::unique_ptr<bs_retained_display_frame> CloneRetainedDisplayFrameWith(
+    const AVFrame *F, AllocFn &&alloc_fn) {
     if (!F)
         throw BestSourceException("cannot retain null frame");
-    AVFrame *Cloned = av_frame_clone(F);
+    std::unique_ptr<AVFrame, AvFrameDeleter> Cloned(av_frame_clone(F));
     if (!Cloned)
         throw BestSourceException("failed to clone display frame");
-    auto Retained = std::make_unique<bs_retained_display_frame>();
-    Retained->Frame = Cloned;
+    std::unique_ptr<bs_retained_display_frame> Retained = alloc_fn();
+    if (!Retained)
+        throw std::bad_alloc();
+    Retained->Frame = Cloned.release();
     return Retained;
+}
+
+static std::unique_ptr<bs_retained_display_frame> CloneRetainedDisplayFrame(const AVFrame *F) {
+    return CloneRetainedDisplayFrameWith(
+        F, []() { return std::make_unique<bs_retained_display_frame>(); });
 }
 
 extern "C" int bs_video_get_frame_d3d11_retained(bs_video *v, int64_t n, int playback, bs_display_frame *out,
@@ -4259,7 +4362,7 @@ struct bs_stream_audio {
         decoder->GetAudioProperties(stream);
         if (stream.TimeBase.Num <= 0 || stream.TimeBase.Den <= 0)
             throw BestSourceException("invalid audio time base");
-        frame = decoder->GetNextFrame();
+        frame = NextFrameOrThrow();
         const AVFrame *f = frame;
         if (!f || f->sample_rate <= 0 || f->ch_layout.nb_channels <= 0)
             throw BestSourceException("audio stream has no usable first frame");
@@ -4307,7 +4410,7 @@ struct bs_stream_audio {
         seek_floor = raw_first;
         preroll = raw_first;
         packet_anchor = raw_first + f->nb_samples;
-        while (AVFrame *peek = SafeNextFrame()) {
+        while (AVFrame *peek = NextFrameOrThrow()) {
             if (MatchesStreamFormat(peek)) {
                 next_frame = peek;
                 break;
@@ -4421,12 +4524,32 @@ struct bs_stream_audio {
                f->sample_rate == sample_rate && f->nb_samples > 0;
     }
 
-    AVFrame *SafeNextFrame() {
-        try {
-            return decoder->GetNextFrame();
-        } catch (...) {
+    AVFrame *NextFrameOrThrow() {
+        if (!decoder)
             return nullptr;
+        AVFrame *f = nullptr;
+        try {
+            f = decoder->GetNextFrame();
+        } catch (const std::exception &ex) {
+            throw BestSourceException(
+                ex.what() && ex.what()[0] ? ex.what() : "audio frame decode failed");
+        } catch (...) {
+            throw BestSourceException("audio frame decode failed");
         }
+        if (!f) {
+            const int ec = decoder->LastErrorCode();
+            if (ec != 0) {
+                char errbuf[AV_ERROR_MAX_STRING_SIZE]{};
+                av_strerror(ec, errbuf, sizeof(errbuf));
+                const char *prefix = (ec == AVERROR_INVALIDDATA)
+                                         ? "corrupt or truncated audio stream: "
+                                         : "audio decode I/O error: ";
+                throw BestSourceException(
+                    errbuf[0] ? std::string(prefix) + errbuf
+                              : std::string("audio decode failed"));
+            }
+        }
+        return f;
     }
 
     void AdvanceFrame() {
@@ -4436,7 +4559,7 @@ struct bs_stream_audio {
                 frame = next_frame;
                 next_frame = nullptr;
             } else {
-                frame = SafeNextFrame();
+                frame = NextFrameOrThrow();
             }
             if (!frame)
                 break;
@@ -4560,7 +4683,7 @@ extern "C" int bs_stream_audio_seek(bs_stream_audio *audio, int64_t target, char
             audio->offset = 0;
             audio->preroll = 0;
             audio->decoder->SetFrameNumber(0, 0);
-            while (AVFrame *f = audio->SafeNextFrame()) {
+            while (AVFrame *f = audio->NextFrameOrThrow()) {
                 if (audio->MatchesStreamFormat(f)) {
                     audio->frame = f;
                     break;
@@ -6243,6 +6366,267 @@ extern "C" int bs_test_w17_shard1b_checks(const char *s24_mkv_path, const char *
                 if (v != kPattern)
                     return -535;
             }
+        }
+
+        return BS_OK;
+    } catch (...) {
+        return BS_ERR;
+    }
+}
+
+// MEDIA-11 regression test: allocation failure in retained display frame wrapper after
+// `av_frame_clone` must not leak the cloned `AVFrame` or hold onto its `AVBufferRef`.
+extern "C" int bs_test_retained_frame_oom_no_leak_check(void) {
+    struct FrameGuard {
+        AVFrame *F = nullptr;
+        ~FrameGuard() {
+            av_frame_free(&F);
+        }
+    } guard{av_frame_alloc()};
+    if (!guard.F)
+        return BS_ERR;
+    guard.F->format = AV_PIX_FMT_RGBA;
+    guard.F->width = 4;
+    guard.F->height = 4;
+    if (av_frame_get_buffer(guard.F, 0) < 0 || !guard.F->buf[0])
+        return BS_ERR;
+    if (av_buffer_get_ref_count(guard.F->buf[0]) != 1)
+        return -10;
+
+    bool caught_bad_alloc = false;
+    try {
+        (void)CloneRetainedDisplayFrameWith(guard.F, []() -> std::unique_ptr<bs_retained_display_frame> {
+            throw std::bad_alloc();
+        });
+    } catch (const std::bad_alloc &) {
+        caught_bad_alloc = true;
+    } catch (...) {
+        return -11;
+    }
+    if (!caught_bad_alloc)
+        return -12;
+    if (av_buffer_get_ref_count(guard.F->buf[0]) != 1)
+        return -13;
+
+    try {
+        auto ok_retained = CloneRetainedDisplayFrame(guard.F);
+        if (!ok_retained || !ok_retained->Frame || av_buffer_get_ref_count(guard.F->buf[0]) != 2)
+            return -14;
+    } catch (...) {
+        return -15;
+    }
+    if (av_buffer_get_ref_count(guard.F->buf[0]) != 1)
+        return -16;
+    return BS_OK;
+}
+
+namespace {
+
+struct Media02MockWavReader {
+    const uint8_t *Data = nullptr;
+    size_t Len = 0;
+    size_t Pos = 0;
+    size_t FailAtByte = SIZE_MAX;
+
+    static int Read(void *opaque, uint8_t *buf, int buf_size) {
+        auto *r = static_cast<Media02MockWavReader *>(opaque);
+        if (!r || buf_size <= 0)
+            return AVERROR(EINVAL);
+        if (r->Pos >= r->FailAtByte)
+            return AVERROR(EIO);
+        if (r->Pos >= r->Len)
+            return AVERROR_EOF;
+        const size_t avail = std::min(r->FailAtByte - r->Pos, r->Len - r->Pos);
+        const size_t n = std::min(avail, static_cast<size_t>(buf_size));
+        std::memcpy(buf, r->Data + r->Pos, n);
+        r->Pos += n;
+        return static_cast<int>(n);
+    }
+
+    static int64_t Seek(void *opaque, int64_t offset, int whence) {
+        auto *r = static_cast<Media02MockWavReader *>(opaque);
+        if (!r)
+            return AVERROR(EINVAL);
+        if (whence == AVSEEK_SIZE)
+            return static_cast<int64_t>(r->Len);
+        const int origin = whence & ~AVSEEK_FORCE;
+        int64_t target = 0;
+        if (origin == SEEK_SET)
+            target = offset;
+        else if (origin == SEEK_CUR)
+            target = static_cast<int64_t>(r->Pos) + offset;
+        else if (origin == SEEK_END)
+            target = static_cast<int64_t>(r->Len) + offset;
+        else
+            return AVERROR(EINVAL);
+        if (target < 0 || static_cast<size_t>(target) > r->Len)
+            return AVERROR(EINVAL);
+        r->Pos = static_cast<size_t>(target);
+        return target;
+    }
+};
+
+struct Media02MockSlot {
+    Media02MockWavReader Reader;
+    AVIOContext *Pb = nullptr;
+    ~Media02MockSlot() {
+        if (Pb) {
+            av_freep(&Pb->buffer);
+            avio_context_free(&Pb);
+        }
+    }
+};
+
+struct Media02ScopedMockOpen {
+    const char *MockPath = nullptr;
+    const std::vector<uint8_t> *Wav = nullptr;
+    size_t *FailAtByte = nullptr;
+    std::vector<std::unique_ptr<Media02MockSlot>> Slots;
+    bs_shim_hooks::TestOpenInputFn PrevFn = nullptr;
+    static inline thread_local Media02ScopedMockOpen *Active = nullptr;
+
+    Media02ScopedMockOpen(const char *path, const std::vector<uint8_t> *wav, size_t *fail_at)
+        : MockPath(path), Wav(wav), FailAtByte(fail_at), PrevFn(bs_shim_hooks::g_test_open_input) {
+        Active = this;
+        bs_shim_hooks::g_test_open_input = &OpenHook;
+    }
+    ~Media02ScopedMockOpen() {
+        bs_shim_hooks::g_test_open_input = PrevFn;
+        Active = nullptr;
+    }
+
+    static int OpenHook(AVFormatContext **ctx, const char *path_utf8, AVDictionary **opts) noexcept {
+        Media02ScopedMockOpen *self = Active;
+        if (!self || !path_utf8 || std::strcmp(path_utf8, self->MockPath) != 0)
+            return avformat_open_input(ctx, path_utf8, nullptr, opts);
+        auto slot = std::make_unique<Media02MockSlot>();
+        slot->Reader = Media02MockWavReader{self->Wav->data(), self->Wav->size(), 0, *self->FailAtByte};
+        auto *avio_buf = static_cast<uint8_t *>(av_malloc(4096));
+        if (!avio_buf)
+            return AVERROR(ENOMEM);
+        slot->Pb = avio_alloc_context(avio_buf, 4096, 0, &slot->Reader, &Media02MockWavReader::Read,
+                                      nullptr, &Media02MockWavReader::Seek);
+        if (!slot->Pb) {
+            av_free(avio_buf);
+            return AVERROR(ENOMEM);
+        }
+        AVFormatContext *ic = avformat_alloc_context();
+        if (!ic)
+            return AVERROR(ENOMEM);
+        ic->pb = slot->Pb;
+        ic->flags |= AVFMT_FLAG_CUSTOM_IO;
+        const int rc = avformat_open_input(&ic, path_utf8, nullptr, opts);
+        if (rc < 0)
+            return rc;
+        *ctx = ic;
+        self->Slots.push_back(std::move(slot));
+        return 0;
+    }
+};
+
+} // namespace
+
+// MEDIA-02 regression test: genuine EOF succeeds with short read, while mid-stream `AVERROR(EIO)`
+// in `bs_stream_audio_read` and `bs_stream_audio_seek` returns `BS_ERR` with explicit error text.
+extern "C" int bs_test_audio_io_error_check(void) {
+
+    struct StreamGuard {
+        bs_stream_audio *Sa = nullptr;
+        ~StreamGuard() {
+            bs_stream_audio_close(Sa);
+        }
+    };
+
+    try {
+        constexpr int kSamples = 65536;
+        constexpr uint32_t kDataBytes = static_cast<uint32_t>(kSamples * 2);
+        std::vector<uint8_t> wav(44 + kDataBytes, 0);
+        auto write_u16 = [&](size_t off, uint16_t v) {
+            wav[off] = static_cast<uint8_t>(v & 0xFF);
+            wav[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+        };
+        auto write_u32 = [&](size_t off, uint32_t v) {
+            wav[off] = static_cast<uint8_t>(v & 0xFF);
+            wav[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+            wav[off + 2] = static_cast<uint8_t>((v >> 16) & 0xFF);
+            wav[off + 3] = static_cast<uint8_t>((v >> 24) & 0xFF);
+        };
+        std::memcpy(&wav[0], "RIFF", 4);
+        write_u32(4, 36 + kDataBytes);
+        std::memcpy(&wav[8], "WAVEfmt ", 8);
+        write_u32(16, 16);
+        write_u16(20, 1);
+        write_u16(22, 1);
+        write_u32(24, 48000);
+        write_u32(28, 96000);
+        write_u16(32, 2);
+        write_u16(34, 16);
+        std::memcpy(&wav[36], "data", 4);
+        write_u32(40, kDataBytes);
+        for (int i = 0; i < kSamples; ++i)
+            write_u16(44 + static_cast<size_t>(i) * 2, static_cast<uint16_t>(1000));
+
+        const char *kMockPath = "__w23_mock_media02__.wav";
+        char err[256]{};
+        std::vector<uint8_t> pcm(4096 * 2, 0);
+
+        // Control: genuine EOF must return BS_OK with total samples matching kSamples.
+        size_t fail_at = SIZE_MAX;
+        {
+            Media02ScopedMockOpen mock(kMockPath, &wav, &fail_at);
+            StreamGuard g;
+            bs_audio_props props{};
+            if (bs_stream_audio_open_track(kMockPath, -1, &g.Sa, &props, err, sizeof(err)) != BS_OK || !g.Sa)
+                return -20;
+            size_t total_got = 0;
+            while (true) {
+                size_t got = 0;
+                if (bs_stream_audio_read(g.Sa, pcm.data(), 4096, &got, err, sizeof(err)) != BS_OK)
+                    return -21;
+                total_got += got;
+                if (got == 0)
+                    break;
+            }
+            if (total_got != kSamples)
+                return -22;
+        }
+
+        // Regression A: mid-stream AVERROR(EIO) must NOT be disguised as short BS_OK EOF.
+        fail_at = 44 + 32768 * 2;
+        {
+            Media02ScopedMockOpen mock(kMockPath, &wav, &fail_at);
+            StreamGuard g;
+            bs_audio_props props{};
+            if (bs_stream_audio_open_track(kMockPath, -1, &g.Sa, &props, err, sizeof(err)) != BS_OK || !g.Sa)
+                return -23;
+            bool saw_err = false;
+            for (int iter = 0; iter < 32; ++iter) {
+                size_t got = 0;
+                err[0] = '\0';
+                const int rc = bs_stream_audio_read(g.Sa, pcm.data(), 4096, &got, err, sizeof(err));
+                if (rc == BS_ERR) {
+                    saw_err = (err[0] != '\0');
+                    break;
+                }
+                if (got < 4096)
+                    return -24;
+            }
+            if (!saw_err)
+                return -25;
+        }
+
+        // Regression B: mid-seek AVERROR(EIO) must return BS_ERR instead of PastEnd BS_OK.
+        {
+            fail_at = 44 + 8192 * 2;
+            Media02ScopedMockOpen mock(kMockPath, &wav, &fail_at);
+            StreamGuard g;
+            bs_audio_props props{};
+            if (bs_stream_audio_open_track(kMockPath, -1, &g.Sa, &props, err, sizeof(err)) != BS_OK || !g.Sa)
+                return -26;
+            err[0] = '\0';
+            const int rc = bs_stream_audio_seek(g.Sa, 48000, err, sizeof(err));
+            if (rc != BS_ERR || err[0] == '\0')
+                return -27;
         }
 
         return BS_OK;

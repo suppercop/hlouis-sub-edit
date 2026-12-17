@@ -559,9 +559,11 @@ impl StreamingAudio {
             )
         };
         map_rc(rc, &err)?;
-        let written = count.min(frames);
-        out.truncate(written.saturating_mul(stride));
-        Ok(written)
+        if count > frames {
+            return Err(MediaError::InvalidMetadata);
+        }
+        out.truncate(count.saturating_mul(stride));
+        Ok(count)
     }
 }
 

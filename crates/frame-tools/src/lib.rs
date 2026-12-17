@@ -214,6 +214,12 @@ impl FastCfrScale {
 }
 
 #[inline]
+fn is_identity_vfr(input: &Timecodes, output: &Timecodes) -> bool {
+    (input.cfr_rational().is_none() || output.cfr_rational().is_none())
+        && (std::ptr::eq(input, output) || input == output)
+}
+
+#[inline]
 #[must_use]
 /// Maps a `[start, end]` centisecond pair across `input -> output` timecodes using Aegisub
 /// `Export -> Transform Framerate` semantics (`floor` for `Start`, `ceil` for `End` on CFR->CFR
@@ -248,6 +254,9 @@ pub fn map_event_times_transform(
             let new_end = AssTime::from_cs(end_cs as u32);
             return (new_start, new_end);
         }
+    }
+    if std::ptr::eq(input, output) || input == output {
+        return (old_start, old_end);
     }
     map_event_times(old_start, old_end, input, output)
 }
@@ -311,6 +320,9 @@ pub fn transform_framerate_in_place(
     let sec = script
         .events_section_mut()
         .ok_or(FrameToolsError::MissingEventsSection)?;
+    if is_identity_vfr(input, output) {
+        return Ok(0);
+    }
     let changed = match FastCfrScale::try_new(input, output) {
         Some(fs) => {
             if let Some(fd) = fs.fast_div {
@@ -409,6 +421,9 @@ pub fn transform_framerate(
     let sec = script
         .events_section()
         .ok_or(FrameToolsError::MissingEventsSection)?;
+    if is_identity_vfr(input, output) {
+        return Ok(EditCommand::Batch(Vec::new()));
+    }
     let cmd = match FastCfrScale::try_new(input, output) {
         Some(fs) => {
             if let Some(fd) = fs.fast_div {
@@ -2039,5 +2054,47 @@ mod tests {
         cmd.apply(&mut script).expect("apply recombine");
         let texts: Vec<_> = script.events().map(AssEvent::text).collect();
         assert_eq!(texts, vec!["{=5}First", "Middle", "Last"]);
+    }
+
+    #[test]
+    fn media_13_identity_vfr_preserves_event_boundaries_and_tags() {
+        let vfr = Timecodes::from_vfr_ms(vec![0, 100, 200, 300, 400]).expect("vfr");
+        let vfr_clone = vfr.clone();
+        let s = AssTime::from_cs(2); // 20 ms (between frame 0=0ms and frame 1=100ms)
+        let e = AssTime::from_cs(18); // 180 ms (between frame 1=100ms and frame 2=200ms)
+        let raw_text = r"{\k05\fad(10.0,20.0)\t(010,080,\alpha&H00&)}Identity VFR";
+
+        assert_eq!(map_event_times_transform(s, e, &vfr, &vfr), (s, e));
+        assert_eq!(map_event_times_transform(s, e, &vfr, &vfr_clone), (s, e));
+        assert_eq!(convert_time_ms(20, &vfr, &vfr_clone), 20);
+        assert_eq!(
+            transform_text_time_tags(raw_text, 20, 180, 20, 180, &vfr, &vfr_clone),
+            None
+        );
+
+        let mut script = ScriptFile::new_default();
+        script
+            .ensure_events_section_mut()
+            .set_entries(vec![ass_core::EventEntry::Event(AssEvent::dialogue(
+                s, e, raw_text,
+            ))]);
+
+        let cmd = transform_framerate(&script, &vfr, &vfr_clone).expect("transform");
+        assert!(
+            matches!(cmd, EditCommand::Batch(ref v) if v.is_empty()),
+            "identity VFR must produce empty EditCommand, got {cmd:?}"
+        );
+        let changed =
+            transform_framerate_in_place(&mut script, &vfr, &vfr_clone).expect("in_place");
+        assert_eq!(changed, 0);
+        let ev = script.events().next().expect("event");
+        assert_eq!(ev.start(), s);
+        assert_eq!(ev.end(), e);
+        assert_eq!(ev.text(), raw_text);
+
+        // Control: non-identity VFR transform still rescales timestamps cleanly.
+        let vfr_2x = Timecodes::from_vfr_ms(vec![0, 200, 400, 600, 800]).expect("vfr_2x");
+        assert_ne!(map_event_times_transform(s, e, &vfr, &vfr_2x), (s, e));
+        assert_eq!(convert_time_ms(100, &vfr, &vfr_2x), 200);
     }
 }

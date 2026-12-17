@@ -13,7 +13,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 use ass_core::{AssEvent, AssTime, ScriptFile, Section};
-use mkv_subs::{ExtractedTrack, MkvError, SubtitleCodec, TrackInfo, TrackType};
+use mkv_subs::{CompressionAlgo, ExtractedTrack, MkvError, SubtitleCodec, TrackInfo, TrackType};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{Read, Seek};
@@ -134,13 +134,35 @@ fn intern_language(s: &str) -> Cow<'static, str> {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn unselectable_reason_for_encoding(track: &TrackInfo) -> Option<String> {
+    for enc in &track.encodings {
+        match enc.algo {
+            CompressionAlgo::Encrypted => {
+                return Some("Encrypted Matroska track cannot be imported".to_owned());
+            }
+            CompressionAlgo::Unsupported(algo) => {
+                return Some(format!(
+                    "Unsupported track content encoding ({algo}) cannot be imported"
+                ));
+            }
+            CompressionAlgo::Zlib | CompressionAlgo::HeaderStripping(_) => {}
+        }
+    }
+    None
+}
+
 #[inline]
 fn build_picker_row(row_idx: usize, t: &TrackInfo, selected: bool) -> TrackPickerRow {
     let (codec, selectable, unselectable_reason) = match &t.subtitle_codec {
-        SubtitleCodec::Ass => (SubtitleCodec::Ass, true, None),
-        SubtitleCodec::Ssa => (SubtitleCodec::Ssa, true, None),
-        SubtitleCodec::Srt => (SubtitleCodec::Srt, true, None),
-        SubtitleCodec::WebVtt => (SubtitleCodec::WebVtt, true, None),
+        SubtitleCodec::Ass | SubtitleCodec::Ssa | SubtitleCodec::Srt | SubtitleCodec::WebVtt => {
+            if let Some(reason) = unselectable_reason_for_encoding(t) {
+                (t.subtitle_codec.clone(), false, Some(reason))
+            } else {
+                (t.subtitle_codec.clone(), true, None)
+            }
+        }
         other => build_unselectable_codec(other),
     };
     let language = match t.language_bcp47.as_deref().or(t.language.as_deref()) {
@@ -223,11 +245,12 @@ impl TrackPickerModel {
             if t.track_type != TrackType::Subtitle {
                 continue;
             }
-            let selectable = t.subtitle_codec.is_supported_text();
+            let encoding_reason = unselectable_reason_for_encoding(&t);
+            let selectable = t.subtitle_codec.is_supported_text() && encoding_reason.is_none();
             let unselectable_reason = if selectable {
                 None
             } else {
-                unselectable_reason_for(&t.subtitle_codec)
+                unselectable_reason_for(&t.subtitle_codec).or(encoding_reason)
             };
 
             let row_idx = rows.len();

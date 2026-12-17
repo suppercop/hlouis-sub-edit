@@ -143,12 +143,21 @@ fn patch_stream_probe(text: &mut String, include: &str) {
     );
 }
 
-fn patch_read_packet(text: &mut String, class_name: &str, label: &str) {
+fn patch_read_packet(text: &mut String, class_name: &str, track_last_error: bool, label: &str) {
     let old = format!(
         "bool {class_name}::ReadPacket() {{\n    while (av_read_frame(FormatContext, Packet) >= 0) {{\n        if (Packet->stream_index == TrackNumber)\n            return true;\n        av_packet_unref(Packet);\n    }}\n    return false;\n}}"
     );
+    let (reset_err, track_corrupt, set_err) = if track_last_error {
+        (
+            "    LastErrorCodeValue = 0;\n",
+            "\n                LastPacketCorrupt = (Packet->flags & AV_PKT_FLAG_CORRUPT) != 0;",
+            "            if (FormatContext && FormatContext->pb && FormatContext->pb->error < 0)\n                LastErrorCodeValue = FormatContext->pb->error;\n            else if (Rc != AVERROR_EOF && (!FormatContext || !FormatContext->pb || !avio_feof(FormatContext->pb)))\n                LastErrorCodeValue = Rc;\n            else if (!Seeked && (LastPacketCorrupt || bs_shim_hooks::IsTruncatedContainerAtEof(FormatContext, TrackNumber, CurrentSample, CodecContext ? CodecContext->sample_rate : 0, Seeked, LastPacketCorrupt)))\n                LastErrorCodeValue = AVERROR_INVALIDDATA;\n",
+        )
+    } else {
+        ("", "", "")
+    };
     let new = format!(
-        "bool {class_name}::ReadPacket() {{\n    int ReadErrors = 0;\n    for (;;) {{\n        const int64_t PrevPos = FormatContext->pb ? avio_tell(FormatContext->pb) : -1;\n        const int Rc = av_read_frame(FormatContext, Packet);\n        if (Rc >= 0) {{\n            if (Packet->stream_index == TrackNumber)\n                return true;\n            ReadErrors = 0;\n            av_packet_unref(Packet);\n            continue;\n        }}\n        av_packet_unref(Packet);\n        if (!bs_shim_hooks::ShouldRetryReadPacket(FormatContext, Rc, PrevPos, ReadErrors))\n            return false;\n    }}\n}}"
+        "bool {class_name}::ReadPacket() {{\n{reset_err}    int ReadErrors = 0;\n    for (;;) {{\n        const int64_t PrevPos = FormatContext->pb ? avio_tell(FormatContext->pb) : -1;\n        const int Rc = av_read_frame(FormatContext, Packet);\n        if (Rc >= 0) {{\n            if (Packet->stream_index == TrackNumber) {{{track_corrupt}\n                return true;\n            }}\n            ReadErrors = 0;\n            av_packet_unref(Packet);\n            continue;\n        }}\n        av_packet_unref(Packet);\n        if (!bs_shim_hooks::ShouldRetryReadPacket(FormatContext, Rc, PrevPos, ReadErrors)) {{\n{set_err}            return false;\n        }}\n    }}\n}}"
     );
     patch_once(text, &old, &new, label);
 }
@@ -250,7 +259,12 @@ fn patch_videosource(src_path: &Path, out_dir: &Path) -> PathBuf {
         "videosource reject attached picture track selection",
     );
     patch_d3d11(&mut text);
-    patch_read_packet(&mut text, "LWVideoDecoder", "videosource ReadPacket retry");
+    patch_read_packet(
+        &mut text,
+        "LWVideoDecoder",
+        false,
+        "videosource ReadPacket retry",
+    );
     patch_mpegts_resync(&mut text, "videosource mpegts resync_size");
     patch_stream_probe(&mut text, "#include \"version.h\"");
 
@@ -445,7 +459,7 @@ fn patch_audio_header(audio_header: &Path, out_dir: &Path) {
     patch_once(
         &mut header,
         "    bool SkipFrames(int64_t Count);",
-        "    int GetSeekPreroll() const;\n    int GetCodecBitsPerSample() const;\n    bool SkipFrames(int64_t Count);",
+        "    int LastErrorCodeValue = 0;\n    bool LastPacketCorrupt = false;\n    int LastErrorCode() const noexcept { return LastErrorCodeValue; }\n    void ClearLastErrorCode() noexcept { LastErrorCodeValue = 0; }\n    int GetSeekPreroll() const;\n    int GetCodecBitsPerSample() const;\n    bool SkipFrames(int64_t Count);",
         "audiosource seek preroll",
     );
     patch_once(
@@ -465,7 +479,7 @@ fn patch_audiosource(src_path: &Path, out_dir: &Path) -> PathBuf {
     patch_once(
         &mut text,
         "#include \"version.h\"",
-        "#include \"version.h\"\n\nnamespace bs_shim_hooks {\nbool ShouldAbortOnCacheMiss() noexcept;\nbool ShouldRetryReadPacket(const AVFormatContext *format, int rc, int64_t prev_pos, int &read_errors) noexcept;\n}",
+        "#include \"version.h\"\n\nstruct AVFormatContext;\n\nnamespace bs_shim_hooks {\nbool ShouldAbortOnCacheMiss() noexcept;\nbool ShouldRetryReadPacket(const AVFormatContext *format, int rc, int64_t prev_pos, int &read_errors) noexcept;\nbool IsTruncatedContainerAtEof(AVFormatContext *format, int track, int64_t current_sample, int sample_rate, bool seeked, bool last_packet_corrupt) noexcept;\n}",
         "audiosource hooks decl",
     );
     patch_once(
@@ -481,7 +495,12 @@ fn patch_audiosource(src_path: &Path, out_dir: &Path) -> PathBuf {
         "audiosource dict size check",
     );
     patch_mpegts_resync(&mut text, "audiosource mpegts resync_size");
-    patch_read_packet(&mut text, "LWAudioDecoder", "audiosource ReadPacket retry");
+    patch_read_packet(
+        &mut text,
+        "LWAudioDecoder",
+        true,
+        "audiosource ReadPacket retry",
+    );
     patch_stream_probe(&mut text, "#include \"version.h\"");
     patch_once(
         &mut text,
@@ -503,14 +522,28 @@ fn patch_audiosource(src_path: &Path, out_dir: &Path) -> PathBuf {
     );
     patch_once(
         &mut text,
+        "#include <libavutil/opt.h>",
+        "#include <libavutil/opt.h>\n#include <libavutil/error.h>",
+        "audiosource include error.h",
+    );
+    patch_once(
+        &mut text,
+        "    if (Progress)\n        Progress(AudioTrack, INT64_MAX, INT64_MAX);\n\n    return !TrackIndex.Frames.empty();",
+        "    if (Decoder->LastErrorCode() != 0) {\n        char ErrBuf[AV_ERROR_MAX_STRING_SIZE]{};\n        av_strerror(Decoder->LastErrorCode(), ErrBuf, sizeof(ErrBuf));\n        throw BestSourceException(\n            ErrBuf[0] ? std::string(\"Audio indexing failed: \") + ErrBuf\n                      : std::string(\"Audio indexing failed\"));\n    }\n\n    if (Progress)\n        Progress(AudioTrack, INT64_MAX, INT64_MAX);\n\n    return !TrackIndex.Frames.empty();",
+        "audiosource IndexTrack propagate decoder errors",
+    );
+    patch_once(
+        &mut text,
         "    while (true) {\n        int Ret = avcodec_receive_frame(CodecContext, DecodeFrame);\n        if (Ret == 0) {\n            return true;\n        } else if (Ret == AVERROR(EAGAIN) || Ret == AVERROR_INPUT_CHANGED) { // AVERROR_INPUT_CHANGED is only used for two things inside FFmpeg and the other one can't happen, therefore we don't need to care about whether or not variable format is allowed\n            if (ReadPacket()) {\n                avcodec_send_packet(CodecContext, Packet);\n                av_packet_unref(Packet);\n            } else {\n                avcodec_send_packet(CodecContext, nullptr);\n            }\n        } else {\n            break; // Probably EOF or some unrecoverable error so stop here\n        }\n    }",
-        "    bool SentEof = false;\n    int ConsecutiveErrors = 0;\n    while (true) {\n        int Ret = avcodec_receive_frame(CodecContext, DecodeFrame);\n        if (Ret == 0) {\n            return true;\n        } else if (Ret == AVERROR(EAGAIN) || Ret == AVERROR_INPUT_CHANGED) {\n            ConsecutiveErrors = 0;\n            if (!SentEof && ReadPacket()) {\n                const int SendRet = avcodec_send_packet(CodecContext, Packet);\n                av_packet_unref(Packet);\n                if (SendRet == AVERROR(ENOMEM) || SendRet == AVERROR(EINVAL))\n                    break;\n            } else if (!SentEof) {\n                SentEof = true;\n                const int SendRet = avcodec_send_packet(CodecContext, nullptr);\n                if (SendRet == AVERROR(ENOMEM) || SendRet == AVERROR(EINVAL))\n                    break;\n            } else {\n                break;\n            }\n        } else if (Ret == AVERROR_EOF || Ret == AVERROR(ENOMEM) || Ret == AVERROR(EINVAL)) {\n            break;\n        } else if (++ConsecutiveErrors > 64) {\n            break;\n        }\n    }",
+        "    LastErrorCodeValue = 0;\n    bool SentEof = false;\n    int ConsecutiveErrors = 0;\n    while (true) {\n        int Ret = avcodec_receive_frame(CodecContext, DecodeFrame);\n        if (Ret == 0) {\n            return true;\n        } else if (Ret == AVERROR(EAGAIN) || Ret == AVERROR_INPUT_CHANGED) {\n            ConsecutiveErrors = 0;\n            if (!SentEof && ReadPacket()) {\n                const int SendRet = avcodec_send_packet(CodecContext, Packet);\n                av_packet_unref(Packet);\n                if (SendRet == AVERROR(ENOMEM) || SendRet == AVERROR(EINVAL) || (!Seeked && SendRet < 0 && LastPacketCorrupt)) {\n                    LastErrorCodeValue = SendRet;\n                    break;\n                }\n            } else if (!SentEof) {\n                if (LastErrorCodeValue != 0)\n                    break;\n                SentEof = true;\n                const int SendRet = avcodec_send_packet(CodecContext, nullptr);\n                if (SendRet == AVERROR(ENOMEM) || SendRet == AVERROR(EINVAL)) {\n                    LastErrorCodeValue = SendRet;\n                    break;\n                }\n            } else {\n                break;\n            }\n        } else if (Ret == AVERROR_EOF) {\n            break;\n        } else if (Ret == AVERROR(ENOMEM) || Ret == AVERROR(EINVAL)) {\n            LastErrorCodeValue = Ret;\n            break;\n        } else if (++ConsecutiveErrors > 64) {\n            LastErrorCodeValue = Ret;\n            break;\n        }\n    }",
         "audiosource DecodeNextFrame tolerate transient decode errors",
     );
     patch_once(
         &mut text,
         "    DecodeSuccess = (av_seek_frame(FormatContext, TrackNumber, PTS, AVSEEK_FLAG_BACKWARD) >= 0);",
-        r#"    if (UseVideoAnchors && FormatContext->iformat && FormatContext->iformat->name && !strcmp(FormatContext->iformat->name, "matroska,webm")) {
+        r#"    LastErrorCodeValue = 0;
+    LastPacketCorrupt = false;
+    if (UseVideoAnchors && FormatContext->iformat && FormatContext->iformat->name && !strcmp(FormatContext->iformat->name, "matroska,webm")) {
         for (unsigned i = 0; i < FormatContext->nb_streams; ++i) {
             const AVStream *Video = FormatContext->streams[i];
             if (Video->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && !(Video->disposition & AV_DISPOSITION_ATTACHED_PIC)) {
