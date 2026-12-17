@@ -115,6 +115,15 @@ pub struct FontsCheckState {
 }
 
 impl FontsCheckState {
+    /// Resets `log_lines`, `report`, `report_locale`, and `last_output_dir` for a new run.
+    pub fn prepare_new_run(&mut self) {
+        self.log_lines.clear();
+        self.report = None;
+        self.report_locale = None;
+        self.last_output_dir = None;
+        self.bump_generation();
+    }
+
     /// Increments the cache invalidation generation so the UI refreshes immediately even when
     /// `log_lines` reuses the same buffer address or retains the same length.
     pub fn bump_generation(&mut self) {
@@ -836,14 +845,22 @@ pub fn show_fonts_check(
         {
             state.run_check_localized(script, prov, catalog);
         }
-    } else if state
-        .report_locale
-        .is_some_and(|loc| loc != catalog.locale())
-        && !state.running
+    } else if !state.running
         && let Some(report) = state.report.clone()
     {
-        state.rebuild_log_from_report_localized(&report, catalog);
-        state.report_locale = Some(catalog.locale());
+        match state.report_locale {
+            Some(loc) if loc != catalog.locale() => {
+                state.rebuild_log_from_report_localized(&report, catalog);
+                state.report_locale = Some(catalog.locale());
+            }
+            None => {
+                // External workers (`poll_fonts_collector`) can populate `report` + detailed logs
+                // without recording `report_locale`; capture active UI locale so later toggles
+                // re-translate cleanly.
+                state.report_locale = Some(catalog.locale());
+            }
+            Some(_) => {}
+        }
     }
 
     let raw_avail = ui.available_width();
@@ -1329,6 +1346,8 @@ pub fn show_fonts_check(
                 && let Some(prov) = provider
             {
                 state.run_check_localized(script, prov, catalog);
+            } else if state.defer_start_check_to_host {
+                state.prepare_new_run();
             }
             action = FontsCheckAction::Start;
         } else if cancel_clicked {

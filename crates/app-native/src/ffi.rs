@@ -5,10 +5,16 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+#[cfg(any(windows, test))]
+pub(crate) mod file_dialog_path;
 #[cfg(windows)]
 mod fonts_zip_picker;
 #[cfg(windows)]
+mod win_file_dialog;
+#[cfg(windows)]
 pub(crate) use fonts_zip_picker::{pick_fonts_zip_destination, pick_save_path_only};
+#[cfg(windows)]
+pub(crate) use win_file_dialog::{pick_folder, pick_open_file, pick_open_files, pick_save_file};
 
 /// Snapshot of a display monitor's Windows HDR & luminance configuration.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -599,14 +605,17 @@ mod file_modal {
 #[cfg(windows)]
 pub(crate) use file_modal::FileModal;
 
+#[cfg(any(not(windows), test))]
 pub(crate) struct OwnerHwnd(std::num::NonZeroIsize);
 
+#[cfg(any(not(windows), test))]
 impl OwnerHwnd {
     pub(crate) fn new(hwnd: isize) -> Option<Self> {
         std::num::NonZeroIsize::new(hwnd).map(Self)
     }
 }
 
+#[cfg(any(not(windows), test))]
 impl egui_wgpu::wgpu::rwh::HasWindowHandle for OwnerHwnd {
     fn window_handle(
         &self,
@@ -633,6 +642,7 @@ impl egui_wgpu::wgpu::rwh::HasWindowHandle for OwnerHwnd {
     }
 }
 
+#[cfg(any(not(windows), test))]
 impl egui_wgpu::wgpu::rwh::HasDisplayHandle for OwnerHwnd {
     fn display_handle(
         &self,
