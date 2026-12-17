@@ -15,6 +15,7 @@ use egui::{
 use i18n_catalog::{Catalog, Locale};
 pub use mkv_import::MultiTrackMode;
 use mkv_import::{ImportError, ImportOutput, TrackPickerModel, TrackPickerRow};
+use mkv_subs::{SubtitleCodec, TrackInfo};
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -43,6 +44,91 @@ pub enum MkvImportAction {
     Close,
 }
 
+/// ASS coordinate-grid fields (`PlayResX`/`PlayResY`/`LayoutResX`/`LayoutResY`) extracted from
+/// a Matroska track's `CodecPrivate` header for live multi-track merge validation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AssTrackGrid {
+    pub play_res_x: Option<String>,
+    pub play_res_y: Option<String>,
+    pub layout_res_x: Option<String>,
+    pub layout_res_y: Option<String>,
+}
+
+impl AssTrackGrid {
+    /// Parses `[Script Info]` grid resolution keys from Matroska `CodecPrivate` bytes.
+    #[must_use]
+    pub fn from_codec_private(bytes: &[u8]) -> Self {
+        let mut grid = Self::default();
+        let text = String::from_utf8_lossy(bytes);
+        let mut in_script_info = true;
+        for raw_line in text.lines() {
+            let line = raw_line.trim().trim_start_matches('\u{FEFF}');
+            if line.is_empty() || line.starts_with(';') {
+                continue;
+            }
+            if line.starts_with('[') && line.ends_with(']') {
+                in_script_info = line.eq_ignore_ascii_case("[Script Info]");
+                if !in_script_info && grid.has_any_key() {
+                    break;
+                }
+                continue;
+            }
+            if !in_script_info {
+                continue;
+            }
+            let Some((key, val)) = line.split_once(':') else {
+                continue;
+            };
+            let key = key.trim();
+            let val = val.trim();
+            let target = if key.eq_ignore_ascii_case("PlayResX") {
+                &mut grid.play_res_x
+            } else if key.eq_ignore_ascii_case("PlayResY") {
+                &mut grid.play_res_y
+            } else if key.eq_ignore_ascii_case("LayoutResX") {
+                &mut grid.layout_res_x
+            } else if key.eq_ignore_ascii_case("LayoutResY") {
+                &mut grid.layout_res_y
+            } else {
+                continue;
+            };
+            *target = (!val.is_empty()).then(|| val.to_owned());
+        }
+        grid
+    }
+
+    #[must_use]
+    const fn has_any_key(&self) -> bool {
+        self.play_res_x.is_some()
+            || self.play_res_y.is_some()
+            || self.layout_res_x.is_some()
+            || self.layout_res_y.is_some()
+    }
+
+    #[must_use]
+    fn get_key(&self, key: &str) -> Option<&str> {
+        match key {
+            "PlayResX" => self.play_res_x.as_deref(),
+            "PlayResY" => self.play_res_y.as_deref(),
+            "LayoutResX" => self.layout_res_x.as_deref(),
+            "LayoutResY" => self.layout_res_y.as_deref(),
+            _ => None,
+        }
+    }
+}
+
+const ASS_GRID_KEYS: [&str; 4] = ["PlayResX", "PlayResY", "LayoutResX", "LayoutResY"];
+
+fn same_grid_dimension(first: Option<&str>, second: Option<&str>) -> bool {
+    let first = first.map(str::trim);
+    let second = second.map(str::trim);
+    if first == second {
+        return true;
+    }
+    let parse = |value: Option<&str>| value?.parse::<u32>().ok();
+    matches!((parse(first), parse(second)), (Some(a), Some(b)) if a > 0 && a == b)
+}
+
 /// Persistent UI state for the MKV subtitle track importer dialog.
 #[derive(Debug, Clone)]
 pub struct MkvImportDialogState {
@@ -55,6 +141,7 @@ pub struct MkvImportDialogState {
     pub cancel_flag: Arc<AtomicBool>,
     pub status_warning: Option<String>,
     pub import_warnings: Vec<String>,
+    track_grids: Vec<(u64, AssTrackGrid)>,
     // Per-frame render caches (rebuilt only when rows/filter/selection count/locale change).
     cached_row_labels: Vec<String>,
     cached_row_keys: Vec<(u64, Option<usize>)>,
@@ -68,6 +155,8 @@ pub struct MkvImportDialogState {
     cached_ok_count: usize,
     cached_ok_prefix: String,
     cached_ok_text: String,
+    cached_grid_conflict_key: Option<(u64, u64, &'static str, Locale)>,
+    cached_grid_conflict_text: String,
     list_focus_id: Option<egui::Id>,
 }
 
@@ -83,6 +172,7 @@ impl Default for MkvImportDialogState {
             cancel_flag: Arc::new(AtomicBool::new(false)),
             status_warning: None,
             import_warnings: Vec::new(),
+            track_grids: Vec::new(),
             cached_row_labels: Vec::new(),
             cached_row_keys: Vec::new(),
             cached_row_locale: None,
@@ -95,6 +185,8 @@ impl Default for MkvImportDialogState {
             cached_ok_count: usize::MAX,
             cached_ok_prefix: String::new(),
             cached_ok_text: String::new(),
+            cached_grid_conflict_key: None,
+            cached_grid_conflict_text: String::new(),
             list_focus_id: None,
         }
     }
@@ -130,6 +222,82 @@ impl MkvImportDialogState {
             focused_track,
             ..Self::default()
         }
+    }
+
+    /// Initializes dialog state directly from scanned [`TrackInfo`] entries, retaining ASS
+    /// `[Script Info]` resolution grids for live multi-track merge validation.
+    #[must_use]
+    pub fn from_tracks(tracks: &[TrackInfo]) -> Self {
+        let mut state = Self::from_picker(TrackPickerModel::from_tracks(tracks));
+        state.set_grids_from_tracks(tracks);
+        state
+    }
+
+    /// Updates the stored ASS coordinate grids from scanned [`TrackInfo`] metadata so live
+    /// mixed-`PlayRes` conflicts surface before the user clicks OK.
+    pub fn set_grids_from_tracks(&mut self, tracks: &[TrackInfo]) {
+        self.track_grids.clear();
+        for track in tracks {
+            if matches!(
+                track.subtitle_codec,
+                SubtitleCodec::Ass | SubtitleCodec::Ssa
+            ) {
+                let grid = track
+                    .codec_private
+                    .as_deref()
+                    .map_or_else(AssTrackGrid::default, AssTrackGrid::from_codec_private);
+                self.track_grids.push((track.number, grid));
+            }
+        }
+        self.cached_grid_conflict_key = None;
+    }
+
+    /// Returns a live [`ImportError::IncompatibleAssGrid`] when `MergeSeparateStyles` is active
+    /// and at least two selected ASS/SSA tracks declare incompatible resolution grids.
+    #[must_use]
+    pub fn live_grid_conflict(&self) -> Option<ImportError> {
+        if self.multi_mode != MultiTrackMode::MergeSeparateStyles || self.track_grids.is_empty() {
+            return None;
+        }
+        let mut authored = self.picker.rows().iter().filter_map(|row| {
+            if !(row.selected
+                && row.selectable
+                && matches!(row.codec, SubtitleCodec::Ass | SubtitleCodec::Ssa))
+            {
+                return None;
+            }
+            self.track_grids
+                .iter()
+                .find(|(num, _)| *num == row.track_number)
+                .map(|(num, grid)| (*num, grid))
+        });
+        let (first_num, first_grid) = authored.next()?;
+        for (other_num, other_grid) in authored {
+            for key in ASS_GRID_KEYS {
+                if !same_grid_dimension(first_grid.get_key(key), other_grid.get_key(key)) {
+                    return Some(ImportError::IncompatibleAssGrid {
+                        first: first_num,
+                        second: other_num,
+                        key,
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    fn grid_conflict_message(&mut self, err: &ImportError, catalog: &Catalog) -> &str {
+        if let ImportError::IncompatibleAssGrid { first, second, key } = *err {
+            let sig = (first, second, key, catalog.locale());
+            if self.cached_grid_conflict_key != Some(sig) {
+                self.cached_grid_conflict_text = import_error_message(err, catalog);
+                self.cached_grid_conflict_key = Some(sig);
+            }
+        } else {
+            self.cached_grid_conflict_text = import_error_message(err, catalog);
+            self.cached_grid_conflict_key = None;
+        }
+        &self.cached_grid_conflict_text
     }
 
     /// Returns the track numbers of every currently selected, selectable subtitle track.
@@ -650,6 +818,39 @@ pub fn show_mkv_import_window(
     action
 }
 
+#[inline]
+fn show_mkv_warning_banner(
+    ui: &mut Ui,
+    colors: &MkvHudColors,
+    ppp: f32,
+    message: &str,
+    strong: bool,
+) {
+    let warn_col = ui.visuals().warn_fg_color;
+    let border_col = Color32::from_rgba_unmultiplied(
+        warn_col.r(),
+        warn_col.g(),
+        warn_col.b(),
+        if colors.is_dark { 160 } else { 190 },
+    );
+    let blend_den = if colors.is_dark { 10 } else { 8 };
+    let fill_col = blend_color(colors.card_bg, warn_col, 1, blend_den);
+    let frame = egui::Frame::NONE
+        .fill(fill_col)
+        .stroke(Stroke::new(1.0 / ppp, border_col))
+        .corner_radius(CornerRadius::same(3))
+        .inner_margin(Margin::symmetric(8, 5));
+    let resp = frame.show(ui, |ui| {
+        ui.set_width(ui.available_width().max(1.0));
+        let mut text = egui::RichText::new(message).color(warn_col);
+        if strong {
+            text = text.strong();
+        }
+        ui.add(egui::Label::new(text).wrap());
+    });
+    paint_mkv_elevation_edges_ppp(ui.painter(), resp.response.rect, colors, 2, 3.0, ppp);
+}
+
 /// Renders the egui "Open subtitles from video (MKV)" dialog.
 #[allow(clippy::too_many_lines)]
 pub fn show_mkv_import_dialog(
@@ -804,8 +1005,19 @@ pub fn show_mkv_import_dialog(
     let bitmap_fallback = catalog
         .get("mkv-import-bitmap-disabled")
         .unwrap_or("Bitmap track unsupported");
+    let encrypted_fallback = if catalog.locale() == Locale::Vi {
+        "Không thể nhập track Matroska đã mã hóa"
+    } else {
+        "Encrypted Matroska track cannot be imported"
+    };
     let disabled_reason_for = |row: &TrackPickerRow| {
-        if matches!(row.codec, mkv_subs::SubtitleCodec::UnsupportedImage(_)) {
+        if row.unselectable_reason.as_deref().is_some_and(|r| {
+            r.as_bytes()
+                .windows(9)
+                .any(|w| w.eq_ignore_ascii_case(b"encrypted"))
+        }) {
+            encrypted_fallback
+        } else if matches!(row.codec, mkv_subs::SubtitleCodec::UnsupportedImage(_)) {
             bitmap_fallback
         } else {
             catalog
@@ -1015,6 +1227,7 @@ pub fn show_mkv_import_dialog(
     ui.add_space(6.0);
 
     // Multi-track mode selection inside Tier 2 Cyber-HUD card (zero child Ui overhead)
+    let prev_mode = state.multi_mode;
     let mode_bg = ui.painter().add(Shape::Noop);
     let mode_top = ui.cursor().min;
     ui.add_space(3.0);
@@ -1035,6 +1248,10 @@ pub fn show_mkv_import_dialog(
                 .unwrap_or("Open selected tracks separately"),
         );
     });
+    if state.multi_mode != prev_mode {
+        state.status_warning = None;
+        state.import_warnings.clear();
+    }
     ui.add_space(3.0);
     let mode_rect = Rect::from_min_max(
         mode_top,
@@ -1050,6 +1267,7 @@ pub fn show_mkv_import_dialog(
         .count();
     let over_separate_limit =
         state.multi_mode == MultiTrackMode::SeparateScripts && selected_count > MAX_SEPARATE_TRACKS;
+    let live_grid_err = state.live_grid_conflict();
     if let Some(tn) = double_click_import.filter(|_| !over_separate_limit) {
         state.focused_track = Some(tn);
         action = MkvImportAction::ImportSelected {
@@ -1109,8 +1327,11 @@ pub fn show_mkv_import_dialog(
         }
     }
 
-    if let Some(ref warn) = state.status_warning {
-        ui.colored_label(ui.visuals().warn_fg_color, warn);
+    if let Some(ref grid_err) = live_grid_err {
+        let warn_text = state.grid_conflict_message(grid_err, catalog);
+        show_mkv_warning_banner(ui, &colors, ppp, warn_text, true);
+    } else if let Some(ref warn) = state.status_warning {
+        show_mkv_warning_banner(ui, &colors, ppp, warn, false);
     }
     if !state.import_warnings.is_empty() {
         egui::ScrollArea::vertical()
@@ -1123,7 +1344,8 @@ pub fn show_mkv_import_dialog(
             });
     }
 
-    let enabled = selected_count > 0 && !state.in_progress && !over_separate_limit;
+    let enabled =
+        selected_count > 0 && !state.in_progress && !over_separate_limit && live_grid_err.is_none();
     let ok_prefix = catalog.get("btn-ok").unwrap_or("OK");
     let ok_lbl = state.ok_button_text(ok_prefix, selected_count);
     let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
@@ -1161,7 +1383,7 @@ pub fn show_mkv_import_dialog(
 mod tests {
     use super::*;
     use egui_kittest::Harness;
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT as _, Queryable};
     use i18n_catalog::Locale;
     use mkv_import::import_tracks;
     use mkv_subs::list_tracks;
@@ -2129,5 +2351,273 @@ mod tests {
             !has_accent_stripe,
             "Tier-3 MKV elevation edges must not paint the removed 24 dp accent stripe"
         );
+    }
+
+    #[test]
+    fn mkv_import_mode_toggle_clears_stale_grid_conflict_warning() {
+        let mkv = build_synthetic_mkv_with_68_sub_tracks();
+        let tracks = list_tracks(Cursor::new(&mkv)).expect("list_tracks");
+        let mut picker = TrackPickerModel::from_tracks(&tracks);
+        if !picker.is_selected(2) {
+            picker.toggle_select(2);
+        }
+        let mut st = MkvImportDialogState::from_picker(picker);
+        let cat = Catalog::for_locale(Locale::En);
+        st.record_import_result(
+            Err(&mkv_import::ImportError::IncompatibleAssGrid {
+                first: 1,
+                second: 2,
+                key: "PlayResX",
+            }),
+            &cat,
+        );
+        assert!(st.status_warning.is_some());
+
+        let separate_lbl = cat
+            .get("mkv-import-separate")
+            .unwrap_or("Open selected tracks separately")
+            .to_owned();
+        let state_rc = Rc::new(RefCell::new(st));
+        let ui_state = Rc::clone(&state_rc);
+        let cat_ui = cat.clone();
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(820.0, 540.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                let mut g = ui_state.borrow_mut();
+                let _ = show_mkv_import_dialog(ui, &mut g, &cat_ui);
+            });
+        harness.run();
+
+        harness.get_by_label(&separate_lbl).click();
+        harness.run();
+
+        let final_state = state_rc.borrow();
+        assert_eq!(final_state.multi_mode, MultiTrackMode::SeparateScripts);
+        assert!(
+            final_state.status_warning.is_none(),
+            "toggling Merge -> Separate must clear stale grid-conflict warning: {:?}",
+            final_state.status_warning
+        );
+    }
+
+    fn mixed_playres_fixture_tracks() -> Vec<TrackInfo> {
+        let ass_1080 = b"[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n";
+        let ass_720 = b"[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\n";
+        vec![
+            TrackInfo {
+                number: 1,
+                track_type: mkv_subs::TrackType::Subtitle,
+                codec_id: "S_TEXT/ASS".to_owned(),
+                subtitle_codec: SubtitleCodec::Ass,
+                language: Some("eng".to_owned()),
+                language_bcp47: None,
+                name: Some("Main 1080p".to_owned()),
+                is_default: true,
+                is_forced: false,
+                codec_private: Some(ass_1080.to_vec()),
+                encodings: Vec::new(),
+            },
+            TrackInfo {
+                number: 2,
+                track_type: mkv_subs::TrackType::Subtitle,
+                codec_id: "S_TEXT/ASS".to_owned(),
+                subtitle_codec: SubtitleCodec::Ass,
+                language: Some("vie".to_owned()),
+                language_bcp47: None,
+                name: Some("Sign 720p".to_owned()),
+                is_default: false,
+                is_forced: false,
+                codec_private: Some(ass_720.to_vec()),
+                encodings: Vec::new(),
+            },
+            TrackInfo {
+                number: 3,
+                track_type: mkv_subs::TrackType::Subtitle,
+                codec_id: "S_TEXT/UTF8".to_owned(),
+                subtitle_codec: SubtitleCodec::Srt,
+                language: Some("jpn".to_owned()),
+                language_bcp47: None,
+                name: Some("SRT Comment".to_owned()),
+                is_default: false,
+                is_forced: false,
+                codec_private: None,
+                encodings: Vec::new(),
+            },
+        ]
+    }
+
+    #[test]
+    fn live_mixed_playres_warns_and_disables_ok_until_mode_or_selection_compatible() {
+        let tracks = mixed_playres_fixture_tracks();
+        let mut st = MkvImportDialogState::from_tracks(&tracks);
+        st.picker.toggle_select(2);
+        assert!(matches!(
+            st.live_grid_conflict(),
+            Some(ImportError::IncompatibleAssGrid {
+                first: 1,
+                second: 2,
+                key: "PlayResX"
+            })
+        ));
+
+        let cat = Catalog::for_locale(Locale::En);
+        let state_rc = Rc::new(RefCell::new((st, MkvImportAction::None)));
+        let ui_state = Rc::clone(&state_rc);
+        let cat_ui = cat.clone();
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(820.0, 540.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                let (st, last_act) = &mut *ui_state.borrow_mut();
+                let act = show_mkv_import_dialog(ui, st, &cat_ui);
+                if act != MkvImportAction::None {
+                    *last_act = act;
+                }
+            });
+        harness.run();
+
+        // Mixed-PlayRes warning appears live before any OK click, and OK is disabled + Enter blocked.
+        assert!(
+            harness.query_by_label_contains("PlayResX").is_some(),
+            "live grid conflict warning should render immediately"
+        );
+        let ok_btn = harness.get_by_label("OK (2)");
+        assert!(
+            ok_btn.accesskit_node().is_disabled(),
+            "OK must be disabled when selected ASS tracks have mixed PlayRes"
+        );
+        ok_btn.click();
+        harness.key_press(egui::Key::Enter);
+        harness.run();
+        assert_eq!(state_rc.borrow().1, MkvImportAction::None);
+
+        // Switching to Separate mode clears warning live and re-enables OK (2).
+        let separate_lbl = cat
+            .get("mkv-import-separate")
+            .unwrap_or("Open selected tracks separately");
+        harness.get_by_label(separate_lbl).click();
+        harness.run();
+        assert!(harness.query_by_label_contains("PlayResX").is_none());
+        assert!(
+            !harness
+                .get_by_label("OK (2)")
+                .accesskit_node()
+                .is_disabled()
+        );
+
+        // Switching back to Merge restores warning, then deselecting #2 and selecting SRT #3 stays compatible.
+        let merge_lbl = cat
+            .get("mkv-import-merge")
+            .unwrap_or("Merge selected tracks into one script");
+        harness.get_by_label(merge_lbl).click();
+        harness.run();
+        assert!(harness.query_by_label_contains("PlayResX").is_some());
+        assert!(
+            harness
+                .get_by_label("OK (2)")
+                .accesskit_node()
+                .is_disabled()
+        );
+
+        harness
+            .get_by_role_and_label(
+                egui::accesskit::Role::CheckBox,
+                "Select #2 S_TEXT/ASS | vie | Sign 720p",
+            )
+            .click();
+        harness.run();
+        harness
+            .get_by_role_and_label(
+                egui::accesskit::Role::CheckBox,
+                "Select #3 S_TEXT/UTF8 | jpn | SRT Comment",
+            )
+            .click();
+        harness.run();
+        assert!(harness.query_by_label_contains("PlayResX").is_none());
+        assert!(
+            !harness
+                .get_by_label("OK (2)")
+                .accesskit_node()
+                .is_disabled()
+        );
+    }
+
+    #[test]
+    fn disabled_reason_distinguishes_encrypted_track_from_unsupported_format_en_and_vi() {
+        let tracks = vec![
+            TrackInfo {
+                number: 1,
+                track_type: mkv_subs::TrackType::Subtitle,
+                codec_id: "S_TEXT/ASS".to_owned(),
+                subtitle_codec: SubtitleCodec::Ass,
+                language: Some("eng".to_owned()),
+                language_bcp47: None,
+                name: Some("Encrypted ASS".to_owned()),
+                is_default: true,
+                is_forced: false,
+                codec_private: None,
+                encodings: Vec::new(),
+            },
+            TrackInfo {
+                number: 2,
+                track_type: mkv_subs::TrackType::Subtitle,
+                codec_id: "S_TEXT/UTF8".to_owned(),
+                subtitle_codec: SubtitleCodec::Srt,
+                language: Some("vie".to_owned()),
+                language_bcp47: None,
+                name: Some("Plain SRT".to_owned()),
+                is_default: false,
+                is_forced: false,
+                codec_private: None,
+                encodings: Vec::new(),
+            },
+        ];
+        let mut picker = TrackPickerModel::from_tracks(&tracks);
+        picker.rows_mut()[0].selectable = false;
+        picker.rows_mut()[0].selected = false;
+        picker.rows_mut()[0].unselectable_reason =
+            Some("Encrypted Matroska track cannot be imported".to_owned());
+
+        for (locale, expected, forbidden) in [
+            (
+                Locale::En,
+                "Encrypted Matroska track cannot be imported",
+                "Unsupported subtitle format",
+            ),
+            (
+                Locale::Vi,
+                "Không thể nhập track Matroska đã mã hóa",
+                "Định dạng phụ đề này chưa được hỗ trợ",
+            ),
+        ] {
+            let state = Rc::new(RefCell::new(MkvImportDialogState::from_picker(
+                picker.clone(),
+            )));
+            let ui_state = Rc::clone(&state);
+            let cat = Catalog::for_locale(locale);
+            let fonts = ui_theme::build_font_definitions(&FontConfig::default());
+            let mut fonts_set = false;
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(820.0, 520.0))
+                .with_accessibility_check(false)
+                .build_ui(move |ui| {
+                    if !fonts_set {
+                        ui.ctx().set_fonts(fonts.clone());
+                        fonts_set = true;
+                    }
+                    let mut g = ui_state.borrow_mut();
+                    let _ = show_mkv_import_dialog(ui, &mut g, &cat);
+                });
+            harness.run();
+            assert!(
+                harness.query_by_label_contains(expected).is_some(),
+                "{locale:?}: expected encrypted track reason `{expected}`"
+            );
+            assert!(
+                harness.query_by_label_contains(forbidden).is_none(),
+                "{locale:?}: must not show misleading unsupported-format text `{forbidden}`"
+            );
+        }
     }
 }

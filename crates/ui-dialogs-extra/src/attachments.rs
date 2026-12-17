@@ -840,6 +840,74 @@ pub enum AttachmentsAction {
     Close,
 }
 
+#[derive(Debug, Clone)]
+enum AttachmentsStatusDetail {
+    Deleted { name: String },
+    Extracted { name: String, path: String },
+    ExtractFailed { error: String },
+    InvalidFilename,
+    ReadFailed { path: String, error: String },
+}
+
+impl AttachmentsStatusDetail {
+    fn render(&self, catalog: &Catalog) -> String {
+        let mut msg = String::new();
+        match self {
+            Self::Deleted { name } => {
+                if !catalog.format_into(
+                    "status-deleted-attachment",
+                    &[("name", name.as_str())],
+                    &mut msg,
+                ) {
+                    msg = format!("Deleted '{name}'.");
+                }
+            }
+            Self::Extracted { name, path } => {
+                if !catalog.format_into(
+                    "status-extracted-attachment",
+                    &[("name", name.as_str()), ("path", path.as_str())],
+                    &mut msg,
+                ) {
+                    msg = format!("Extracted '{name}' to {path}");
+                }
+            }
+            Self::ExtractFailed { error } => {
+                if !catalog.format_into(
+                    "err-extract-failed",
+                    &[("error", error.as_str())],
+                    &mut msg,
+                ) {
+                    msg = format!("Extract failed: {error}");
+                }
+            }
+            Self::InvalidFilename => {
+                catalog
+                    .get("err-invalid-attachment-name")
+                    .unwrap_or("invalid attachment filename")
+                    .clone_into(&mut msg);
+            }
+            Self::ReadFailed { path, error } => {
+                if !catalog.format_into(
+                    "err-read-file",
+                    &[("path", path.as_str()), ("error", error.as_str())],
+                    &mut msg,
+                ) {
+                    msg = format!("failed to read {path}: {error}");
+                }
+            }
+        }
+        msg
+    }
+}
+
+/// Opaque locale-aware status cache stored on [`AttachmentsDialogState`].
+#[doc(hidden)]
+#[derive(Debug, Clone, Default)]
+pub struct AttachmentsStatusCache {
+    detail: Option<(AttachmentsStatusDetail, String)>,
+    last_ui_locale: Option<Locale>,
+}
+
 /// UI state for the Attachments Manager dialog.
 #[derive(Debug, Clone, Default)]
 pub struct AttachmentsDialogState {
@@ -847,6 +915,47 @@ pub struct AttachmentsDialogState {
     pub status_message: Option<String>,
     /// When `true` (headless/tests), disables spawning native `rfd` dialogs on button click.
     pub headless_no_rfd: bool,
+    #[doc(hidden)]
+    pub status_cache: AttachmentsStatusCache,
+}
+
+impl AttachmentsDialogState {
+    /// Clears the current status banner and any cached localized status metadata.
+    pub fn clear_status(&mut self) {
+        self.status_message = None;
+        self.status_cache.detail = None;
+    }
+
+    fn set_tracked_status(&mut self, detail: AttachmentsStatusDetail, catalog: &Catalog) {
+        let rendered = detail.render(catalog);
+        self.status_message = Some(rendered.clone());
+        self.status_cache.detail = Some((detail, rendered));
+        self.status_cache.last_ui_locale = Some(catalog.locale());
+    }
+
+    fn sync_locale_status(&mut self, catalog: &Catalog) {
+        if let Some((_, ref expected)) = self.status_cache.detail
+            && self.status_message.as_deref() != Some(expected.as_str())
+        {
+            self.status_cache.detail = None;
+        }
+        let locale = catalog.locale();
+        if self
+            .status_cache
+            .last_ui_locale
+            .is_some_and(|prev| prev != locale)
+        {
+            if let Some((ref detail, _)) = self.status_cache.detail {
+                let rendered = detail.render(catalog);
+                self.status_message = Some(rendered.clone());
+                self.status_cache.detail = Some((detail.clone(), rendered));
+            } else {
+                // Untracked external status belongs to the previous UI locale.
+                self.status_message = None;
+            }
+        }
+        self.status_cache.last_ui_locale = Some(locale);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1296,6 +1405,7 @@ pub fn show_attachments_manager(
     script: &ScriptFile,
     catalog: &Catalog,
 ) -> AttachmentsAction {
+    state.sync_locale_status(catalog);
     let popup_was_open = egui::Popup::is_any_open(ui.ctx());
     ATTACHMENTS_UI_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
@@ -1417,15 +1527,12 @@ pub fn show_attachments_manager(
                 && let Some(i) = state.selected
                 && let Some(entry) = cache.entries.get(i)
             {
-                let mut msg = String::new();
-                if !catalog.format_into(
-                    "status-deleted-attachment",
-                    &[("name", &entry.filename)],
-                    &mut msg,
-                ) {
-                    msg = format!("Deleted '{}'.", entry.filename);
-                }
-                state.status_message = Some(msg);
+                state.set_tracked_status(
+                    AttachmentsStatusDetail::Deleted {
+                        name: entry.filename.clone(),
+                    },
+                    catalog,
+                );
                 let del_kind = entry.kind;
                 let del_name = entry.filename.clone();
                 let del_occ = entry.occurrence;
@@ -1459,6 +1566,9 @@ pub fn show_attachments_manager(
         {
             action = AttachmentsAction::Close;
         }
+        if action == AttachmentsAction::Close {
+            state.clear_status();
+        }
 
         if let Some(ref msg) = state.status_message {
             ui.add(egui::Label::new(egui::RichText::new(msg).small()).wrap());
@@ -1478,7 +1588,7 @@ fn trigger_attach_picker(
         return AttachmentsAction::None;
     }
     // Picking files does not attach them. The host owns the eventual commit or cancellation.
-    state.status_message = None;
+    state.clear_status();
     let Some(hook) = crate::native_file_dialog_hook() else {
         return AttachmentsAction::RequestAttachFiles { kind };
     };
@@ -1488,15 +1598,22 @@ fn trigger_attach_picker(
                 .get("dlg-pick-attach-font")
                 .or_else(|| catalog.get("dlg-attach-font"))
                 .unwrap_or("Attach Font"),
-            catalog.get("dlg-fmt-fonts").unwrap_or("Fonts"),
+            catalog
+                .get("dlg-fmt-fonts")
+                .or_else(|| catalog.get("dlg-filter-fonts"))
+                .unwrap_or("Fonts"),
             FONT_EXTENSIONS,
         ),
         AttachmentKind::Graphic => (
             catalog
                 .get("dlg-pick-attach-graphics")
+                .or_else(|| catalog.get("dlg-pick-attach-graphic"))
                 .or_else(|| catalog.get("dlg-attach-graphics"))
                 .unwrap_or("Attach Graphics"),
-            catalog.get("dlg-fmt-graphics").unwrap_or("Graphics"),
+            catalog
+                .get("dlg-fmt-graphics")
+                .or_else(|| catalog.get("dlg-filter-graphics"))
+                .unwrap_or("Graphics"),
             GRAPHIC_EXTENSIONS,
         ),
     };
@@ -1506,10 +1623,10 @@ fn trigger_attach_picker(
     }
     let mut items = Vec::with_capacity(paths.len());
     for path in &paths {
-        match read_attachment_file(path, catalog) {
+        match read_attachment_file(path) {
             Ok(pair) => items.push(pair),
-            Err(err) => {
-                state.status_message = Some(err);
+            Err(detail) => {
+                state.set_tracked_status(detail, catalog);
                 return AttachmentsAction::None;
             }
         }
@@ -1555,51 +1672,33 @@ fn trigger_extract_picker(
         .and_then(|bytes| crate::write_bytes_atomic(&dest, &bytes))
     {
         Ok(()) => {
-            let dest_str = dest.display().to_string();
-            let mut msg = String::new();
-            if !catalog.format_into(
-                "status-extracted-attachment",
-                &[("name", &entry.filename), ("path", &dest_str)],
-                &mut msg,
-            ) {
-                msg = format!("Extracted '{}' to {dest_str}", entry.filename);
-            }
-            state.status_message = Some(msg);
+            state.set_tracked_status(
+                AttachmentsStatusDetail::Extracted {
+                    name: entry.filename.clone(),
+                    path: dest.display().to_string(),
+                },
+                catalog,
+            );
         }
         Err(err) => {
-            let mut msg = String::new();
-            if !catalog.format_into("err-extract-failed", &[("error", &err)], &mut msg) {
-                msg = format!("Extract failed: {err}");
-            }
-            state.status_message = Some(msg);
+            state.set_tracked_status(
+                AttachmentsStatusDetail::ExtractFailed { error: err },
+                catalog,
+            );
         }
     }
     AttachmentsAction::None
 }
 
-fn read_attachment_file(path: &Path, catalog: &Catalog) -> Result<(String, Vec<u8>), String> {
+fn read_attachment_file(path: &Path) -> Result<(String, Vec<u8>), AttachmentsStatusDetail> {
     let filename = path
         .file_name()
         .and_then(|s| s.to_str())
-        .ok_or_else(|| {
-            catalog
-                .get("err-invalid-attachment-name")
-                .unwrap_or("invalid attachment filename")
-                .to_owned()
-        })?
+        .ok_or(AttachmentsStatusDetail::InvalidFilename)?
         .to_owned();
-    let bytes = fs::read(path).map_err(|e| {
-        let disp = path.display().to_string();
-        let err_str = e.to_string();
-        let mut msg = String::new();
-        if !catalog.format_into(
-            "err-read-file",
-            &[("path", &disp), ("error", &err_str)],
-            &mut msg,
-        ) {
-            msg = format!("failed to read {disp}: {err_str}");
-        }
-        msg
+    let bytes = fs::read(path).map_err(|e| AttachmentsStatusDetail::ReadFailed {
+        path: path.display().to_string(),
+        error: e.to_string(),
     })?;
     Ok((filename, bytes))
 }
@@ -2222,6 +2321,84 @@ mod tests {
             Some(&AttachmentsAction::RequestAttachFiles {
                 kind: AttachmentKind::Graphic,
             })
+        );
+    }
+
+    #[test]
+    fn file_new08_attachments_status_retranslates_on_locale_switch_and_clears_on_close() {
+        let mut script = ScriptFile::new_default();
+        attach_bytes(&mut script, AttachmentKind::Graphic, "sample.png", b"PNG");
+
+        let cat_en = Catalog::for_locale(Locale::En);
+        let cat_vi = Catalog::for_locale(Locale::Vi);
+        let shared = Rc::new(RefCell::new((
+            AttachmentsDialogState::default(),
+            cat_en.clone(),
+            AttachmentsAction::None,
+        )));
+        let ui_shared = Rc::clone(&shared);
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+        let mut fonts_set = false;
+        let mut h = Harness::builder()
+            .with_size(Vec2::new(620.0, 380.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !fonts_set {
+                    ui.ctx().set_fonts(fonts.clone());
+                    fonts_set = true;
+                }
+                let mut g = ui_shared.borrow_mut();
+                let cat = g.1.clone();
+                let act = show_attachments_manager(ui, &mut g.0, &script, &cat);
+                if act != AttachmentsAction::None {
+                    g.2 = act;
+                }
+            });
+        h.run();
+
+        h.get_by_label("sample.png").click();
+        h.run();
+        h.get_by_label("Delete").click();
+        h.run();
+
+        let en_msg = shared
+            .borrow()
+            .0
+            .status_message
+            .clone()
+            .expect("delete status in EN");
+        assert!(en_msg.contains("sample.png"), "{en_msg}");
+
+        // Switch UI catalog EN -> VI while dialog remains open: status must re-translate cleanly.
+        shared.borrow_mut().1 = cat_vi.clone();
+        h.run();
+        let vi_msg = shared
+            .borrow()
+            .0
+            .status_message
+            .clone()
+            .expect("delete status in VI");
+        assert_ne!(
+            vi_msg, en_msg,
+            "AttachmentsDialogState.status_message stayed frozen in old locale: {vi_msg}"
+        );
+        let mut expected_vi = String::new();
+        assert!(cat_vi.format_into(
+            "status-deleted-attachment",
+            &[("name", "sample.png")],
+            &mut expected_vi,
+        ));
+        assert_eq!(vi_msg, expected_vi);
+
+        // Closing Attachments clears stale feedback for subsequent open.
+        let close_lbl = cat_vi.get("btn-close").unwrap_or("Close").to_owned();
+        h.get_by_label(&close_lbl).click();
+        h.run();
+        assert_eq!(shared.borrow().2, AttachmentsAction::Close);
+        assert!(
+            shared.borrow().0.status_message.is_none(),
+            "closing Attachments left stale status: {:?}",
+            shared.borrow().0.status_message
         );
     }
 }

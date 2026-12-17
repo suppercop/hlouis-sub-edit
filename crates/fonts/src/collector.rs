@@ -106,20 +106,15 @@ pub enum FontsCollectorError {
 }
 
 impl FontsCollectorError {
-    /// Formats a collector error for display, keeping the original path and OS detail.
-    #[must_use]
-    pub fn localized_message(&self, vi: bool) -> String {
+    fn format_io_error_message(
+        &self,
+        operation: CollectorIoOperation,
+        path: &Path,
+        source: &std::io::Error,
+        catalog: &Catalog,
+    ) -> String {
         use std::io::ErrorKind;
 
-        let Self::Io {
-            operation,
-            path,
-            source,
-        } = self
-        else {
-            return self.to_string();
-        };
-        let catalog = collector_catalog(vi);
         let reason_key = match source.kind() {
             ErrorKind::PermissionDenied => operation.permission_key(),
             ErrorKind::NotFound => "dlg-fonts-io-not-found",
@@ -131,13 +126,13 @@ impl FontsCollectorError {
         let Some(reason) = catalog.get(reason_key) else {
             return self.to_string();
         };
-        let path = path.to_string_lossy();
+        let path_lossy = path.to_string_lossy();
         let detail = source.to_string();
         let mut message = String::new();
         if catalog.format_into(
             operation.message_key(),
             &[
-                ("path", path.as_ref()),
+                ("path", path_lossy.as_ref()),
                 ("reason", reason),
                 ("detail", &detail),
             ],
@@ -146,6 +141,66 @@ impl FontsCollectorError {
             message
         } else {
             self.to_string()
+        }
+    }
+
+    /// Formats a collector error for display, keeping the original path and OS detail.
+    #[must_use]
+    pub fn localized_message(&self, vi: bool) -> String {
+        let catalog = collector_catalog(vi);
+        match self {
+            Self::ScriptNotSaved => {
+                if !vi {
+                    return self.to_string();
+                }
+                catalog
+                    .get("err-fonts-script-unsaved")
+                    .unwrap_or("Vui lòng lưu tệp phụ đề trước khi thu thập vào thư mục phụ đề.")
+                    .to_owned()
+            }
+            Self::MissingDestination => {
+                if !vi {
+                    return self.to_string();
+                }
+                catalog
+                    .get("err-fonts-missing-dest")
+                    .unwrap_or("Vui lòng chọn thư mục hoặc tệp đích.")
+                    .to_owned()
+            }
+            Self::InvalidFontPath { path } => {
+                if vi {
+                    format!(
+                        "Đường dẫn tệp phông chữ không có tên tệp hợp lệ: {}",
+                        path.display()
+                    )
+                } else {
+                    self.to_string()
+                }
+            }
+            Self::ZipLimitExceeded { entry } => {
+                if vi {
+                    format!(
+                        "Mục phông chữ `{entry}` vượt quá giới hạn lưu trữ ZIP 4 GiB tiêu chuẩn."
+                    )
+                } else {
+                    self.to_string()
+                }
+            }
+            Self::Cancelled => {
+                if !vi {
+                    return self.to_string();
+                }
+                catalog
+                    .get("err-fonts-cancelled")
+                    .or_else(|| catalog.get("status-fonts-collector-cancelled"))
+                    .unwrap_or("Đã hủy Thu thập phông chữ.")
+                    .to_owned()
+            }
+            Self::Io {
+                operation,
+                path,
+                source,
+            } => self.format_io_error_message(*operation, path, source, catalog),
         }
     }
 }
@@ -2346,5 +2401,59 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Hello {\\fnRoboto\\b1}Tiếng 
         assert!(matches!(err, FontsCollectorError::Cancelled));
         assert!(!zip_dest.exists());
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn file_new09_fonts_collector_error_localizes_all_six_variants_in_vi() {
+        let cat_vi = collector_catalog(true);
+        let invalid_path = PathBuf::from("fonts/bad_font_leaf/.");
+        let variants = [
+            FontsCollectorError::ScriptNotSaved,
+            FontsCollectorError::MissingDestination,
+            FontsCollectorError::InvalidFontPath {
+                path: invalid_path.clone(),
+            },
+            FontsCollectorError::ZipLimitExceeded {
+                entry: "GiantFont.ttf".to_owned(),
+            },
+            FontsCollectorError::Cancelled,
+        ];
+        for err in &variants {
+            let vi = err.localized_message(true);
+            assert_ne!(
+                vi,
+                err.to_string(),
+                "Vietnamese localized_message must not leak raw English Display for {err:?}"
+            );
+        }
+        assert_eq!(
+            FontsCollectorError::ScriptNotSaved.localized_message(true),
+            cat_vi
+                .get("err-fonts-script-unsaved")
+                .expect("err-fonts-script-unsaved in vi.ftl")
+        );
+        assert_eq!(
+            FontsCollectorError::MissingDestination.localized_message(true),
+            cat_vi
+                .get("err-fonts-missing-dest")
+                .expect("err-fonts-missing-dest in vi.ftl")
+        );
+        assert!(
+            FontsCollectorError::InvalidFontPath { path: invalid_path }
+                .localized_message(true)
+                .contains("bad_font_leaf")
+        );
+        let zip_vi = FontsCollectorError::ZipLimitExceeded {
+            entry: "GiantFont.ttf".to_owned(),
+        }
+        .localized_message(true);
+        assert!(zip_vi.contains("GiantFont.ttf"), "{zip_vi}");
+        assert!(zip_vi.contains("4 GiB"), "{zip_vi}");
+        assert_eq!(
+            FontsCollectorError::Cancelled.localized_message(true),
+            cat_vi
+                .get("status-fonts-collector-cancelled")
+                .expect("status-fonts-collector-cancelled in vi.ftl")
+        );
     }
 }

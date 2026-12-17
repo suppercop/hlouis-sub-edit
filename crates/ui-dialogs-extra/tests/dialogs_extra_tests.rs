@@ -598,3 +598,26 @@ fn w22_d17_export_local_encoding_is_localised_but_stored_as_local() {
     harness.run();
     assert_eq!(state.borrow().text_encoding, "Local");
 }
+
+#[test]
+fn export_and_mkv_dialogs_use_obsidian_submodal_instead_of_stock_egui_modal() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    for entry in std::fs::read_dir(manifest_dir.join("src")).expect("read ui-dialogs-extra src") {
+        let path = entry.expect("dir entry").path();
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let src = std::fs::read_to_string(&path).expect("read ui-dialogs-extra source");
+        assert!(
+            !src.contains("Modal::new") && !src.contains("Id::unique"),
+            "{} must use Obsidian Studio submodal (`ui_theme::show_submodal_dialog_window`)",
+            path.display()
+        );
+    }
+    let mkv_src = std::fs::read_to_string(manifest_dir.join("../ui-mkv-import/src/lib.rs"))
+        .expect("read ui-mkv-import source");
+    assert!(
+        !mkv_src.contains("Modal::new"),
+        "ui-mkv-import must not use stock egui::Modal::new"
+    );
+}

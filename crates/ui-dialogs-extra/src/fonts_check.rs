@@ -115,6 +115,15 @@ pub struct FontsCheckState {
 }
 
 impl FontsCheckState {
+    /// Resets `log_lines`, `report`, `report_locale`, and `last_output_dir` for a new run.
+    pub fn prepare_new_run(&mut self) {
+        self.log_lines.clear();
+        self.report = None;
+        self.report_locale = None;
+        self.last_output_dir = None;
+        self.bump_generation();
+    }
+
     /// Increments the cache invalidation generation so the UI refreshes immediately even when
     /// `log_lines` reuses the same buffer address or retains the same length.
     pub fn bump_generation(&mut self) {
@@ -836,14 +845,22 @@ pub fn show_fonts_check(
         {
             state.run_check_localized(script, prov, catalog);
         }
-    } else if state
-        .report_locale
-        .is_some_and(|loc| loc != catalog.locale())
-        && !state.running
-        && let Some(report) = state.report.clone()
-    {
-        state.rebuild_log_from_report_localized(&report, catalog);
-        state.report_locale = Some(catalog.locale());
+    } else if !state.running && state.report.is_some() {
+        match state.report_locale {
+            Some(loc) if loc != catalog.locale() => {
+                if let Some(report) = state.report.clone() {
+                    state.rebuild_log_from_report_localized(&report, catalog);
+                    state.report_locale = Some(catalog.locale());
+                }
+            }
+            None => {
+                // External workers (`poll_fonts_collector`) can populate `report` + detailed logs
+                // without recording `report_locale`; capture active UI locale so later toggles
+                // re-translate cleanly.
+                state.report_locale = Some(catalog.locale());
+            }
+            Some(_) => {}
+        }
     }
 
     let raw_avail = ui.available_width();
@@ -1176,6 +1193,7 @@ pub fn show_fonts_check(
                     }
                 }
             }
+            ui.add_space(6.0);
             let min_bottom = log_top.y + 135.0;
             if ui.cursor().min.y < min_bottom {
                 ui.add_space(min_bottom - ui.cursor().min.y);
@@ -1199,7 +1217,9 @@ pub fn show_fonts_check(
                             }
                         }
                     }
+                    ui.add_space(6.0);
                 });
+            ui.add_space(4.0);
         }
         let log_rect_raw = egui::Rect::from_min_max(
             log_top - Vec2::splat(2.0),
@@ -1329,6 +1349,8 @@ pub fn show_fonts_check(
                 && let Some(prov) = provider
             {
                 state.run_check_localized(script, prov, catalog);
+            } else if state.defer_start_check_to_host {
+                state.prepare_new_run();
             }
             action = FontsCheckAction::Start;
         } else if cancel_clicked {
@@ -1644,6 +1666,179 @@ mod tests {
                 &cat_en
             )
             .contains("Ghost")
+        );
+    }
+
+    #[test]
+    fn file_new08_fonts_check_external_report_tracks_locale_and_start_clears_stale_log() {
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        struct MissProv;
+        impl FontAvailability for MissProv {
+            fn has_font(&self, _family: &str) -> bool {
+                false
+            }
+        }
+
+        let mut script = ScriptFile::new_default();
+        let mut st_def = AssStyle::default();
+        st_def.set_name("Default");
+        st_def.set_fontname("MissingHostFont");
+        script.ensure_styles_section_mut().insert_style(0, st_def);
+        script
+            .ensure_events_section_mut()
+            .push_event(AssEvent::dialogue(
+                AssTime::from_cs(0),
+                AssTime::from_cs(200),
+                "Sample",
+            ));
+
+        let cat_en = Catalog::for_locale(Locale::En);
+        let cat_vi = Catalog::for_locale(Locale::Vi);
+
+        let mut host_tmp = FontsCheckState::default();
+        host_tmp.run_check_localized(&script, &MissProv, &cat_en);
+        // Simulate host `poll_fonts_collector` populating `report` + `log_lines` with `report_locale: None`.
+        let seeded_state = FontsCheckState {
+            report: host_tmp.report.clone(),
+            log_lines: host_tmp.log_lines.clone(),
+            report_locale: None,
+            defer_start_check_to_host: true,
+            ..FontsCheckState::default()
+        };
+        assert!(
+            seeded_state
+                .log_lines
+                .iter()
+                .any(|l| l.text.contains("Missing font:")),
+            "expected seeded English font log"
+        );
+
+        let shared = Rc::new(RefCell::new((
+            seeded_state,
+            cat_en.clone(),
+            FontsCheckAction::None,
+        )));
+        let ui_shared = Rc::clone(&shared);
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+        let mut fonts_set = false;
+        let mut h = Harness::builder()
+            .with_size(Vec2::new(560.0, 520.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !fonts_set {
+                    ui.ctx().set_fonts(fonts.clone());
+                    fonts_set = true;
+                }
+                let mut g = ui_shared.borrow_mut();
+                let cat = g.1.clone();
+                let act = show_fonts_check(ui, &mut g.0, &script, None, &cat);
+                if act != FontsCheckAction::None {
+                    g.2 = act;
+                }
+            });
+        h.run();
+
+        // Switching EN -> VI must re-translate even when host initially left `report_locale == None`.
+        shared.borrow_mut().1 = cat_vi.clone();
+        h.run();
+        assert!(
+            shared
+                .borrow()
+                .0
+                .log_lines
+                .iter()
+                .any(|l| l.text.contains("Thiếu phông:")),
+            "expected Vietnamese font log after EN->VI switch, got: {:?}",
+            shared.borrow().0.log_lines
+        );
+
+        // Clicking Start! in deferred host mode must clear stale previous-run log lines immediately.
+        let start_lbl = cat_vi
+            .get("dlg-fc-start")
+            .or_else(|| cat_vi.get("btn-start"))
+            .unwrap_or("Start!")
+            .to_owned();
+        h.get_by_label(&start_lbl).click();
+        h.run();
+        assert_eq!(shared.borrow().2, FontsCheckAction::Start);
+        assert!(
+            shared.borrow().0.log_lines.is_empty(),
+            "Start! must clear stale previous-run log_lines: {:?}",
+            shared.borrow().0.log_lines
+        );
+    }
+
+    #[test]
+    fn fonts_check_log_well_reserves_bottom_padding_past_last_line() {
+        let script = ScriptFile::new_default();
+        let cat = Catalog::for_locale(Locale::En);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(
+            &ui_theme::FontConfig::default(),
+        ));
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(640.0, 560.0),
+            )),
+            ..Default::default()
+        };
+
+        // 7 log lines exceed 135 px height while staying in the <= 8 non-scrolling well branch.
+        let mut state = FontsCheckState {
+            log_lines: (0..7)
+                .map(|i| FontsLogLine {
+                    text: format!("Missing font: SampleFont{i} (Regular)"),
+                    is_error: true,
+                })
+                .collect(),
+            ..FontsCheckState::default()
+        };
+        state.bump_generation();
+
+        let mut well_rect = None;
+        let mut last_shapes = Vec::new();
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(raw.clone(), |ui| {
+                let _ = show_fonts_check(ui, &mut state, &script, None, &cat);
+            });
+            last_shapes = out.shapes.clone();
+            out.textures_delta.clear();
+        }
+        let well_fill = ctx.global_style().visuals.extreme_bg_color;
+        let mut max_text_bottom = f32::NEG_INFINITY;
+        for cs in &last_shapes {
+            if let Shape::Rect(r) = &cs.shape
+                && r.fill == well_fill
+                && r.rect.height() >= 130.0
+            {
+                well_rect = Some(r.rect);
+            }
+        }
+        let well = well_rect.expect("fonts collector log well rect");
+        for cs in &last_shapes {
+            if let Shape::Text(ts) = &cs.shape
+                && well.x_range().contains(ts.pos.x)
+                && well.y_range().contains(ts.pos.y)
+            {
+                let bottom = ts.pos.y + ts.galley.rect.max.y;
+                if bottom > max_text_bottom {
+                    max_text_bottom = bottom;
+                }
+            }
+        }
+        assert!(max_text_bottom.is_finite(), "expected painted log text");
+        let gap = well.max.y - max_text_bottom;
+        assert!(
+            gap >= 6.0,
+            "expected >= 6 px bottom padding below last log line (well bottom {}, text bottom {}, gap {})",
+            well.max.y,
+            max_text_bottom,
+            gap
         );
     }
 }

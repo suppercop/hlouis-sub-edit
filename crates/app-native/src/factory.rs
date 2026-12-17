@@ -343,13 +343,14 @@ impl MediaFactory for NativeFactory {
 
 static FILE_DIALOG_OWNER_HWND: AtomicIsize = AtomicIsize::new(0);
 static FILE_DIALOG_SIBLING_HWND: AtomicIsize = AtomicIsize::new(0);
+static FILE_DIALOG_LOCALE_VI: AtomicBool = AtomicBool::new(false);
 
 /// Registers the detached video viewport for native file-dialog modality (0 on reattach).
 pub fn set_file_dialog_sibling_hwnd(hwnd: isize) {
     FILE_DIALOG_SIBLING_HWND.store(hwnd, Ordering::Release);
 }
 
-/// Sets (or clears with `0`) the Win32 owner `HWND` used to parent native `rfd` modal file dialogs.
+/// Sets (or clears with `0`) the Win32 owner `HWND` used to parent native modal file dialogs.
 pub fn set_file_dialog_owner_hwnd(hwnd: isize) {
     FILE_DIALOG_OWNER_HWND.store(hwnd, Ordering::Release);
 }
@@ -357,6 +358,16 @@ pub fn set_file_dialog_owner_hwnd(hwnd: isize) {
 #[cfg(test)]
 pub(crate) fn file_dialog_owner_hwnd() -> isize {
     FILE_DIALOG_OWNER_HWND.load(Ordering::Acquire)
+}
+
+#[cfg(windows)]
+fn modal_owner(explicit: isize) -> crate::ffi::FileModal {
+    let main = if explicit != 0 {
+        explicit
+    } else {
+        FILE_DIALOG_OWNER_HWND.load(Ordering::Acquire)
+    };
+    crate::ffi::FileModal::begin(main, FILE_DIALOG_SIBLING_HWND.load(Ordering::Acquire))
 }
 
 /// Registers the owner-`HWND`-parented native file dialog hook with `ui-dialogs-extra`
@@ -368,19 +379,37 @@ pub fn install_native_file_dialog_hook() {
 /// Opens a native OS folder picker parented to `owner_hwnd` when non-zero (`Opus #20`).
 #[must_use]
 pub fn pick_folder_with_owner(owner_hwnd: isize, title: &str) -> Option<PathBuf> {
-    with_dialog_owner(owner_hwnd, title, rfd::FileDialog::pick_folder)
+    #[cfg(windows)]
+    {
+        let modal = modal_owner(owner_hwnd);
+        crate::ffi::pick_folder(modal.owner, title, None)
+            .ok()
+            .flatten()
+    }
+    #[cfg(not(windows))]
+    {
+        with_dialog_owner(owner_hwnd, title, rfd::FileDialog::pick_folder)
+    }
 }
 
 struct NativeDialogBridge;
 
 impl ui_dialogs_extra::NativeFileDialogHook for NativeDialogBridge {
     fn pick_files(&self, title: &str, filters: &[(&str, &[&str])]) -> Vec<PathBuf> {
-        with_parent_dialog(title, |mut d| {
-            for &(label, exts) in filters {
-                d = d.add_filter(label, exts);
-            }
-            d.pick_files().unwrap_or_default()
-        })
+        #[cfg(windows)]
+        {
+            let modal = modal_owner(0);
+            crate::ffi::pick_open_files(modal.owner, title, None, filters).unwrap_or_default()
+        }
+        #[cfg(not(windows))]
+        {
+            with_parent_dialog(title, |mut d| {
+                for &(label, exts) in filters {
+                    d = d.add_filter(label, exts);
+                }
+                d.pick_files().unwrap_or_default()
+            })
+        }
     }
 
     fn save_file(
@@ -389,15 +418,25 @@ impl ui_dialogs_extra::NativeFileDialogHook for NativeDialogBridge {
         suggested_name: Option<&str>,
         filters: &[(&str, &[&str])],
     ) -> Option<PathBuf> {
-        with_parent_dialog(title, |mut d| {
-            if let Some(name) = suggested_name {
-                d = d.set_file_name(name);
-            }
-            for &(label, exts) in filters {
-                d = d.add_filter(label, exts);
-            }
-            d.save_file()
-        })
+        #[cfg(windows)]
+        {
+            let modal = modal_owner(0);
+            crate::ffi::pick_save_file(modal.owner, title, None, suggested_name, filters, true)
+                .ok()
+                .flatten()
+        }
+        #[cfg(not(windows))]
+        {
+            with_parent_dialog(title, |mut d| {
+                if let Some(name) = suggested_name {
+                    d = d.set_file_name(name);
+                }
+                for &(label, exts) in filters {
+                    d = d.add_filter(label, exts);
+                }
+                d.save_file()
+            })
+        }
     }
 
     #[cfg(windows)]
@@ -407,30 +446,24 @@ impl ui_dialogs_extra::NativeFileDialogHook for NativeDialogBridge {
         suggested_name: Option<&str>,
         filters: &[(&str, &[&str])],
     ) -> Result<Option<PathBuf>, String> {
-        let modal = crate::ffi::FileModal::begin(
-            FILE_DIALOG_OWNER_HWND.load(Ordering::Acquire),
-            FILE_DIALOG_SIBLING_HWND.load(Ordering::Acquire),
-        );
+        let modal = modal_owner(0);
         crate::ffi::pick_save_path_only(modal.owner, title, suggested_name, filters)
             .map_err(|err| err.to_string())
     }
 }
 
+#[cfg(not(windows))]
 fn with_parent_dialog<T>(title: &str, f: impl FnOnce(rfd::FileDialog) -> T) -> T {
     with_dialog_owner(0, title, f)
 }
 
+#[cfg(not(windows))]
 fn with_dialog_owner<T>(explicit: isize, title: &str, f: impl FnOnce(rfd::FileDialog) -> T) -> T {
     let main = if explicit != 0 {
         explicit
     } else {
         FILE_DIALOG_OWNER_HWND.load(Ordering::Acquire)
     };
-    #[cfg(windows)]
-    let modal =
-        crate::ffi::FileModal::begin(main, FILE_DIALOG_SIBLING_HWND.load(Ordering::Acquire));
-    #[cfg(windows)]
-    let main = modal.owner;
     let owner = crate::ffi::OwnerHwnd::new(main);
     let mut dialog = rfd::FileDialog::new().set_title(title);
     if let Some(ref owner) = owner {
@@ -439,11 +472,182 @@ fn with_dialog_owner<T>(explicit: isize, title: &str, f: impl FnOnce(rfd::FileDi
     f(dialog)
 }
 
-/// Native Windows file dialogs via `rfd`.
+/// Native Windows file dialogs (direct COM `IFileOpenDialog` / `IFileSaveDialog` on Windows;
+/// `rfd` fallback on non-Windows hosts).
 #[derive(Debug, Default)]
 pub struct NativeFileDialogs;
 
+const SUBTITLE_OPEN_FILTERS_EN: &[(&str, &[&str])] = &[
+    (
+        "All Supported Types",
+        &[
+            "ass", "ssa", "srt", "sub", "txt", "ttxt", "vtt", "mkv", "mks", "mka",
+        ],
+    ),
+    ("Advanced Substation Alpha", &["ass"]),
+    ("SubStation Alpha", &["ssa"]),
+    ("SubRip", &["srt"]),
+    ("MicroDVD", &["sub"]),
+    ("Plaintext", &["txt"]),
+    ("MPEG-4 Timed Text", &["ttxt"]),
+    ("WebVTT", &["vtt"]),
+    ("Matroska", &["mkv", "mks", "mka"]),
+];
+
+const SUBTITLE_OPEN_FILTERS_VI: &[(&str, &[&str])] = &[
+    (
+        "Tất cả định dạng được hỗ trợ",
+        &[
+            "ass", "ssa", "srt", "sub", "txt", "ttxt", "vtt", "mkv", "mks", "mka",
+        ],
+    ),
+    ("Advanced Substation Alpha", &["ass"]),
+    ("SubStation Alpha", &["ssa"]),
+    ("SubRip", &["srt"]),
+    ("MicroDVD", &["sub"]),
+    ("Văn bản thuần", &["txt"]),
+    ("MPEG-4 Timed Text", &["ttxt"]),
+    ("WebVTT", &["vtt"]),
+    ("Matroska", &["mkv", "mks", "mka"]),
+];
+
+const VIDEO_OPEN_FILTERS_EN: &[(&str, &[&str])] = &[
+    ("All Supported Video", VIDEO_FILTER_EXTENSIONS),
+    ("Matroska / WebM", &["mkv", "webm"]),
+    (
+        "MPEG-4 / QuickTime",
+        &["mp4", "m4v", "mov", "3gp", "3g2", "f4v"],
+    ),
+    (
+        "MPEG Transport / Program",
+        &["ts", "m2ts", "mts", "m2t", "mpg", "mpeg", "vob"],
+    ),
+    (
+        "AVI / DivX / WMV / FLV",
+        &[
+            "avi", "divx", "wmv", "asf", "flv", "rmvb", "rm", "ogv", "mxf", "ivf", "y4m", "nut",
+            "dv",
+        ],
+    ),
+    (
+        "Elementary Video Bitstreams",
+        &["264", "h264", "265", "hevc", "av1", "obu"],
+    ),
+];
+
+const VIDEO_OPEN_FILTERS_VI: &[(&str, &[&str])] = &[
+    ("Mọi định dạng video hỗ trợ", VIDEO_FILTER_EXTENSIONS),
+    ("Matroska / WebM", &["mkv", "webm"]),
+    (
+        "MPEG-4 / QuickTime",
+        &["mp4", "m4v", "mov", "3gp", "3g2", "f4v"],
+    ),
+    (
+        "MPEG Transport / Program",
+        &["ts", "m2ts", "mts", "m2t", "mpg", "mpeg", "vob"],
+    ),
+    (
+        "AVI / DivX / WMV / FLV",
+        &[
+            "avi", "divx", "wmv", "asf", "flv", "rmvb", "rm", "ogv", "mxf", "ivf", "y4m", "nut",
+            "dv",
+        ],
+    ),
+    (
+        "Luồng video thô (bitstream)",
+        &["264", "h264", "265", "hevc", "av1", "obu"],
+    ),
+];
+
+const AUDIO_OPEN_FILTERS_EN: &[(&str, &[&str])] = &[
+    ("All Supported Audio / Video", AUDIO_FILTER_EXTENSIONS),
+    (
+        "Lossless & Multichannel Audio",
+        &[
+            "wav", "w64", "flac", "aif", "aiff", "ape", "wv", "tta", "mka", "ac3", "eac3", "dts",
+            "dtshd", "thd", "truehd", "mlp",
+        ],
+    ),
+    (
+        "Lossy Audio",
+        &[
+            "mp3", "mp2", "mpa", "aac", "m4a", "ogg", "oga", "opus", "wma", "amr", "caf",
+        ],
+    ),
+];
+
+const AUDIO_OPEN_FILTERS_VI: &[(&str, &[&str])] = &[
+    (
+        "Mọi định dạng âm thanh / video hỗ trợ",
+        AUDIO_FILTER_EXTENSIONS,
+    ),
+    (
+        "Âm thanh không nén & đa kênh",
+        &[
+            "wav", "w64", "flac", "aif", "aiff", "ape", "wv", "tta", "mka", "ac3", "eac3", "dts",
+            "dtshd", "thd", "truehd", "mlp",
+        ],
+    ),
+    (
+        "Âm thanh nén",
+        &[
+            "mp3", "mp2", "mpa", "aac", "m4a", "ogg", "oga", "opus", "wma", "amr", "caf",
+        ],
+    ),
+];
+
+const MKV_OPEN_FILTERS: &[(&str, &[&str])] = &[("Matroska", &["mkv", "mks", "mka"])];
+
+const SUBTITLE_SAVE_FILTERS_EN: &[(&str, &[&str])] = &[
+    ("Advanced Substation Alpha (*.ass)", &["ass"]),
+    ("SubStation Alpha (*.ssa)", &["ssa"]),
+    ("SubRip (*.srt)", &["srt"]),
+    ("MicroDVD (*.sub)", &["sub"]),
+    ("Plaintext (*.txt)", &["txt"]),
+    ("MPEG-4 Timed Text (*.ttxt)", &["ttxt"]),
+    ("WebVTT (*.vtt)", &["vtt"]),
+    ("EBU STL (*.stl)", &["stl"]),
+    ("Adobe Encore (*.encore.txt)", &["encore.txt"]),
+    ("TranStation (*.transtation.txt)", &["transtation.txt"]),
+];
+
+const SUBTITLE_SAVE_FILTERS_VI: &[(&str, &[&str])] = &[
+    ("Advanced Substation Alpha (*.ass)", &["ass"]),
+    ("SubStation Alpha (*.ssa)", &["ssa"]),
+    ("SubRip (*.srt)", &["srt"]),
+    ("MicroDVD (*.sub)", &["sub"]),
+    ("Văn bản thuần (*.txt)", &["txt"]),
+    ("MPEG-4 Timed Text (*.ttxt)", &["ttxt"]),
+    ("WebVTT (*.vtt)", &["vtt"]),
+    ("EBU STL (*.stl)", &["stl"]),
+    ("Adobe Encore (*.encore.txt)", &["encore.txt"]),
+    ("TranStation (*.transtation.txt)", &["transtation.txt"]),
+];
+
 impl NativeFileDialogs {
+    /// Updates the fallback UI language used by [`FileDialogs::pick_file`],
+    /// [`FileDialogs::pick_save`], and [`FileDialogs::pick_folder`] when callers do not pass
+    /// explicit catalog strings.
+    pub fn set_locale_vi(vi: bool) {
+        FILE_DIALOG_LOCALE_VI.store(vi, Ordering::Release);
+    }
+
+    /// Updates the fallback UI language from a BCP-47 tag (e.g. `"vi"`, `"vi-VN"`, `"en"`).
+    pub fn set_locale_tag(tag: &str) {
+        let b = tag.trim().as_bytes();
+        let is_vi = b.len() >= 2
+            && b[0].eq_ignore_ascii_case(&b'v')
+            && b[1].eq_ignore_ascii_case(&b'i')
+            && (b.len() == 2 || b[2] == b'-' || b[2] == b'_');
+        Self::set_locale_vi(is_vi);
+    }
+
+    /// Returns whether native fallback dialog titles and filters currently target Vietnamese.
+    #[must_use]
+    pub fn is_locale_vi() -> bool {
+        FILE_DIALOG_LOCALE_VI.load(Ordering::Acquire)
+    }
+
     /// Returns all supported file extensions exposed for `PickKind::Video`.
     #[must_use]
     pub const fn video_filter_extensions() -> &'static [&'static str] {
@@ -456,83 +660,75 @@ impl NativeFileDialogs {
         AUDIO_FILTER_EXTENSIONS
     }
 
-    fn apply_open_filters(d: rfd::FileDialog, kind: PickKind) -> rfd::FileDialog {
-        match kind {
-            PickKind::Subtitles => d
-                .add_filter(
-                    "All Supported Types",
-                    &[
-                        "ass", "ssa", "srt", "sub", "txt", "ttxt", "vtt", "mkv", "mks", "mka",
-                    ],
-                )
-                .add_filter("Advanced Substation Alpha", &["ass"])
-                .add_filter("SubStation Alpha", &["ssa"])
-                .add_filter("SubRip", &["srt"])
-                .add_filter("MicroDVD", &["sub"])
-                .add_filter("Plaintext", &["txt"])
-                .add_filter("MPEG-4 Timed Text", &["ttxt"])
-                .add_filter("WebVTT", &["vtt"])
-                .add_filter("Matroska", &["mkv", "mks", "mka"]),
-            PickKind::Video => d
-                .add_filter("All Supported Video", VIDEO_FILTER_EXTENSIONS)
-                .add_filter("Matroska / WebM", &["mkv", "webm"])
-                .add_filter(
-                    "MPEG-4 / QuickTime",
-                    &["mp4", "m4v", "mov", "3gp", "3g2", "f4v"],
-                )
-                .add_filter(
-                    "MPEG Transport / Program",
-                    &["ts", "m2ts", "mts", "m2t", "mpg", "mpeg", "vob"],
-                )
-                .add_filter(
-                    "AVI / DivX / WMV / FLV",
-                    &[
-                        "avi", "divx", "wmv", "asf", "flv", "rmvb", "rm", "ogv", "mxf", "ivf",
-                        "y4m", "nut", "dv",
-                    ],
-                )
-                .add_filter(
-                    "Elementary Video Bitstreams",
-                    &["264", "h264", "265", "hevc", "av1", "obu"],
-                ),
-            PickKind::Audio => d
-                .add_filter("All Supported Audio / Video", AUDIO_FILTER_EXTENSIONS)
-                .add_filter(
-                    "Lossless & Multichannel Audio",
-                    &[
-                        "wav", "w64", "flac", "aif", "aiff", "ape", "wv", "tta", "mka", "ac3",
-                        "eac3", "dts", "dtshd", "thd", "truehd", "mlp",
-                    ],
-                )
-                .add_filter(
-                    "Lossy Audio",
-                    &[
-                        "mp3", "mp2", "mpa", "aac", "m4a", "ogg", "oga", "opus", "wma", "amr",
-                        "caf",
-                    ],
-                ),
-            PickKind::Mkv => d.add_filter("Matroska", &["mkv", "mks", "mka"]),
+    #[must_use]
+    const fn default_open_filters_for(
+        kind: PickKind,
+        vi: bool,
+    ) -> &'static [(&'static str, &'static [&'static str])] {
+        match (kind, vi) {
+            (PickKind::Subtitles, false) => SUBTITLE_OPEN_FILTERS_EN,
+            (PickKind::Subtitles, true) => SUBTITLE_OPEN_FILTERS_VI,
+            (PickKind::Video, false) => VIDEO_OPEN_FILTERS_EN,
+            (PickKind::Video, true) => VIDEO_OPEN_FILTERS_VI,
+            (PickKind::Audio, false) => AUDIO_OPEN_FILTERS_EN,
+            (PickKind::Audio, true) => AUDIO_OPEN_FILTERS_VI,
+            (PickKind::Mkv, _) => MKV_OPEN_FILTERS,
         }
     }
 
-    fn default_open_title(kind: PickKind) -> &'static str {
-        match kind {
-            PickKind::Subtitles => "Open subtitles",
-            PickKind::Video => "Open video",
-            PickKind::Audio => "Open audio",
-            PickKind::Mkv => "Open subtitles from video",
+    #[must_use]
+    const fn default_open_title_for(kind: PickKind, vi: bool) -> &'static str {
+        match (kind, vi) {
+            (PickKind::Subtitles, false) => "Open subtitles",
+            (PickKind::Subtitles, true) => "Mở phụ đề",
+            (PickKind::Video, false) => "Open video",
+            (PickKind::Video, true) => "Mở video",
+            (PickKind::Audio, false) => "Open audio",
+            (PickKind::Audio, true) => "Mở âm thanh",
+            (PickKind::Mkv, false) => "Open subtitles from video",
+            (PickKind::Mkv, true) => "Mở phụ đề từ video",
+        }
+    }
+
+    #[must_use]
+    const fn default_save_title_for(vi: bool) -> &'static str {
+        if vi {
+            "Lưu phụ đề"
+        } else {
+            "Save subtitles"
+        }
+    }
+
+    #[must_use]
+    const fn default_save_filters_for(
+        vi: bool,
+    ) -> &'static [(&'static str, &'static [&'static str])] {
+        if vi {
+            SUBTITLE_SAVE_FILTERS_VI
+        } else {
+            SUBTITLE_SAVE_FILTERS_EN
+        }
+    }
+
+    #[must_use]
+    const fn default_folder_title_for(vi: bool) -> &'static str {
+        if vi {
+            "Chọn thư mục"
+        } else {
+            "Select folder"
         }
     }
 }
 
 impl FileDialogs for NativeFileDialogs {
     fn pick_file(&mut self, kind: PickKind) -> Option<PathBuf> {
-        let title = Self::default_open_title(kind);
+        let title = Self::default_open_title_for(kind, Self::is_locale_vi());
         self.pick_file_localized(kind, title)
     }
 
     fn pick_file_localized(&mut self, kind: PickKind, title: &str) -> Option<PathBuf> {
-        with_parent_dialog(title, |d| Self::apply_open_filters(d, kind).pick_file())
+        let filters = Self::default_open_filters_for(kind, Self::is_locale_vi());
+        self.pick_file_with_filters(kind, title, filters)
     }
 
     fn pick_file_with_filters(
@@ -541,29 +737,29 @@ impl FileDialogs for NativeFileDialogs {
         title: &str,
         filters: &[(&str, &[&str])],
     ) -> Option<PathBuf> {
-        with_parent_dialog(title, |mut d| {
-            for &(label, exts) in filters {
-                d = d.add_filter(label, exts);
-            }
-            d.pick_file()
-        })
+        #[cfg(windows)]
+        {
+            let modal = modal_owner(0);
+            crate::ffi::pick_open_file(modal.owner, title, None, filters)
+                .ok()
+                .flatten()
+        }
+        #[cfg(not(windows))]
+        {
+            with_parent_dialog(title, |mut d| {
+                for &(label, exts) in filters {
+                    d = d.add_filter(label, exts);
+                }
+                d.pick_file()
+            })
+        }
     }
 
     fn pick_save(&mut self, suggested_name: &str) -> Option<PathBuf> {
-        with_parent_dialog("Save subtitles", |d| {
-            d.set_file_name(suggested_name)
-                .add_filter("Advanced Substation Alpha (*.ass)", &["ass"])
-                .add_filter("SubStation Alpha (*.ssa)", &["ssa"])
-                .add_filter("SubRip (*.srt)", &["srt"])
-                .add_filter("MicroDVD (*.sub)", &["sub"])
-                .add_filter("Plaintext (*.txt)", &["txt"])
-                .add_filter("MPEG-4 Timed Text (*.ttxt)", &["ttxt"])
-                .add_filter("WebVTT (*.vtt)", &["vtt"])
-                .add_filter("EBU STL (*.stl)", &["stl"])
-                .add_filter("Adobe Encore (*.encore.txt)", &["encore.txt"])
-                .add_filter("TranStation (*.transtation.txt)", &["transtation.txt"])
-                .save_file()
-        })
+        let vi = Self::is_locale_vi();
+        let title = Self::default_save_title_for(vi);
+        let filters = Self::default_save_filters_for(vi);
+        self.pick_save_in_dir(title, None, suggested_name, filters)
     }
 
     fn pick_save_filtered(
@@ -582,10 +778,7 @@ impl FileDialogs for NativeFileDialogs {
         suggested_name: &str,
         filter_label: &str,
     ) -> Result<Option<PathBuf>, String> {
-        let modal = crate::ffi::FileModal::begin(
-            FILE_DIALOG_OWNER_HWND.load(Ordering::Acquire),
-            FILE_DIALOG_SIBLING_HWND.load(Ordering::Acquire),
-        );
+        let modal = modal_owner(0);
         crate::ffi::pick_fonts_zip_destination(modal.owner, title, suggested_name, filter_label)
             .map_err(|err| err.to_string())
     }
@@ -597,24 +790,44 @@ impl FileDialogs for NativeFileDialogs {
         suggested_name: &str,
         filters: &[(&str, &[&str])],
     ) -> Option<PathBuf> {
-        with_parent_dialog(title, |mut d| {
-            if let Some(dir_path) = dir {
-                d = d.set_directory(dir_path);
-            }
-            d = d.set_file_name(suggested_name);
-            for &(label, exts) in filters {
-                d = d.add_filter(label, exts);
-            }
-            d.save_file()
-        })
+        #[cfg(windows)]
+        {
+            let modal = modal_owner(0);
+            crate::ffi::pick_save_file(modal.owner, title, dir, Some(suggested_name), filters, true)
+                .ok()
+                .flatten()
+        }
+        #[cfg(not(windows))]
+        {
+            with_parent_dialog(title, |mut d| {
+                if let Some(dir_path) = dir {
+                    d = d.set_directory(dir_path);
+                }
+                d = d.set_file_name(suggested_name);
+                for &(label, exts) in filters {
+                    d = d.add_filter(label, exts);
+                }
+                d.save_file()
+            })
+        }
     }
 
     fn pick_folder(&mut self) -> Option<PathBuf> {
-        self.pick_folder_localized("Select folder")
+        self.pick_folder_localized(Self::default_folder_title_for(Self::is_locale_vi()))
     }
 
     fn pick_folder_localized(&mut self, title: &str) -> Option<PathBuf> {
-        with_parent_dialog(title, rfd::FileDialog::pick_folder)
+        #[cfg(windows)]
+        {
+            let modal = modal_owner(0);
+            crate::ffi::pick_folder(modal.owner, title, None)
+                .ok()
+                .flatten()
+        }
+        #[cfg(not(windows))]
+        {
+            with_parent_dialog(title, rfd::FileDialog::pick_folder)
+        }
     }
 }
 
@@ -799,5 +1012,52 @@ mod tests {
         }
         assert_eq!(factory.video_provider(), ProviderPreference::BestSource);
         assert_eq!(factory.audio_provider(), ProviderPreference::BestSource);
+    }
+
+    #[test]
+    fn file_new09_native_file_dialogs_localize_titles_and_filters_for_en_and_vi() {
+        for kind in [
+            PickKind::Subtitles,
+            PickKind::Video,
+            PickKind::Audio,
+            PickKind::Mkv,
+        ] {
+            let en_title = NativeFileDialogs::default_open_title_for(kind, false);
+            let vi_title = NativeFileDialogs::default_open_title_for(kind, true);
+            assert_ne!(en_title, vi_title, "{kind:?} title must differ in VI");
+            assert_ne!(NativeFileDialogs::default_open_filters_for(kind, true), []);
+        }
+        assert_eq!(
+            NativeFileDialogs::default_open_filters_for(PickKind::Subtitles, true)[0].0,
+            "Tất cả định dạng được hỗ trợ"
+        );
+        assert_eq!(
+            NativeFileDialogs::default_open_filters_for(PickKind::Video, true)[0].0,
+            "Mọi định dạng video hỗ trợ"
+        );
+        assert_eq!(
+            NativeFileDialogs::default_open_filters_for(PickKind::Audio, true)[0].0,
+            "Mọi định dạng âm thanh / video hỗ trợ"
+        );
+        assert_eq!(
+            NativeFileDialogs::default_save_title_for(true),
+            "Lưu phụ đề"
+        );
+        assert_eq!(
+            NativeFileDialogs::default_folder_title_for(true),
+            "Chọn thư mục"
+        );
+        assert!(
+            NativeFileDialogs::default_save_filters_for(true)
+                .iter()
+                .any(|(label, _)| label.contains("Văn bản thuần"))
+        );
+
+        let prev = NativeFileDialogs::is_locale_vi();
+        NativeFileDialogs::set_locale_tag("vi-VN");
+        assert!(NativeFileDialogs::is_locale_vi());
+        NativeFileDialogs::set_locale_tag("en-US");
+        assert!(!NativeFileDialogs::is_locale_vi());
+        NativeFileDialogs::set_locale_vi(prev);
     }
 }

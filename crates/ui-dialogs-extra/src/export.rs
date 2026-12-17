@@ -1314,11 +1314,14 @@ fn apply_microdvd_vfr_timestamps(script: &ScriptFile, tc: &Timecodes, ref_fps: f
         AssTime::from_cs(cs)
     };
     let end_frame_to_ass_cs = |frame: u32| -> AssTime {
+        // Place the ASS end timestamp at the frame's temporal midpoint (`frame + 0.5`) so
+        // exact CFR boundary rounding (`ass_end_time_to_frame` in `subtitle-formats`, ASS-09)
+        // maps unambiguously back to `frame` instead of landing on the prior frame boundary.
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let cs = ((f64::from(frame) * 100.0) / safe_fps - 1e-9)
-            .ceil()
-            .max(0.0) as u32;
-        AssTime::from_cs(cs)
+        let ms = ((f64::from(frame) + 0.5) * 1000.0 / safe_fps)
+            .round()
+            .max(0.0) as u64;
+        AssTime::from_ms_rounded(ms)
     };
     for ev in ev_sec.events_mut() {
         let s_ms = i64::from(ev.start().as_cs()) * 10;
@@ -1486,7 +1489,8 @@ pub fn export_script_to_path_with_timecodes_and_encoding(
         opts.framerate.output_fps,
         encoding,
     )?;
-    write_export_under_lock(dest, &bytes, &expected_dest, None)?;
+    write_export_under_lock(dest, &bytes, &expected_dest)
+        .map_err(|detail| format_export_status_detail(detail, None))?;
     Ok(summary)
 }
 
@@ -1532,6 +1536,91 @@ pub struct PendingMicroDvdExport {
     pub fps_index: usize,
 }
 
+#[derive(Debug, Clone)]
+enum ExportStatusDetail {
+    Exported {
+        path: String,
+        lines: usize,
+        webvtt_forced_utf8: bool,
+    },
+    DestinationChanged,
+    DestinationBusy,
+    WriteFailed {
+        path: String,
+        detail: String,
+    },
+    #[cfg(windows)]
+    PickerFailed {
+        detail: String,
+    },
+    RawError(String),
+}
+
+impl ExportStatusDetail {
+    const fn is_error(&self) -> bool {
+        !matches!(self, Self::Exported { .. })
+    }
+
+    fn render(&self, catalog: &Catalog) -> String {
+        match self {
+            Self::Exported {
+                path,
+                lines,
+                webvtt_forced_utf8,
+            } => {
+                let lines_str = lines.to_string();
+                let mut msg = String::new();
+                if !catalog.format_into(
+                    "status-exported-lines",
+                    &[("lines", &lines_str), ("path", path.as_str())],
+                    &mut msg,
+                ) {
+                    msg = format!("Exported {lines} line(s) to {path}");
+                }
+                if *webvtt_forced_utf8 {
+                    let note = if catalog.locale() == Locale::Vi {
+                        " (WebVTT: dùng UTF-8)"
+                    } else {
+                        " (WebVTT: UTF-8)"
+                    };
+                    msg.push_str(note);
+                }
+                msg
+            }
+            Self::DestinationChanged => export_destination_changed(Some(catalog)),
+            Self::DestinationBusy => export_destination_busy(Some(catalog)),
+            Self::WriteFailed { path, detail } => {
+                export_file_error(Path::new(path), detail, Some(catalog))
+            }
+            #[cfg(windows)]
+            Self::PickerFailed { detail } => {
+                let mut msg = String::new();
+                if !catalog.format_into(
+                    "dlg-export-picker-failed",
+                    &[("error", detail.as_str())],
+                    &mut msg,
+                ) {
+                    msg = if catalog.locale() == Locale::Vi {
+                        format!("Không thể chọn tệp xuất: {detail}")
+                    } else {
+                        format!("Could not select an export file: {detail}")
+                    };
+                }
+                msg
+            }
+            Self::RawError(err) => err.clone(),
+        }
+    }
+}
+
+/// Opaque locale-aware status cache stored on [`ExportDialogState`].
+#[doc(hidden)]
+#[derive(Debug, Clone, Default)]
+pub struct ExportStatusCache {
+    detail: Option<(ExportStatusDetail, String)>,
+    last_ui_locale: Option<Locale>,
+}
+
 /// Persistent UI state for the Aegisub 3.5.1 Export Subtitles dialog.
 #[derive(Debug, Clone)]
 pub struct ExportDialogState {
@@ -1551,6 +1640,8 @@ pub struct ExportDialogState {
     pub headless_no_rfd: bool,
     /// Unified interleaved order across built-in and Automation 4 export filters (`H10B-02`).
     pub pipeline_order: Vec<ExportPipelineSlot>,
+    #[doc(hidden)]
+    pub status_cache: ExportStatusCache,
 }
 
 impl Default for ExportDialogState {
@@ -1584,11 +1675,57 @@ impl Default for ExportDialogState {
             pending_overwrite: None,
             headless_no_rfd: false,
             pipeline_order: Vec::new(),
+            status_cache: ExportStatusCache::default(),
         }
     }
 }
 
 impl ExportDialogState {
+    /// Clears the export status message and any tracked localization state.
+    pub fn clear_status(&mut self) {
+        self.status_message = None;
+        self.status_cache.detail = None;
+    }
+
+    fn set_tracked_status(&mut self, detail: ExportStatusDetail, catalog: &Catalog) -> String {
+        let rendered = detail.render(catalog);
+        self.status_message = Some(rendered.clone());
+        self.status_cache.detail = Some((detail, rendered.clone()));
+        self.status_cache.last_ui_locale = Some(catalog.locale());
+        rendered
+    }
+
+    fn status_is_error(&self) -> bool {
+        self.status_cache
+            .detail
+            .as_ref()
+            .is_some_and(|(detail, _)| detail.is_error())
+    }
+
+    fn sync_locale_status(&mut self, catalog: &Catalog) {
+        if let Some((_, ref expected)) = self.status_cache.detail
+            && self.status_message.as_deref() != Some(expected.as_str())
+        {
+            self.status_cache.detail = None;
+        }
+        let locale = catalog.locale();
+        if self
+            .status_cache
+            .last_ui_locale
+            .is_some_and(|prev| prev != locale)
+        {
+            if let Some((ref detail, _)) = self.status_cache.detail {
+                let rendered = detail.render(catalog);
+                self.status_message = Some(rendered.clone());
+                self.status_cache.detail = Some((detail.clone(), rendered));
+            } else {
+                // Untracked external status belongs to the previous UI locale.
+                self.status_message = None;
+            }
+        }
+        self.status_cache.last_ui_locale = Some(locale);
+    }
+
     fn sync_pipeline_order(&mut self) {
         if self.pipeline_order.is_empty() {
             self.pipeline_order = self
@@ -1726,7 +1863,7 @@ impl ExportDialogState {
         catalog: &Catalog,
         mut runners: ExportFilterRunners<'_>,
     ) -> Result<ExportSummary, String> {
-        let expected_dest = observe_export_destination(&mut self.status_message, dest, catalog)?;
+        let expected_dest = observe_export_destination_state(self, dest, catalog)?;
         let fmt = format_from_path(dest, self.options.format);
         self.options.format = fmt;
         self.sync_pipeline_order();
@@ -1742,7 +1879,7 @@ impl ExportDialogState {
         ) {
             Ok(res) => res,
             Err(err) => {
-                self.status_message = Some(err.clone());
+                self.set_tracked_status(ExportStatusDetail::RawError(err.clone()), catalog);
                 return Err(err);
             }
         };
@@ -1759,14 +1896,14 @@ impl ExportDialogState {
         } else {
             (transformed, self.options.framerate.output_fps)
         };
-        write_exported_bytes_result(
-            &mut self.status_message,
+        write_exported_bytes_state_result(
+            self,
             &final_script,
             summary.output_events,
             ExportWriteTarget {
                 fmt,
                 fps,
-                encoding_label: &self.text_encoding,
+                encoding_label: &self.text_encoding.clone(),
                 dest,
                 expected_dest: &expected_dest,
             },
@@ -1850,25 +1987,41 @@ fn export_file_error(dest: &Path, detail: &str, catalog: Option<&Catalog>) -> St
     msg
 }
 
-fn capture_export_destination(
-    dest: &Path,
-    catalog: Option<&Catalog>,
-) -> Result<ExportWitness, String> {
+fn capture_export_destination_detail(dest: &Path) -> Result<ExportWitness, ExportStatusDetail> {
     #[cfg(windows)]
     let observed = ExportDestination::capture(dest);
     #[cfg(not(windows))]
     let observed = DiskStamp::capture_for_overwrite(dest);
-    observed.map_err(|err| export_file_error(dest, &err.to_string(), catalog))
+    observed.map_err(|err| ExportStatusDetail::WriteFailed {
+        path: dest.display().to_string(),
+        detail: err.to_string(),
+    })
 }
 
-fn observe_export_destination(
-    status: &mut Option<String>,
+fn format_export_status_detail(detail: ExportStatusDetail, catalog: Option<&Catalog>) -> String {
+    match detail {
+        ExportStatusDetail::WriteFailed { path, detail } => {
+            export_file_error(Path::new(&path), &detail, catalog)
+        }
+        other => catalog.map_or_else(|| format!("{other:?}"), |c| other.render(c)),
+    }
+}
+
+fn capture_export_destination(
+    dest: &Path,
+    catalog: Option<&Catalog>,
+) -> Result<ExportWitness, String> {
+    capture_export_destination_detail(dest)
+        .map_err(|detail| format_export_status_detail(detail, catalog))
+}
+
+fn observe_export_destination_state(
+    state: &mut ExportDialogState,
     dest: &Path,
     catalog: &Catalog,
 ) -> Result<ExportWitness, String> {
-    capture_export_destination(dest, Some(catalog)).inspect_err(|msg| {
-        *status = Some(msg.clone());
-    })
+    capture_export_destination_detail(dest)
+        .map_err(|detail| state.set_tracked_status(detail, catalog))
 }
 
 #[cfg(windows)]
@@ -1876,15 +2029,17 @@ fn write_export_under_lock(
     dest: &Path,
     bytes: &[u8],
     expected: &ExportWitness,
-    catalog: Option<&Catalog>,
-) -> Result<(), String> {
+) -> Result<(), ExportStatusDetail> {
     if expected.path() != dest {
-        return Err(export_destination_changed(catalog));
+        return Err(ExportStatusDetail::DestinationChanged);
     }
     expected.publish(bytes).map_err(|err| match err {
-        ExportPublishError::Busy => export_destination_busy(catalog),
-        ExportPublishError::Changed => export_destination_changed(catalog),
-        ExportPublishError::Io(err) => export_file_error(dest, &err.to_string(), catalog),
+        ExportPublishError::Busy => ExportStatusDetail::DestinationBusy,
+        ExportPublishError::Changed => ExportStatusDetail::DestinationChanged,
+        ExportPublishError::Io(err) => ExportStatusDetail::WriteFailed {
+            path: dest.display().to_string(),
+            detail: err.to_string(),
+        },
     })
 }
 
@@ -1893,23 +2048,28 @@ fn write_export_under_lock(
     dest: &Path,
     bytes: &[u8],
     expected: &ExportWitness,
-    catalog: Option<&Catalog>,
-) -> Result<(), String> {
-    let Some(_guard) = SaveLockGuard::try_acquire_destination(dest)
-        .map_err(|err| export_file_error(dest, &err.to_string(), catalog))?
+) -> Result<(), ExportStatusDetail> {
+    let Some(_guard) = SaveLockGuard::try_acquire_destination(dest).map_err(|err| {
+        ExportStatusDetail::WriteFailed {
+            path: dest.display().to_string(),
+            detail: err.to_string(),
+        }
+    })?
     else {
-        return Err(export_destination_busy(catalog));
+        return Err(ExportStatusDetail::DestinationBusy);
     };
-    // The lock is never held while evaluating export filters or waiting for the FPS picker.
-    // Compare the picker-time version or absence and keep the lock through publication.
-    if !DiskStamp::matches_overwrite_path(expected.as_ref(), dest)
-        .map_err(|err| export_file_error(dest, &err.to_string(), catalog))?
-    {
-        return Err(export_destination_changed(catalog));
+    if !DiskStamp::matches_overwrite_path(expected.as_ref(), dest).map_err(|err| {
+        ExportStatusDetail::WriteFailed {
+            path: dest.display().to_string(),
+            detail: err.to_string(),
+        }
+    })? {
+        return Err(ExportStatusDetail::DestinationChanged);
     }
-    // Export does not need a new disk stamp after durability and rename succeed.
-    autosave::write_atomic(dest, bytes)
-        .map_err(|err| export_file_error(dest, &err.to_string(), catalog))
+    autosave::write_atomic(dest, bytes).map_err(|err| ExportStatusDetail::WriteFailed {
+        path: dest.display().to_string(),
+        detail: err.to_string(),
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -1921,6 +2081,60 @@ struct ExportWriteTarget<'a> {
     expected_dest: &'a ExportWitness,
 }
 
+fn write_exported_bytes_inner(
+    transformed: &ScriptFile,
+    output_events: usize,
+    target: ExportWriteTarget<'_>,
+) -> Result<(ExportDialogAction, ExportStatusDetail), ExportStatusDetail> {
+    let bytes =
+        serialize_bytes_in_format(transformed, target.fmt, target.fps, target.encoding_label)
+            .map_err(ExportStatusDetail::RawError)?;
+    write_export_under_lock(target.dest, &bytes, target.expected_dest)?;
+    let disp = target.dest.display().to_string();
+    let webvtt_forced_utf8 = target.fmt == ExportFormat::WebVtt
+        && !resolve_export_encoding_label(target.encoding_label).eq_ignore_ascii_case("UTF-8");
+    let detail = ExportStatusDetail::Exported {
+        path: disp.clone(),
+        lines: output_events,
+        webvtt_forced_utf8,
+    };
+    Ok((
+        ExportDialogAction::Exported {
+            path_display: disp,
+            lines: output_events,
+        },
+        detail,
+    ))
+}
+
+fn write_exported_bytes_state_result(
+    state: &mut ExportDialogState,
+    transformed: &ScriptFile,
+    output_events: usize,
+    target: ExportWriteTarget<'_>,
+    catalog: &Catalog,
+) -> Result<ExportDialogAction, String> {
+    match write_exported_bytes_inner(transformed, output_events, target) {
+        Ok((action, detail)) => {
+            state.set_tracked_status(detail, catalog);
+            Ok(action)
+        }
+        Err(detail) => Err(state.set_tracked_status(detail, catalog)),
+    }
+}
+
+fn write_exported_bytes_state(
+    state: &mut ExportDialogState,
+    transformed: &ScriptFile,
+    output_events: usize,
+    target: ExportWriteTarget<'_>,
+    catalog: &Catalog,
+) -> ExportDialogAction {
+    write_exported_bytes_state_result(state, transformed, output_events, target, catalog)
+        .unwrap_or(ExportDialogAction::None)
+}
+
+#[cfg(test)]
 fn write_exported_bytes_result(
     status_message: &mut Option<String>,
     transformed: &ScriptFile,
@@ -1928,55 +2142,17 @@ fn write_exported_bytes_result(
     target: ExportWriteTarget<'_>,
     catalog: &Catalog,
 ) -> Result<ExportDialogAction, String> {
-    match serialize_bytes_in_format(transformed, target.fmt, target.fps, target.encoding_label) {
-        Ok(bytes) => {
-            match write_export_under_lock(target.dest, &bytes, target.expected_dest, Some(catalog))
-            {
-                Ok(()) => {
-                    let disp = target.dest.display().to_string();
-                    let lines_str = output_events.to_string();
-                    let mut msg = String::new();
-                    if !catalog.format_into(
-                        "status-exported-lines",
-                        &[("lines", &lines_str), ("path", &disp)],
-                        &mut msg,
-                    ) {
-                        msg = format!("Exported {output_events} line(s) to {disp}");
-                    }
-                    if target.fmt == ExportFormat::WebVtt
-                        && !resolve_export_encoding_label(target.encoding_label)
-                            .eq_ignore_ascii_case("UTF-8")
-                    {
-                        msg.push_str(" (WebVTT: UTF-8)");
-                    }
-                    *status_message = Some(msg);
-                    Ok(ExportDialogAction::Exported {
-                        path_display: disp,
-                        lines: output_events,
-                    })
-                }
-                Err(err) => {
-                    *status_message = Some(err.clone());
-                    Err(err)
-                }
-            }
+    match write_exported_bytes_inner(transformed, output_events, target) {
+        Ok((action, detail)) => {
+            *status_message = Some(detail.render(catalog));
+            Ok(action)
         }
-        Err(err) => {
+        Err(detail) => {
+            let err = detail.render(catalog);
             *status_message = Some(err.clone());
             Err(err)
         }
     }
-}
-
-fn write_exported_bytes(
-    status_message: &mut Option<String>,
-    transformed: &ScriptFile,
-    output_events: usize,
-    target: ExportWriteTarget<'_>,
-    catalog: &Catalog,
-) -> ExportDialogAction {
-    write_exported_bytes_result(status_message, transformed, output_events, target, catalog)
-        .unwrap_or(ExportDialogAction::None)
 }
 
 /// Finishes a pending `MicroDVD` (`.sub`) export once the user confirms FPS in the 12-choice modal.
@@ -2007,8 +2183,8 @@ pub fn confirm_pending_microdvd_export(
         (24_000.0 / 1_001.0, None)
     };
     let target_script = mapped_script.as_ref().unwrap_or(&pending.transformed);
-    write_exported_bytes(
-        &mut state.status_message,
+    write_exported_bytes_state(
+        state,
         target_script,
         pending.summary.output_events,
         ExportWriteTarget {
@@ -2032,8 +2208,7 @@ pub fn complete_export_to_path(
     runners: &mut ExportFilterRunners<'_>,
     dest: PathBuf,
 ) -> ExportDialogAction {
-    let Ok(expected_dest) = observe_export_destination(&mut state.status_message, &dest, catalog)
-    else {
+    let Ok(expected_dest) = observe_export_destination_state(state, &dest, catalog) else {
         return ExportDialogAction::None;
     };
     complete_export_to_observed_path(
@@ -2082,14 +2257,14 @@ fn complete_export_to_observed_path(
                 });
                 return ExportDialogAction::None;
             }
-            write_exported_bytes(
-                &mut state.status_message,
+            write_exported_bytes_state(
+                state,
                 &transformed,
                 summary.output_events,
                 ExportWriteTarget {
                     fmt,
                     fps: state.options.framerate.output_fps,
-                    encoding_label: &state.text_encoding,
+                    encoding_label: &state.text_encoding.clone(),
                     dest: &dest,
                     expected_dest: &expected_dest,
                 },
@@ -2097,7 +2272,7 @@ fn complete_export_to_observed_path(
             )
         }
         Err(err) => {
-            state.status_message = Some(err);
+            state.set_tracked_status(ExportStatusDetail::RawError(err), catalog);
             ExportDialogAction::None
         }
     }
@@ -2112,7 +2287,7 @@ fn queue_windows_export_destination(
     runners: &mut ExportFilterRunners<'_>,
     dest: PathBuf,
 ) -> ExportDialogAction {
-    let Ok(witness) = observe_export_destination(&mut state.status_message, &dest, catalog) else {
+    let Ok(witness) = observe_export_destination_state(state, &dest, catalog) else {
         return ExportDialogAction::None;
     };
     if witness.existed() {
@@ -2138,6 +2313,60 @@ fn respond_to_export_overwrite(
     complete_export_to_observed_path(state, script, timecodes, catalog, runners, dest, witness)
 }
 
+/// Returns the localized multi-format Export file-picker filter list (`All Supported Formats` plus
+/// every individual subtitle export format).
+#[must_use]
+pub fn localized_export_file_filters(catalog: &Catalog) -> Vec<(&str, &'static [&'static str])> {
+    let all_label = catalog
+        .get("dlg-pick-all-supported-formats")
+        .unwrap_or("All Supported Formats");
+    vec![
+        (
+            all_label,
+            &[
+                "ass",
+                "stl",
+                "encore.txt",
+                "sub",
+                "srt",
+                "ssa",
+                "ttxt",
+                "txt",
+                "vtt",
+                "transtation.txt",
+            ],
+        ),
+        (ExportFormat::Ass.localized_filter_name(catalog), &["ass"]),
+        (ExportFormat::Ssa.localized_filter_name(catalog), &["ssa"]),
+        (ExportFormat::Srt.localized_filter_name(catalog), &["srt"]),
+        (
+            ExportFormat::MicroDvd.localized_filter_name(catalog),
+            &["sub"],
+        ),
+        (
+            ExportFormat::PlainText.localized_filter_name(catalog),
+            &["txt"],
+        ),
+        (ExportFormat::Ttxt.localized_filter_name(catalog), &["ttxt"]),
+        (
+            ExportFormat::WebVtt.localized_filter_name(catalog),
+            &["vtt"],
+        ),
+        (
+            ExportFormat::EbuStl.localized_filter_name(catalog),
+            &["stl"],
+        ),
+        (
+            ExportFormat::Encore.localized_filter_name(catalog),
+            &["encore.txt"],
+        ),
+        (
+            ExportFormat::TranStation.localized_filter_name(catalog),
+            &["transtation.txt"],
+        ),
+    ]
+}
+
 /// Selects an Export path using the host hook; Windows asks only after observing the target.
 pub fn pick_export_path(
     hook: &dyn crate::NativeFileDialogHook,
@@ -2151,27 +2380,31 @@ pub fn pick_export_path(
     let title = catalog
         .get("dlg-pick-export-subtitles")
         .unwrap_or("Export Subtitles");
+    // Expand empty or legacy single-entry catch-all filters into full localized per-format choices.
+    let expanded_filters;
+    let effective_filters: &[(&str, &[&str])] =
+        if filters.is_empty() || (filters.len() == 1 && filters[0].1.len() >= 10) {
+            expanded_filters = localized_export_file_filters(catalog);
+            &expanded_filters
+        } else {
+            filters
+        };
     #[cfg(windows)]
     {
-        match hook.pick_export_destination(title, None, filters) {
+        match hook.pick_export_destination(title, None, effective_filters) {
             Ok(Some(dest)) => {
                 queue_windows_export_destination(state, script, timecodes, catalog, runners, dest)
             }
             Ok(None) => ExportDialogAction::None,
             Err(detail) => {
-                let mut msg = String::new();
-                if !catalog.format_into("dlg-export-picker-failed", &[("error", &detail)], &mut msg)
-                {
-                    msg = format!("Could not select an export file: {detail}");
-                }
-                state.status_message = Some(msg);
+                state.set_tracked_status(ExportStatusDetail::PickerFailed { detail }, catalog);
                 ExportDialogAction::None
             }
         }
     }
     #[cfg(not(windows))]
     {
-        hook.save_file(title, None, filters)
+        hook.save_file(title, None, effective_filters)
             .map_or(ExportDialogAction::None, |dest| {
                 complete_export_to_path(state, script, timecodes, catalog, runners, dest)
             })
@@ -2191,52 +2424,7 @@ fn trigger_native_export(
     let Some(hook) = crate::native_file_dialog_hook() else {
         return ExportDialogAction::RequestSavePath;
     };
-    let all_label = catalog
-        .get("dlg-pick-all-supported-formats")
-        .unwrap_or("All Supported Formats");
-    let mut filters: Vec<(&str, &[&str])> = Vec::with_capacity(ExportFormat::ALL.len() + 1);
-    filters.push((
-        all_label,
-        &[
-            "ass",
-            "stl",
-            "encore.txt",
-            "sub",
-            "srt",
-            "ssa",
-            "ttxt",
-            "txt",
-            "vtt",
-            "transtation.txt",
-        ],
-    ));
-    let fmt_exts: [(&str, [&str; 1]); 10] = [
-        (ExportFormat::Ass.localized_filter_name(catalog), ["ass"]),
-        (ExportFormat::Ssa.localized_filter_name(catalog), ["ssa"]),
-        (ExportFormat::Srt.localized_filter_name(catalog), ["srt"]),
-        (
-            ExportFormat::MicroDvd.localized_filter_name(catalog),
-            ["sub"],
-        ),
-        (
-            ExportFormat::PlainText.localized_filter_name(catalog),
-            ["txt"],
-        ),
-        (ExportFormat::Ttxt.localized_filter_name(catalog), ["ttxt"]),
-        (ExportFormat::WebVtt.localized_filter_name(catalog), ["vtt"]),
-        (ExportFormat::EbuStl.localized_filter_name(catalog), ["stl"]),
-        (
-            ExportFormat::Encore.localized_filter_name(catalog),
-            ["encore.txt"],
-        ),
-        (
-            ExportFormat::TranStation.localized_filter_name(catalog),
-            ["transtation.txt"],
-        ),
-    ];
-    for (lbl, exts) in &fmt_exts {
-        filters.push((lbl, exts.as_slice()));
-    }
+    let filters = localized_export_file_filters(catalog);
     pick_export_path(
         hook.as_ref(),
         state,
@@ -3198,6 +3386,11 @@ fn show_export_overwrite_modal(
     let title = catalog
         .get("dlg-export-overwrite-title")
         .unwrap_or("Replace export file?");
+    let close_label = catalog.get("btn-close").unwrap_or("Close");
+    let replace_lbl = catalog
+        .get("dlg-export-overwrite-replace")
+        .unwrap_or("Replace");
+    let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
     let mut message = String::new();
     if !catalog.format_into(
         "dlg-export-overwrite-body",
@@ -3206,31 +3399,36 @@ fn show_export_overwrite_modal(
     ) {
         message = format!("A file already exists at {path}. Replace it?");
     }
-    let modal = egui::Modal::new(egui::Id::unique("hlouis_export_overwrite_confirm")).show(
-        ui.ctx(),
+
+    let mut replace = false;
+    let mut cancel = false;
+    let (_, closed_x) = ui_theme::show_submodal_dialog_window(
+        ui,
+        ui.make_persistent_id("hlouis_export_overwrite_confirm"),
+        title,
+        close_label,
+        egui::Vec2::new(420.0, 150.0),
+        false,
         |ui| {
-            ui.set_max_width(420.0);
-            ui.heading(title);
-            ui.label(message);
-            ui.horizontal(|ui| {
-                let cancel = ui
-                    .button(catalog.get("btn-cancel").unwrap_or("Cancel"))
-                    .clicked();
-                let replace = ui
-                    .button(
-                        catalog
-                            .get("dlg-export-overwrite-replace")
-                            .unwrap_or("Replace"),
-                    )
-                    .clicked();
-                (cancel, replace)
-            })
-            .inner
+            ui.add(egui::Label::new(message).wrap());
+            ui.add_space(8.0);
+            let [replace_c, cancel_c] = ui_theme::dialog_footer_buttons(
+                ui,
+                [(replace_lbl, true, true), (cancel_lbl, true, false)],
+            );
+            if replace_c {
+                replace = true;
+            } else if cancel_c {
+                cancel = true;
+            } else if ui.is_enabled() {
+                cancel = ui_theme::modal::consume_dialog_key(ui, false, Key::Escape);
+            }
         },
     );
-    let (cancel, replace) = modal.inner;
-    if replace || cancel || modal.should_close() {
-        respond_to_export_overwrite(state, script, timecodes, catalog, runners, replace)
+
+    let accepted = replace && !cancel && !closed_x;
+    if accepted || cancel || closed_x {
+        respond_to_export_overwrite(state, script, timecodes, catalog, runners, accepted)
     } else {
         ExportDialogAction::None
     }
@@ -3267,6 +3465,7 @@ pub fn show_export_dialog_with_runners(
     catalog: &Catalog,
     mut runners: ExportFilterRunners<'_>,
 ) -> ExportDialogAction {
+    state.sync_locale_status(catalog);
     let mut action = ExportDialogAction::None;
     let has_submodal = state.pending_microdvd.is_some();
     #[cfg(windows)]
@@ -3436,7 +3635,11 @@ pub fn show_export_dialog_with_runners(
                     );
 
                     if let Some(ref msg) = state.status_message {
-                        ui.add(egui::Label::new(egui::RichText::new(msg).small()).wrap());
+                        let mut text = egui::RichText::new(msg).small();
+                        if state.status_is_error() {
+                            text = text.color(ui.visuals().error_fg_color);
+                        }
+                        ui.add(egui::Label::new(text).wrap());
                     } else {
                         ui.allocate_exact_size(egui::Vec2::new(1.0, 18.0), egui::Sense::hover());
                     }
@@ -3469,7 +3672,7 @@ pub fn show_export_dialog_with_runners(
             }
         } else if action == ExportDialogAction::None && !popup_open_now {
             let non_text_focused =
-                ui.ctx().memory(|m| m.focused().is_some()) && !ui.ctx().egui_wants_keyboard_input();
+                ui.ctx().memory(|m| m.focused().is_some()) && !ui.ctx().text_edit_focused();
             if enter_pressed
                 && !non_text_focused
                 && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
@@ -3483,6 +3686,10 @@ pub fn show_export_dialog_with_runners(
         }
     }
 
+    if action == ExportDialogAction::Close {
+        state.clear_status();
+    }
+
     action
 }
 
@@ -3490,6 +3697,7 @@ pub fn show_export_dialog_with_runners(
 mod tests {
     use super::*;
     use ass_core::{AssEvent, AssTime};
+    use egui_kittest::kittest::NodeT as _;
     use std::fs;
 
     #[test]
@@ -4454,8 +4662,9 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{\\k50}ha{\\k50}lo{\\k5
                 .expect("reserve destination")
                 .expect("first writer holds lock");
 
-            let err = write_export_under_lock(&path, b"new bytes", &witness, Some(&catalog))
-                .expect_err("busy Export must not write");
+            let err = write_export_under_lock(&path, b"new bytes", &witness)
+                .expect_err("busy Export must not write")
+                .render(&catalog);
             assert_eq!(err, wording);
             assert_eq!(catalog.get("export-destination-busy"), Some(wording));
             assert_eq!(fs::read(&path).expect("original survives"), b"original");
@@ -4483,8 +4692,9 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{\\k50}ha{\\k50}lo{\\k5
                 capture_export_destination(&path, Some(&catalog)).expect("observe destination");
             autosave::write_atomic(&path, b"newer version").expect("another writer published");
 
-            let err = write_export_under_lock(&path, b"new bytes", &witness, Some(&catalog))
-                .expect_err("stale Export must not write");
+            let err = write_export_under_lock(&path, b"new bytes", &witness)
+                .expect_err("stale Export must not write")
+                .render(&catalog);
             assert_eq!(err, wording);
             assert_eq!(catalog.get("export-destination-changed"), Some(wording));
             assert_eq!(
@@ -4921,7 +5131,8 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{\\k50}ha{\\k50}lo{\\k5
         let mapped = apply_microdvd_vfr_timestamps(&vfr_script, &vfr_tc, 25.0);
         let mapped_ev = mapped.events().next().expect("ev");
         assert_eq!(mapped_ev.start().as_cs(), 8);
-        assert_eq!(mapped_ev.end().as_cs(), 12);
+        // Frame 3 @ 25fps midpoint (`140ms` = 14 cs) rather than ambiguous boundary `12` (`120ms`).
+        assert_eq!(mapped_ev.end().as_cs(), 14);
         let microdvd_out =
             serialize_in_format(&mapped, ExportFormat::MicroDvd, 25.0).expect("microdvd serialize");
         assert!(
@@ -4994,6 +5205,628 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{\\k50}ha{\\k50}lo{\\k5
         assert!(
             ntsc_sub.contains("{5}{6}NTSC VFR"),
             "NTSC VFR [200ms, 400ms) must export exact frames {{5}}{{6}}, got: {ntsc_sub}"
+        );
+    }
+
+    #[test]
+    fn ass09_microdvd_vfr_end_timestamp_avoids_ambiguous_frame_boundary() {
+        // Under ASS-09's exact-boundary fix (`ass_end_time_to_frame(120ms, 25fps) == 2`),
+        // exporting frame 3 at `25.0` fps must place `end` strictly inside frame 3's midpoint
+        // (`140ms` = 14 cs) instead of emitting the ambiguous `120ms` (`12` cs) boundary.
+        let vfr_tc = Timecodes::from_vfr_ms(vec![0, 40, 80, 180, 280]).expect("vfr");
+        let vfr_script = ass_core::parse_ass(
+            "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+             Dialogue: 0,0:00:00.08,0:00:00.28,Default,,0,0,0,,VFR Line\n",
+        )
+        .value;
+        let mapped = apply_microdvd_vfr_timestamps(&vfr_script, &vfr_tc, 25.0);
+        let mapped_ev = mapped.events().next().expect("ev");
+        assert_eq!(mapped_ev.start().as_cs(), 8);
+        assert_eq!(
+            mapped_ev.end().as_ms(),
+            140,
+            "VFR MicroDVD end frame 3 @ 25fps must sit at midpoint 140ms (14 cs), not ambiguous boundary 120ms"
+        );
+        let microdvd_out =
+            serialize_in_format(&mapped, ExportFormat::MicroDvd, 25.0).expect("microdvd serialize");
+        assert!(
+            microdvd_out.contains("{2}{3}VFR Line"),
+            "expected {{2}}{{3}}VFR Line, got: {microdvd_out}"
+        );
+    }
+
+    #[test]
+    fn file_new08_09_export_status_retranslates_and_webvtt_note_is_localized() {
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dest = dir.path().join("localized_cue.vtt");
+        let script = encoding_fixture("Vi\u{1ec7}t Nam", false);
+        let cat_en = Catalog::for_locale(Locale::En);
+        let cat_vi = Catalog::for_locale(Locale::Vi);
+
+        let mut init_state = ExportDialogState {
+            text_encoding: "Windows-1252".to_owned(),
+            headless_no_rfd: true,
+            ..ExportDialogState::default()
+        };
+        let act = complete_export_to_path(
+            &mut init_state,
+            &script,
+            None,
+            &cat_en,
+            &mut ExportFilterRunners::default(),
+            dest.clone(),
+        );
+        assert!(matches!(act, ExportDialogAction::Exported { lines: 1, .. }));
+        let en_status = init_state.status_message.clone().expect("EN export status");
+        assert!(
+            en_status.contains("Exported") && en_status.contains("UTF-8"),
+            "{en_status}"
+        );
+
+        let shared = Rc::new(RefCell::new((init_state, cat_en, ExportDialogAction::None)));
+        let ui_shared = Rc::clone(&shared);
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+        let mut fonts_set = false;
+        let mut h = Harness::builder()
+            .with_size(Vec2::new(620.0, 480.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !fonts_set {
+                    ui.ctx().set_fonts(fonts.clone());
+                    fonts_set = true;
+                }
+                let mut g = ui_shared.borrow_mut();
+                let cat = g.1.clone();
+                let a = show_export_dialog_with_runners(
+                    ui,
+                    &mut g.0,
+                    &script,
+                    None,
+                    &cat,
+                    ExportFilterRunners::default(),
+                );
+                if a != ExportDialogAction::None {
+                    g.2 = a;
+                }
+            });
+        h.run();
+
+        // Switch EN -> VI: exported status and WebVTT UTF-8 note must retranslate cleanly.
+        shared.borrow_mut().1 = cat_vi.clone();
+        h.run();
+        let vi_status = shared
+            .borrow()
+            .0
+            .status_message
+            .clone()
+            .expect("VI export status");
+        assert!(
+            !vi_status.contains("Exported") && !vi_status.contains(" (WebVTT: UTF-8)"),
+            "ExportDialogState.status_message leaked stale English or hardcoded WebVTT note in VI: {vi_status}"
+        );
+        assert!(vi_status.contains("UTF-8"), "{vi_status}");
+        assert!(
+            vi_status.contains(&dest.display().to_string()),
+            "{vi_status}"
+        );
+
+        let cancel_lbl = cat_vi.get("btn-cancel").unwrap_or("Cancel").to_owned();
+        h.get_by_label(&cancel_lbl).click();
+        h.run();
+        assert_eq!(shared.borrow().2, ExportDialogAction::Close);
+        assert!(
+            shared.borrow().0.status_message.is_none(),
+            "closing Export left stale status: {:?}",
+            shared.borrow().0.status_message
+        );
+    }
+
+    #[test]
+    fn file_new08_pick_export_path_expands_catchall_to_localized_multiformat_filters() {
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct CaptureFiltersHook {
+            seen_labels: Mutex<Vec<String>>,
+        }
+
+        impl crate::NativeFileDialogHook for CaptureFiltersHook {
+            fn pick_files(&self, _: &str, _: &[(&str, &[&str])]) -> Vec<PathBuf> {
+                Vec::new()
+            }
+
+            fn save_file(
+                &self,
+                _: &str,
+                _: Option<&str>,
+                filters: &[(&str, &[&str])],
+            ) -> Option<PathBuf> {
+                *self.seen_labels.lock().expect("seen_labels") = filters
+                    .iter()
+                    .map(|(label, _)| (*label).to_owned())
+                    .collect();
+                None
+            }
+
+            #[cfg(windows)]
+            fn pick_export_destination(
+                &self,
+                _: &str,
+                _: Option<&str>,
+                filters: &[(&str, &[&str])],
+            ) -> Result<Option<PathBuf>, String> {
+                *self.seen_labels.lock().expect("seen_labels") = filters
+                    .iter()
+                    .map(|(label, _)| (*label).to_owned())
+                    .collect();
+                Ok(None)
+            }
+        }
+
+        let hook = CaptureFiltersHook::default();
+        let mut state = ExportDialogState::default();
+        let script = ScriptFile::new_default();
+        let cat_vi = Catalog::for_locale(Locale::Vi);
+        let mut runners = ExportFilterRunners::default();
+        let catchall = &[(
+            "Tất cả định dạng được hỗ trợ",
+            &[
+                "ass",
+                "stl",
+                "encore.txt",
+                "sub",
+                "srt",
+                "ssa",
+                "ttxt",
+                "txt",
+                "vtt",
+                "transtation.txt",
+            ][..],
+        )];
+        let act = pick_export_path(
+            &hook,
+            &mut state,
+            &script,
+            None,
+            &cat_vi,
+            &mut runners,
+            catchall,
+        );
+        assert_eq!(act, ExportDialogAction::None);
+        let labels = hook.seen_labels.lock().expect("seen_labels");
+        assert_eq!(labels.len(), ExportFormat::ALL.len() + 1);
+        assert_eq!(labels[0], "Tất cả định dạng được hỗ trợ");
+        assert!(labels.iter().any(|l| l.contains("Văn bản thuần (*.txt)")));
+        assert!(labels.iter().any(|l| l.contains("SubRip (*.srt)")));
+    }
+
+    #[cfg(windows)]
+    fn reseed_overwrite_prompt(
+        picker: &PathOnlyPicker,
+        state: &mut ExportDialogState,
+        script: &ScriptFile,
+        cat: &Catalog,
+        runners: &mut ExportFilterRunners<'_>,
+    ) {
+        assert_eq!(
+            pick_export_path(picker, state, script, None, cat, runners, &[]),
+            ExportDialogAction::None
+        );
+        assert!(state.pending_overwrite.is_some());
+    }
+
+    #[cfg(windows)]
+    struct OverwriteCase<'a> {
+        picker: &'a PathOnlyPicker,
+        script: &'a ScriptFile,
+        cat: &'a Catalog,
+        path: &'a Path,
+        close_lbl: &'a str,
+        cancel_lbl: &'a str,
+    }
+
+    #[cfg(windows)]
+    fn assert_overwrite_cancel_paths(
+        case: &OverwriteCase<'_>,
+        shared: &std::rc::Rc<std::cell::RefCell<(ExportDialogState, Vec<ExportDialogAction>)>>,
+        h: &mut egui_kittest::Harness<'_>,
+        runners: &mut ExportFilterRunners<'_>,
+    ) {
+        use egui::Key;
+        use egui_kittest::kittest::Queryable as _;
+
+        // Stray Enter must NOT accidentally confirm destructive overwrite.
+        h.key_press(Key::Enter);
+        h.run();
+        assert!(shared.borrow().0.pending_overwrite.is_some());
+        assert_eq!(
+            fs::read(case.path).expect("read after Enter"),
+            b"keep original"
+        );
+
+        // Escape cancels overwrite cleanly.
+        h.key_press(Key::Escape);
+        h.run();
+        assert!(shared.borrow().0.pending_overwrite.is_none());
+        assert_eq!(
+            fs::read(case.path).expect("read after Escape"),
+            b"keep original"
+        );
+
+        // Re-seed overwrite prompt and test title-bar Close (`X`).
+        reseed_overwrite_prompt(
+            case.picker,
+            &mut shared.borrow_mut().0,
+            case.script,
+            case.cat,
+            runners,
+        );
+        h.run();
+        h.get_by_label(case.close_lbl).click();
+        h.run();
+        assert!(shared.borrow().0.pending_overwrite.is_none());
+        assert_eq!(
+            fs::read(case.path).expect("read after Close X"),
+            b"keep original"
+        );
+
+        // Re-seed and test footer Cancel button.
+        reseed_overwrite_prompt(
+            case.picker,
+            &mut shared.borrow_mut().0,
+            case.script,
+            case.cat,
+            runners,
+        );
+        h.run();
+        let cancel_btn = h
+            .query_all_by_label(case.cancel_lbl)
+            .find(|node| !node.accesskit_node().is_disabled())
+            .expect("enabled overwrite Cancel button");
+        cancel_btn.click();
+        h.run();
+        assert!(shared.borrow().0.pending_overwrite.is_none());
+        assert_eq!(
+            fs::read(case.path).expect("read after Cancel"),
+            b"keep original"
+        );
+    }
+
+    #[cfg(windows)]
+    fn assert_export_overwrite_locale_cycle(locale: Locale) {
+        use egui::Vec2;
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable as _;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let dir = tempfile::tempdir().expect("overwrite modal fixture");
+        let path = dir.path().join("existing.ass");
+        fs::write(&path, b"keep original").expect("seed existing file");
+
+        let picker = PathOnlyPicker(path.clone());
+        let cat = Catalog::for_locale(locale);
+        let mut script = ScriptFile::new_default();
+        script
+            .ensure_events_section_mut()
+            .push_event(AssEvent::dialogue(
+                AssTime::ZERO,
+                AssTime::from_cs(150),
+                "overwrite test",
+            ));
+
+        let mut init_state = ExportDialogState {
+            headless_no_rfd: true,
+            ..ExportDialogState::default()
+        };
+        let mut runners = ExportFilterRunners::default();
+        reseed_overwrite_prompt(&picker, &mut init_state, &script, &cat, &mut runners);
+
+        let close_lbl = cat.get("btn-close").unwrap_or("Close").to_owned();
+        let cancel_lbl = cat.get("btn-cancel").unwrap_or("Cancel").to_owned();
+        let replace_lbl = cat
+            .get("dlg-export-overwrite-replace")
+            .unwrap_or("Replace")
+            .to_owned();
+
+        let shared = Rc::new(RefCell::new((init_state, Vec::<ExportDialogAction>::new())));
+        let ui_shared = Rc::clone(&shared);
+        let script_ui = script.clone();
+        let cat_ui = cat.clone();
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+        let mut fonts_set = false;
+        let mut h = Harness::builder()
+            .with_size(Vec2::new(620.0, 440.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !fonts_set {
+                    ui.ctx().set_fonts(fonts.clone());
+                    fonts_set = true;
+                }
+                let (st, acts) = &mut *ui_shared.borrow_mut();
+                let act = show_export_dialog_with_runners(
+                    ui,
+                    st,
+                    &script_ui,
+                    None,
+                    &cat_ui,
+                    ExportFilterRunners::default(),
+                );
+                if act != ExportDialogAction::None {
+                    acts.push(act);
+                }
+            });
+        h.run();
+
+        assert!(
+            h.query_by_label_contains("existing.ass").is_some(),
+            "{locale:?}: expected target path in prompt body"
+        );
+        assert!(
+            h.query_by_label(&replace_lbl).is_some(),
+            "{locale:?}: expected Replace footer button `{replace_lbl}`"
+        );
+        assert!(
+            h.query_by_label(&close_lbl).is_some(),
+            "{locale:?}: Obsidian submodal header close button `{close_lbl}` must be present"
+        );
+
+        let case = OverwriteCase {
+            picker: &picker,
+            script: &script,
+            cat: &cat,
+            path: &path,
+            close_lbl: &close_lbl,
+            cancel_lbl: &cancel_lbl,
+        };
+        assert_overwrite_cancel_paths(&case, &shared, &mut h, &mut runners);
+
+        // Re-seed and test footer Replace button commits overwrite.
+        reseed_overwrite_prompt(
+            &picker,
+            &mut shared.borrow_mut().0,
+            &script,
+            &cat,
+            &mut runners,
+        );
+        h.run();
+        h.get_by_label(&replace_lbl).click();
+        h.run();
+        assert!(shared.borrow().0.pending_overwrite.is_none());
+        assert!(matches!(
+            shared.borrow().1.last(),
+            Some(ExportDialogAction::Exported { lines: 1, .. })
+        ));
+        assert!(
+            fs::read_to_string(&path)
+                .expect("read replaced file")
+                .contains("overwrite test")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn export_overwrite_modal_uses_obsidian_submodal_and_blocks_stray_enter() {
+        for locale in [Locale::En, Locale::Vi] {
+            assert_export_overwrite_locale_cycle(locale);
+        }
+    }
+
+    #[test]
+    fn export_dialog_enter_on_open_does_not_double_activate_checkbox_and_export() {
+        use egui::{Key, Vec2};
+        use egui_kittest::Harness;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let script = ScriptFile::new_default();
+        let cat = Catalog::for_locale(Locale::En);
+        let init_state = ExportDialogState::default();
+        assert!(!init_state.filters[0].enabled);
+
+        let shared = Rc::new(RefCell::new((
+            false,
+            init_state,
+            Vec::<ExportDialogAction>::new(),
+        )));
+        let ui_shared = Rc::clone(&shared);
+        let script_ui = script;
+        let cat_ui = cat;
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+        let mut fonts_set = false;
+        let mut h = Harness::builder()
+            .with_size(Vec2::new(620.0, 440.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !fonts_set {
+                    ui.ctx().set_fonts(fonts.clone());
+                    fonts_set = true;
+                }
+                let (open, st, acts) = &mut *ui_shared.borrow_mut();
+                if !*open {
+                    return;
+                }
+                let act = show_export_dialog_with_runners(
+                    ui,
+                    st,
+                    &script_ui,
+                    None,
+                    &cat_ui,
+                    ExportFilterRunners::default(),
+                );
+                if act != ExportDialogAction::None {
+                    acts.push(act);
+                }
+            });
+        // Advance cumulative_pass_nr > 1 before opening dialog (matches real app host).
+        h.run();
+        shared.borrow_mut().0 = true;
+        h.run();
+
+        // Pressing Enter immediately after opening (when Karaoke template checkbox holds focus)
+        // must NEVER both enable Karaoke template AND trigger export in the same keypress.
+        h.key_press(Key::Enter);
+        h.run();
+        let both_fired = shared.borrow().1.filters[0].enabled
+            && shared
+                .borrow()
+                .2
+                .contains(&ExportDialogAction::RequestSavePath);
+        assert!(
+            !both_fired,
+            "Enter on dialog open double-activated both Karaoke template checkbox and Export: filters={:?}, actions={:?}",
+            shared.borrow().1.filters,
+            shared.borrow().2
+        );
+        assert!(
+            !shared
+                .borrow()
+                .2
+                .contains(&ExportDialogAction::RequestSavePath),
+            "Enter while checkbox has focus must not launch Export simultaneously: {:?}",
+            shared.borrow().2
+        );
+
+        // When no non-text control is focused, pressing Enter submits export cleanly.
+        h.ctx.memory_mut(|m| {
+            if let Some(id) = m.focused() {
+                m.surrender_focus(id);
+            }
+        });
+        shared.borrow_mut().2.clear();
+        shared.borrow_mut().1.filters[0].enabled = false;
+        h.run();
+        h.key_press(Key::Enter);
+        h.run();
+        assert_eq!(
+            shared.borrow().2.last(),
+            Some(&ExportDialogAction::RequestSavePath)
+        );
+        assert!(!shared.borrow().1.filters[0].enabled);
+    }
+
+    fn status_shapes_have_color(
+        shapes: &[egui::epaint::ClippedShape],
+        needle: &str,
+        expected: Color32,
+    ) -> bool {
+        fn visit(shape: &Shape, needle: &str, expected: Color32) -> bool {
+            match shape {
+                Shape::Text(ts) => {
+                    ts.galley.text().contains(needle)
+                        && (ts.override_text_color == Some(expected)
+                            || ts
+                                .galley
+                                .job
+                                .sections
+                                .iter()
+                                .any(|sec| sec.format.color == expected))
+                }
+                Shape::Vec(v) => v.iter().any(|s| visit(s, needle, expected)),
+                _ => false,
+            }
+        }
+        shapes.iter().any(|cs| visit(&cs.shape, needle, expected))
+    }
+
+    #[test]
+    fn export_status_message_renders_errors_in_error_color_and_success_in_non_error_color() {
+        let mut script = ScriptFile::new_default();
+        script
+            .ensure_events_section_mut()
+            .push_event(AssEvent::dialogue(
+                AssTime::ZERO,
+                AssTime::from_cs(150),
+                "Line",
+            ));
+        let cat = Catalog::for_locale(Locale::En);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dest = dir.path().join("status_color.srt");
+
+        let mut err_state = ExportDialogState {
+            headless_no_rfd: true,
+            ..ExportDialogState::default()
+        };
+        err_state.filters[1].enabled = true; // TransformFramerate
+        err_state.options.framerate.enabled = true;
+        err_state.options.framerate.mode = FramerateTransformMode::VfrToCfr; // fails when timecodes = None
+        assert_eq!(
+            complete_export_to_path(
+                &mut err_state,
+                &script,
+                None,
+                &cat,
+                &mut ExportFilterRunners::default(),
+                dest.clone(),
+            ),
+            ExportDialogAction::None
+        );
+        let err_msg = err_state.status_message.clone().expect("error status");
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(
+            &ui_theme::FontConfig::default(),
+        ));
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(640.0, 480.0),
+            )),
+            ..Default::default()
+        };
+        let mut out_err = ctx.run_ui(raw.clone(), |ui| {
+            let _ = show_export_dialog_with_runners(
+                ui,
+                &mut err_state,
+                &script,
+                None,
+                &cat,
+                ExportFilterRunners::default(),
+            );
+        });
+        out_err.textures_delta.clear();
+        let err_fg = ctx.global_style().visuals.error_fg_color;
+        let snippet = err_msg.chars().take(10).collect::<String>();
+        assert!(
+            status_shapes_have_color(&out_err.shapes, &snippet, err_fg),
+            "expected inline export error `{err_msg}` to render in error_fg_color {err_fg:?}"
+        );
+
+        // Successful export status must NOT use error foreground color.
+        let mut ok_state = ExportDialogState {
+            headless_no_rfd: true,
+            ..ExportDialogState::default()
+        };
+        assert!(matches!(
+            complete_export_to_path(
+                &mut ok_state,
+                &script,
+                None,
+                &cat,
+                &mut ExportFilterRunners::default(),
+                dest,
+            ),
+            ExportDialogAction::Exported { lines: 1, .. }
+        ));
+        let mut out_ok = ctx.run_ui(raw, |ui| {
+            let _ = show_export_dialog_with_runners(
+                ui,
+                &mut ok_state,
+                &script,
+                None,
+                &cat,
+                ExportFilterRunners::default(),
+            );
+        });
+        out_ok.textures_delta.clear();
+        assert!(
+            !status_shapes_have_color(&out_ok.shapes, "Exported 1", err_fg),
+            "success export status must not use error_fg_color"
         );
     }
 }
