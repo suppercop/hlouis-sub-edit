@@ -1050,3 +1050,89 @@ fn w24_live_19_20_transform_fps_vfr_without_video_and_video_status_updates() {
         );
     }
 }
+
+#[test]
+fn w24_closeout_host_auto01_and_zero_filter_open_tpp_and_tone_marks() {
+    // 1. BUG 2 (AUTO-01): Every Automation rewrite/apply command must refuse while a manual
+    //    Karaoke Timing syllable split draft is dirty (`auto_commit = false`).
+    {
+        let script = script_with_styles_and_rows(
+            &["Default"],
+            &[(100, 400, "Default", r"{\b1}Xin chao the gioi")],
+        );
+        let mut app = EditorApp::new_without_demo_media(script);
+        app.select_line(0);
+        app.shell.audio.karaoke_mode = true;
+        app.shell.audio.auto_commit = false;
+        let ev = app.shell.doc.script().events().next().expect("ev").clone();
+        let mut kara = ui_audio::KaraokeTimingController::from_event_with_text(0, &ev, ev.text());
+        kara.split_at(0, 3).expect("split_at");
+        assert!(kara.is_dirty());
+        app.shell.karaoke = Some(kara);
+
+        for cmd in [
+            "automation/strip_tags",
+            "automation/clean_tags",
+            "automation/auto_leadin",
+            "automation/select_overlaps",
+            "automation/template_doctor/fix_all",
+            "dialog/template_doctor/fix_all_safe",
+            "dialog/automation/fadeworks",
+            "dialog/automation/blur_glow",
+            "dialog/automation/clip_shape",
+            "dialog/kanji_timer/apply",
+        ] {
+            let err = app
+                .execute_command(cmd)
+                .expect_err("dirty karaoke draft must block Automation command");
+            assert!(
+                err.to_string()
+                    .contains("Commit or discard the pending karaoke timing"),
+                "unexpected error for {cmd}: {err}"
+            );
+        }
+        assert_eq!(
+            app.shell.doc.script().events().next().unwrap().text(),
+            r"{\b1}Xin chao the gioi"
+        );
+        let k = app.shell.karaoke.as_ref().expect("karaoke still intact");
+        assert!(k.is_dirty() && k.syllable_count() == 2);
+    }
+
+    // 2. BUG 4A: Already-open Timing Post-Processor (`dialog/tpp/apply`) and `edit/normalize_tone_marks`
+    //    must NOT mutate hidden rows when Quick Filter subsequently narrows to 0 visible rows.
+    {
+        let script = script_with_styles_and_rows(
+            &["Default"],
+            &[
+                (100, 200, "Default", "hoà bình thuỷ sản"),
+                (250, 400, "Default", r"{\b1}BoldHiddenTag"),
+            ],
+        );
+        let mut app = EditorApp::new_without_demo_media(script);
+        app.select_line(0);
+        app.execute_command("time/postprocess")
+            .expect("open TPP before filtering");
+        assert_eq!(
+            app.shell.dialogs.open,
+            Some(ActiveDialog::TimingPostProcessor)
+        );
+        app.shell.dialogs.tpp_selected_only = false;
+        app.shell.dialogs.models.tpp.enable_lead_in = true;
+        app.shell.dialogs.models.tpp.lead_in_ms = 100;
+
+        apply_quick_filter(&mut app, "ZZZ_ZERO_VISIBLE");
+        assert!(app.shell.is_filtered_empty());
+
+        let before = serialize_ass(app.shell.doc.script());
+        app.execute_command("dialog/tpp/apply")
+            .expect("tpp apply guarded on 0-row filter");
+        app.execute_command("edit/normalize_tone_marks")
+            .expect("normalize_tone_marks guarded on 0-row filter");
+        assert_eq!(
+            serialize_ass(app.shell.doc.script()),
+            before,
+            "BUG 4A: hidden rows must remain 100% untouched on 0-row Quick Filter"
+        );
+    }
+}

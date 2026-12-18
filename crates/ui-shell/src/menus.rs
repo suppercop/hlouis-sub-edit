@@ -2415,7 +2415,7 @@ impl AppShell {
                         Some(MenuIcon::NormalizeToneMarks),
                         norm_all_lbl,
                         "",
-                        true,
+                        target_second || !self.is_filtered_empty(),
                         edit_w,
                     )
                     .clicked()

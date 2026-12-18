@@ -993,6 +993,10 @@ fn count_cmd_events(cmd: &EditCommand) -> usize {
 }
 
 fn apply_tpp_dialog(app: &mut EditorApp) -> Result<(), AppError> {
+    if app.shell.is_filtered_empty() {
+        app.shell.notify_filter_no_visible_rows();
+        return Ok(());
+    }
     let tc = app.active_video_timecodes();
     let keyframes_cs: Vec<u32> = app
         .active_video_keyframes()

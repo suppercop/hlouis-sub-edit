@@ -573,3 +573,180 @@ fn w24_l1_l2_s6_vi_tone_mode_undo_localization_and_dynamic_menu_widths() {
     }
     let _ = state;
 }
+
+#[test]
+fn w24_closeout_auto01_karaoke_draft_blocks_all_automation_commands() {
+    let mut shell = AppShell::new(make_script(&[(100, 400, r"{\b1}Xin chao the gioi")]));
+    shell.audio.karaoke_mode = true;
+    shell.audio.auto_commit = false;
+    let ev = shell.doc.script().events().next().expect("ev").clone();
+    let mut kara = ui_audio::KaraokeTimingController::from_event_with_text(0, &ev, ev.text());
+    kara.split_at(0, 3).expect("split_at");
+    assert!(kara.is_dirty());
+    assert_eq!(kara.syllable_count(), 2);
+    shell.karaoke = Some(kara);
+
+    // Standalone AppShell execution of `automation/strip_tags`, `automation/clean_tags`,
+    // `automation/auto_leadin`, and `automation/template_doctor` Fix All Safe must refuse
+    // and keep the dirty 2-syllable karaoke draft intact!
+    for cmd in [
+        "automation/strip_tags",
+        "automation/clean_tags",
+        "automation/auto_leadin",
+        "automation/select_overlaps",
+    ] {
+        shell.pending_error = None;
+        shell.execute_command(cmd);
+        assert!(
+            shell.pending_error.is_some(),
+            "BUG 2: `{cmd}` must reject when karaoke draft is uncommitted"
+        );
+        assert_eq!(
+            shell.doc.script().events().next().unwrap().text(),
+            r"{\b1}Xin chao the gioi",
+            "BUG 2: `{cmd}` mutated script while karaoke draft was dirty"
+        );
+    }
+
+    let (state, mut h) = build_shell_harness(shell, None, Vec2::new(1280.0, 800.0));
+    h.run_steps(2);
+    let g = state.borrow();
+    let k = g.0.karaoke.as_ref().expect("karaoke controller");
+    assert!(
+        k.is_dirty() && k.syllable_count() == 2,
+        "BUG 2: dirty 2-syllable karaoke draft must survive across UI frames"
+    );
+}
+
+#[test]
+fn w24_closeout_editbox_field_focus_blocks_biu_and_karaoke_split() {
+    let shell = AppShell::new(make_script(&[(0, 200, r"{\k80}Mot{\k120}Hai")]));
+    let (state, mut h) = build_shell_harness(shell, None, Vec2::new(1280.0, 800.0));
+    h.run_steps(2);
+
+    h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Actor")
+        .click();
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Actor")
+        .type_text("Alice");
+    h.run();
+
+    // Pressing Ctrl+B, Ctrl+U, and Ctrl+Shift+K while focused in Actor must NOT inject
+    // `\b1`/`\u1` into dialogue text or split the dialogue line into 2 rows!
+    h.key_press_modifiers(Modifiers::CTRL, Key::B);
+    h.run();
+    h.key_press_modifiers(Modifiers::CTRL, Key::U);
+    h.run();
+    h.key_press_modifiers(Modifiers::CTRL | Modifiers::SHIFT, Key::K);
+    h.run();
+
+    let g = state.borrow();
+    let evs: Vec<_> = g.0.doc.script().events().collect();
+    assert_eq!(
+        evs.len(),
+        1,
+        "BUG 3: Ctrl+Shift+K while focused in Actor field must NOT split dialogue line by karaoke"
+    );
+    assert_eq!(
+        evs[0].text(),
+        r"{\k80}Mot{\k120}Hai",
+        "BUG 3: Ctrl+B / Ctrl+U while focused in Actor field must NOT inject override tags into dialogue text"
+    );
+}
+
+#[test]
+fn w24_closeout_zero_filter_blocks_normalize_tone_marks() {
+    let mut shell = AppShell::new(make_script(&[(100, 250, "hoà bình thuỷ sản")]));
+    shell.grid.filter.open = true;
+    shell.grid.filter.text = "ZZZ_NO_MATCH".to_owned();
+    shell.grid.apply_quick_filter(shell.doc.script());
+    shell.prune_and_sync_selection_to_visible();
+    assert!(shell.is_filtered_empty());
+
+    shell.status_message.clear();
+    shell.execute_command("edit/normalize_tone_marks");
+    assert_eq!(
+        shell.doc.script().events().next().unwrap().text(),
+        "hoà bình thuỷ sản",
+        "BUG 4A: edit/normalize_tone_marks must not mutate hidden rows when Quick Filter shows 0 rows"
+    );
+    assert!(
+        shell.status_message.contains("Quick Filter")
+            || shell.status_message.contains("No visible"),
+        "BUG 4A: edit/normalize_tone_marks on 0-row filter must report filter-empty status, got: {:?}",
+        shell.status_message
+    );
+}
+
+#[test]
+fn w24_closeout_mode_b_commit_advance_at_last_line_never_orphans_and_undo_i18n_complete() {
+    // BUG 5A: When main.doc and sec.doc both have 2 mapped lines and the user is on the LAST
+    // Main Grid row (Row 2, index 1), clicking `[✓]` / pressing Enter in Mode B must NOT append
+    // an unmapped orphan 3rd line to `sec.doc`.
+    let main_script = make_script(&[(100, 300, "Main 1"), (300, 500, "Main 2")]);
+    let sec_script = make_script(&[(100, 300, "Sec 1"), (300, 500, "Sec 2")]);
+    let mut shell = AppShell::new(main_script);
+    shell.doc.set_selection(Some(1), &[1]);
+    shell.grid.model.set_selection(Some(1), &[1]);
+    let mut sec = SecondSubController::from_script(sec_script, None, SecondSubFormat::Ass);
+    sec.mode = SecondSubMode::Editable;
+    sec.edit_target = EditTarget::Second;
+    sec.doc.set_selection(Some(1), &[1]);
+
+    let (state, mut h) = build_shell_harness(shell, Some(sec), Vec2::new(1280.0, 800.0));
+    h.run_steps(2);
+
+    // Simulate `[✓]` / Enter on the last row (`commit_create_next_requested = true` at last line).
+    state.borrow_mut().0.editbox.commit_create_next_requested = true;
+    h.run_steps(2);
+
+    {
+        let g = state.borrow();
+        let sec_ref = g.1.as_ref().expect("sec");
+        assert_eq!(
+            sec_ref.doc.script().events().count(),
+            2,
+            "BUG 5A: Mode B commit-advance on the last Main Grid row must not append an orphan 3rd line to sec.doc"
+        );
+        assert_eq!(sec_ref.doc.active_line(), Some(1));
+    }
+
+    // BUG 5B: All 20+ previously missing Undo descriptions must localize to Vietnamese without raw English leaks.
+    let vi_cat = i18n_catalog::Catalog::for_locale(Locale::Vi);
+    let en_cat = i18n_catalog::Catalog::for_locale(Locale::En);
+    for raw in [
+        "visual position",
+        "visual move mode",
+        "visual drag",
+        "visual origin",
+        "visual rotate Z",
+        "visual rotate X/Y",
+        "visual scale",
+        "visual rect clip",
+        "visual inverse rect clip",
+        "visual vector clip",
+        "visual inverse vector clip",
+        "visual multi-line edit",
+        "visual move times",
+        "visual perspective",
+        "shift times (frames)",
+        "Adjust second subtitle timing",
+        "apply style editor",
+        "mark template",
+        "split line (estimate times)",
+        "split line (preserve times)",
+        "Automation: Clean Tags",
+    ] {
+        let vi = ui_shell::localize_undo_description(raw, &vi_cat);
+        let en = ui_shell::localize_undo_description(raw, &en_cat);
+        assert_ne!(
+            vi.as_ref(),
+            raw,
+            "BUG 5B: `{raw}` leaked raw English into Vietnamese Undo label"
+        );
+        assert!(
+            !en.is_empty(),
+            "EN Undo label for `{raw}` must not be empty"
+        );
+    }
+}

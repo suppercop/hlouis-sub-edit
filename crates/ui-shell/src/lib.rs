@@ -875,9 +875,13 @@ impl AppShell {
                         return None;
                     }
                     if (mods.ctrl || mods.alt) || is_find_next_f3 {
-                        return self
-                            .commands
-                            .lookup_in_context(HotkeyContext::SubtitleEditBox, chord)
+                        let editbox_cmd = (text_focus == TextInputFocus::EditBox)
+                            .then(|| {
+                                self.commands
+                                    .lookup_in_context(HotkeyContext::SubtitleEditBox, chord)
+                            })
+                            .flatten();
+                        return editbox_cmd
                             .or_else(|| {
                                 self.commands
                                     .lookup_in_context(HotkeyContext::Always, chord)
@@ -2669,7 +2673,53 @@ impl AppShell {
     #[inline]
     #[must_use]
     pub fn is_filtered_empty(&self) -> bool {
-        self.grid.model.has_filter_mask() && self.grid.model.visible_row_count() == 0
+        (self.grid.model.has_filter_mask()
+            || (self.grid.model.is_filtered() && self.grid.model.row_count() > 0))
+            && self.grid.model.visible_row_count() == 0
+    }
+
+    /// Returns `true` for Automation and batch-rewrite commands that must refuse to run while the
+    /// user has an uncommitted Karaoke syllable split/timing draft (`AUTO-01`).
+    #[must_use]
+    pub fn command_requires_clean_karaoke_draft(cmd_id: &str) -> bool {
+        matches!(
+            cmd_id,
+            "automation/kara_templater/apply"
+                | "automation/kara_templater/strip_fx"
+                | "automation/auto_leadin"
+                | "automation/clean_tags"
+                | "automation/strip_tags"
+                | "automation/select_overlaps"
+                | "automation/template_doctor/fix_all"
+                | "dialog/template_doctor/fix_all_safe"
+                | "dialog/automation/fadeworks"
+                | "dialog/automation/blur_glow"
+                | "dialog/automation/clip_shape"
+                | "dialog/automation/svg_import"
+                | "dialog/automation/apply_sign_track"
+                | "dialog/automation/apply_motion_data"
+                | "dialog/kanji_timer/apply"
+        ) || cmd_id.starts_with("dialog/template_doctor/fix_one/")
+    }
+
+    /// Rejects an operation in standalone mode when an uncommitted karaoke timing draft exists.
+    pub(crate) fn require_clean_karaoke_draft(&mut self) -> bool {
+        if self
+            .karaoke
+            .as_ref()
+            .is_some_and(ui_audio::KaraokeTimingController::is_dirty)
+        {
+            let msg = self
+                .catalog
+                .get("err-auto-pending-karaoke")
+                .unwrap_or(
+                    "Commit or discard the pending karaoke timing before running Automation.",
+                )
+                .to_owned();
+            self.record_dialog_error(msg);
+            return false;
+        }
+        true
     }
 
     /// Returns `true` for commands that act on the active or selected subtitle row(s) and must
@@ -2731,8 +2781,20 @@ impl AppShell {
                 | "edit/style/italic"
                 | "edit/style/underline"
                 | "edit/style/strikeout"
+                | "edit/normalize_tone_marks"
                 | "edit/normalize_tone_marks_selection"
                 | "hlouis/select_by_style"
+                | "hlouis/select_by_style_dialog"
+                | "hlouis/clean_whitespace"
+                | "automation/auto_leadin"
+                | "automation/clean_tags"
+                | "automation/strip_tags"
+                | "automation/select_overlaps"
+                | "automation/fadeworks"
+                | "automation/blur_glow"
+                | "automation/clip_shape"
+                | "automation/template_doctor/fix_all"
+                | "dialog/template_doctor/fix_all_safe"
                 | "tool/styling_assistant"
                 | "tool/styling"
                 | "tool/translation_assistant"
@@ -2746,7 +2808,7 @@ impl AppShell {
                 | "subtitle/second/copy_text"
                 | "subtitle/second/use_second_timing"
                 | "subtitle/second/use_main_timing"
-        )
+        ) || cmd_id.starts_with("dialog/template_doctor/fix_one/")
     }
 
     /// Sets the localized status bar message explaining why a row command aborted on a 0-row filter.
@@ -5183,57 +5245,134 @@ impl AppShell {
                             }
                             child.ctx().request_repaint();
                         }
+                        let adv_only = self.editbox.commit_advance_requested
+                            && !self.editbox.commit_create_next_requested;
                         self.editbox.commit_advance_requested = false;
+                        if adv_only
+                            && let Some(ref mut sec) = second_sub
+                            && let Some(next_main) = self
+                                .doc
+                                .active_line()
+                                .and_then(|r| self.grid.model.next_visible_row(r))
+                        {
+                            self.doc.set_selection(Some(next_main), &[next_main]);
+                            self.grid.model.set_selection(Some(next_main), &[next_main]);
+                            self.grid.scroll_to_active();
+                            self.sync_second_sub_edit_target_for_main(sec);
+                            child.ctx().request_repaint();
+                        }
                         if self.editbox.commit_create_next_requested {
                             self.editbox.commit_create_next_requested = false;
                             if let Some(ref mut sec) = second_sub {
                                 let _ = sec.doc.flush_amend();
+                                let main_count = self
+                                    .doc
+                                    .script()
+                                    .events_section()
+                                    .map_or(0, ass_core::EventsSection::event_count);
+                                let next_main = self
+                                    .doc
+                                    .active_line()
+                                    .and_then(|r| self.grid.model.next_visible_row(r));
                                 let count = sec
                                     .doc
                                     .script()
                                     .events_section()
                                     .map_or(0, ass_core::EventsSection::event_count);
-                                let active = sec.doc.active_line().unwrap_or(0);
-                                let inserted = if count == 0 {
-                                    let ev = edit_ops::build_inserted_event(
-                                        sec.doc.script(),
-                                        0,
-                                        true,
-                                        self.settings.timing.default_duration_ms,
-                                    );
-                                    edit_ops::insert_before(sec.doc.script(), 0, ev)
-                                        .map(|cmd| (0usize, cmd))
+                                if next_main.is_none() && (main_count > 0 || count > 0) {
+                                    // Already on the last Main Grid row: never append an unmapped
+                                    // orphan row to `sec.doc` beyond Main Grid's end (`BUG 5A`).
+                                    self.file_menu.second_sub_dirty = sec.has_unsaved_changes();
+                                    self.editbox.request_focus = true;
+                                    child.ctx().request_repaint();
                                 } else {
-                                    let target_idx = active.min(count - 1);
-                                    let ev = edit_ops::build_inserted_event(
-                                        sec.doc.script(),
-                                        target_idx,
-                                        true,
-                                        self.settings.timing.default_duration_ms,
-                                    );
-                                    edit_ops::insert_after(sec.doc.script(), target_idx, ev)
-                                        .map(|cmd| (target_idx + 1, cmd))
-                                };
-                                match inserted {
-                                    Ok((new_idx, cmd)) => {
-                                        if let Err(err) = sec.commit_edit(
-                                            cmd,
-                                            document::CommitType::ORDER,
-                                            "insert after",
-                                        ) {
-                                            self.record_dialog_error(err.to_string());
+                                    let existing_for_next = next_main.and_then(|m_row| {
+                                        let ev =
+                                            self.doc.script().events_section()?.get_event(m_row)?;
+                                        sec.best_match_for_main_event(m_row, ev)
+                                            .map(|m| m.second_row)
+                                    });
+                                    if let (Some(m_row), Some(sec_row)) =
+                                        (next_main, existing_for_next)
+                                    {
+                                        self.doc.set_selection(Some(m_row), &[m_row]);
+                                        self.grid.model.set_selection(Some(m_row), &[m_row]);
+                                        self.grid.scroll_to_active();
+                                        sec.doc.set_selection(Some(sec_row), &[sec_row]);
+                                        self.file_menu.second_sub_dirty = sec.has_unsaved_changes();
+                                        self.editbox.target_row_unmapped = false;
+                                        self.editbox.invalidate_cache();
+                                        self.editbox.request_focus = true;
+                                        child.ctx().request_repaint();
+                                    } else {
+                                        let main_next_times = next_main.and_then(|m_row| {
+                                            let ev = self
+                                                .doc
+                                                .script()
+                                                .events_section()?
+                                                .get_event(m_row)?;
+                                            Some((ev.start(), ev.end()))
+                                        });
+                                        let active = sec.doc.active_line().unwrap_or(0);
+                                        let inserted = if count == 0 {
+                                            let mut ev = edit_ops::build_inserted_event(
+                                                sec.doc.script(),
+                                                0,
+                                                true,
+                                                self.settings.timing.default_duration_ms,
+                                            );
+                                            if let Some((ms, me)) = main_next_times {
+                                                ev.set_start(ms);
+                                                ev.set_end(me);
+                                            }
+                                            edit_ops::insert_before(sec.doc.script(), 0, ev)
+                                                .map(|cmd| (0usize, cmd))
                                         } else {
-                                            sec.sync_index();
-                                            sec.doc.set_selection(Some(new_idx), &[new_idx]);
-                                            self.file_menu.second_sub_dirty =
-                                                sec.has_unsaved_changes();
-                                            self.editbox.target_row_unmapped = false;
-                                            self.editbox.invalidate_cache();
-                                            self.editbox.request_focus = true;
-                                            child.ctx().request_repaint();
+                                            let target_idx = active.min(count - 1);
+                                            let mut ev = edit_ops::build_inserted_event(
+                                                sec.doc.script(),
+                                                target_idx,
+                                                true,
+                                                self.settings.timing.default_duration_ms,
+                                            );
+                                            if let Some((ms, me)) = main_next_times {
+                                                ev.set_start(ms);
+                                                ev.set_end(me);
+                                            }
+                                            edit_ops::insert_after(sec.doc.script(), target_idx, ev)
+                                                .map(|cmd| (target_idx + 1, cmd))
+                                        };
+                                        match inserted {
+                                            Ok((new_idx, cmd)) => {
+                                                if let Err(err) = sec.commit_edit(
+                                                    cmd,
+                                                    document::CommitType::ORDER,
+                                                    "insert after",
+                                                ) {
+                                                    self.record_dialog_error(err.to_string());
+                                                } else {
+                                                    if let Some(m_row) = next_main {
+                                                        self.doc
+                                                            .set_selection(Some(m_row), &[m_row]);
+                                                        self.grid
+                                                            .model
+                                                            .set_selection(Some(m_row), &[m_row]);
+                                                        self.grid.scroll_to_active();
+                                                    }
+                                                    sec.sync_index();
+                                                    sec.doc
+                                                        .set_selection(Some(new_idx), &[new_idx]);
+                                                    self.file_menu.second_sub_dirty =
+                                                        sec.has_unsaved_changes();
+                                                    self.editbox.target_row_unmapped = false;
+                                                    self.editbox.invalidate_cache();
+                                                    self.editbox.request_focus = true;
+                                                    child.ctx().request_repaint();
+                                                }
+                                            }
+                                            Err(err) => self.record_dialog_error(err.to_string()),
                                         }
                                     }
-                                    Err(err) => self.record_dialog_error(err.to_string()),
                                 }
                             }
                         }

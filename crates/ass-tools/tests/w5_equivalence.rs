@@ -353,6 +353,85 @@ fn w24_n3_join_as_karaoke_does_not_duplicate_k_on_already_karaoke_lines() {
     cmd_m.apply(&mut joined_m).expect("apply mixed");
     assert_eq!(
         joined_m.events().next().expect("mixed ev").text(),
-        r"{=1}{\K30}Alpha{\ko20}Beta{\k100}Plain"
+        r"{=1}{\K30}Alpha{\ko20}Beta{\k50}{\k100}Plain"
+    );
+
+    // Exact-duration karaoke line (60 + 40 == 100cs) followed by adjacent plain line inserts no extra gap.
+    let exact_mixed = make_script_from_events(vec![
+        AssEvent::dialogue(
+            AssTime::from_cs(0),
+            AssTime::from_cs(100),
+            r"{=1}{\K60}Alpha{\ko40}Beta",
+        ),
+        AssEvent::dialogue(AssTime::from_cs(100), AssTime::from_cs(200), "Plain"),
+    ]);
+    let exact_cmd = join_lines(&exact_mixed, &sel, &JoinMode::AsKaraoke).expect("join exact mixed");
+    let mut exact_out = exact_mixed.clone();
+    exact_cmd.apply(&mut exact_out).expect("apply exact mixed");
+    assert_eq!(
+        exact_out.events().next().expect("exact mixed ev").text(),
+        r"{=1}{\K60}Alpha{\ko40}Beta{\k100}Plain"
+    );
+}
+
+#[test]
+fn w24_closeout_join_as_karaoke_preserves_short_tail_and_leading_prefix_text() {
+    // BUG 1A: Event 0 (0..250cs = 2.50s) has only `\k50` (50cs < 250cs).
+    // Event 1 (250..400cs = 1.50s) is plain "B" and must sing at 2.50s, NOT 0.50s!
+    let s1 = make_script_from_events(vec![
+        AssEvent::dialogue(AssTime::from_cs(0), AssTime::from_cs(250), r"{\k50}A"),
+        AssEvent::dialogue(AssTime::from_cs(250), AssTime::from_cs(400), "B"),
+    ]);
+    let sel: BTreeSet<usize> = [0, 1].into_iter().collect();
+    let cmd1 = join_lines(&s1, &sel, &JoinMode::AsKaraoke).expect("join 1a");
+    let mut j1 = s1.clone();
+    cmd1.apply(&mut j1).expect("apply 1a");
+    assert_eq!(
+        j1.events().next().expect("ev1").text(),
+        r"{\k50}A{\k200}{\k150}B",
+        "BUG 1A: missing 200cs hold before B causes B to sing 2.00s early"
+    );
+
+    // BUG 1B: Event 1 has untagged prefix text ("Intro ") before its first `\k` tag.
+    // Joining must insert `{\k0}` before "Intro " so it is not glued onto "Hello",
+    // and track Event 1's 50cs karaoke cursor when a 3rd line follows at 800cs.
+    let s2 = make_script_from_events(vec![
+        AssEvent::dialogue(
+            AssTime::from_cs(500),
+            AssTime::from_cs(600),
+            r"{\k100}Hello",
+        ),
+        AssEvent::dialogue(
+            AssTime::from_cs(600),
+            AssTime::from_cs(800),
+            r"Intro {\k50}Song",
+        ),
+        AssEvent::dialogue(AssTime::from_cs(800), AssTime::from_cs(900), "End"),
+    ]);
+    let sel3: BTreeSet<usize> = [0, 1, 2].into_iter().collect();
+    let cmd2 = join_lines(&s2, &sel3, &JoinMode::AsKaraoke).expect("join 1b");
+    let mut j2 = s2.clone();
+    cmd2.apply(&mut j2).expect("apply 1b");
+    assert_eq!(
+        j2.events().next().expect("ev2").text(),
+        r"{\k100}Hello{\k0}Intro {\k50}Song{\k150}{\k100}End",
+        "BUG 1B: untagged leading text before \\k must not glue onto previous syllable or lose trailing gap"
+    );
+
+    // Non-karaoke leading override tags WITHOUT visible text (`{\an8}{\k100}Song`) must NOT get a spurious `{\k0}`.
+    let s3 = make_script_from_events(vec![
+        AssEvent::dialogue(AssTime::from_cs(0), AssTime::from_cs(100), r"{\k100}Hi"),
+        AssEvent::dialogue(
+            AssTime::from_cs(100),
+            AssTime::from_cs(200),
+            r"{\an8}{\k100}There",
+        ),
+    ]);
+    let cmd3 = join_lines(&s3, &sel, &JoinMode::AsKaraoke).expect("join 1c");
+    let mut j3 = s3.clone();
+    cmd3.apply(&mut j3).expect("apply 1c");
+    assert_eq!(
+        j3.events().next().expect("ev3").text(),
+        r"{\k100}Hi{\an8}{\k100}There"
     );
 }

@@ -53,6 +53,8 @@ fn static_undo_key(desc: &str) -> Option<&'static str> {
         "join lines (as karaoke)" => Some("undo-desc-join-karaoke"),
         "recombine lines" => Some("undo-desc-recombine-lines"),
         "split line" => Some("undo-desc-split-line"),
+        "split line (estimate times)" => Some("undo-desc-split-estimate"),
+        "split line (preserve times)" => Some("undo-desc-split-preserve"),
         "split line at video" => Some("undo-desc-split-at-video"),
         "split lines (karaoke)" | "split lines by karaoke" => Some("undo-desc-split-karaoke"),
         "sort lines" | "sort selected lines" => Some("undo-desc-sort-lines"),
@@ -94,7 +96,7 @@ fn static_undo_key_tools(desc: &str) -> Option<&'static str> {
         "Reconcile video timings" => Some("undo-desc-reconcile-timings"),
         "folds" => Some("undo-desc-folds"),
         "attach files" => Some("undo-desc-attach-files"),
-        "Copy text from second subtitle" => Some("undo-desc-copy-second-text"),
+        "Copy text from second subtitle" | "Copy text" => Some("undo-desc-copy-second-text"),
         "Use second subtitle timing" => Some("undo-desc-use-second-timing"),
         "Use main timing" => Some("undo-desc-use-main-timing"),
         "Copy style from second subtitle" => Some("undo-desc-copy-style-second"),
@@ -122,6 +124,24 @@ fn static_undo_key_tools(desc: &str) -> Option<&'static str> {
         "align subtitle to video" => Some("undo-desc-align-video"),
         "Sign Tracker: apply to subtitles" => Some("undo-desc-sign-tracker"),
         "Apply Motion Data" => Some("undo-desc-apply-motion"),
+        "shift times (frames)" | "shift times frames" => Some("undo-desc-shift-times-frames"),
+        "Adjust second subtitle timing" => Some("undo-desc-adjust-second-timing"),
+        "apply style editor" => Some("undo-desc-apply-style-editor"),
+        "mark template" => Some("undo-desc-mark-template"),
+        "visual position" => Some("undo-desc-visual-position"),
+        "visual move mode" => Some("undo-desc-visual-move-mode"),
+        "visual drag" => Some("undo-desc-visual-drag"),
+        "visual origin" => Some("undo-desc-visual-origin"),
+        "visual rotate Z" => Some("undo-desc-visual-rotate-z"),
+        "visual rotate X/Y" => Some("undo-desc-visual-rotate-xy"),
+        "visual scale" => Some("undo-desc-visual-scale"),
+        "visual rect clip" => Some("undo-desc-visual-rect-clip"),
+        "visual inverse rect clip" => Some("undo-desc-visual-inv-rect-clip"),
+        "visual vector clip" => Some("undo-desc-visual-vector-clip"),
+        "visual inverse vector clip" => Some("undo-desc-visual-inv-vector-clip"),
+        "visual multi-line edit" => Some("undo-desc-visual-multi-line"),
+        "visual move times" => Some("undo-desc-visual-move-times"),
+        "visual perspective" => Some("undo-desc-visual-perspective"),
         "edit" => Some("undo-desc-edit"),
         _ => None,
     }
@@ -164,6 +184,17 @@ pub fn localize_undo_description<'a>(desc: &'a str, catalog: &'a Catalog) -> Cow
             if catalog.format_into(key, &[(var, mid)], &mut out) {
                 return Cow::Owned(out);
             }
+        }
+    }
+
+    if let Some(macro_name) = desc.strip_prefix("Automation: ") {
+        let mut out = String::new();
+        if catalog.format_into(
+            "undo-desc-automation-macro",
+            &[("name", macro_name)],
+            &mut out,
+        ) {
+            return Cow::Owned(out);
         }
     }
 

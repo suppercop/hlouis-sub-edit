@@ -83,35 +83,61 @@ fn push_k_tag(out: &mut String, mut cs: u32) {
     }
 }
 
+#[derive(Clone, Copy)]
+struct KaraokeBodyScan {
+    has_duration_karaoke: bool,
+    has_text_before_first_karaoke: bool,
+    karaoke_end_cs: u32,
+}
+
 #[inline]
-fn has_duration_karaoke_tag(text: &str) -> bool {
+fn scan_karaoke_body(text: &str) -> KaraokeBodyScan {
     let bytes = text.as_bytes();
-    let mut i = 0usize;
+    let Some(first_brace) = bytes.iter().position(|&b| b == b'{') else {
+        return KaraokeBodyScan {
+            has_duration_karaoke: false,
+            has_text_before_first_karaoke: false,
+            karaoke_end_cs: 0,
+        };
+    };
+    let mut saw_any_karaoke = false;
+    let mut has_duration_karaoke = false;
+    let mut has_text_before_first_karaoke = first_brace > 0;
+    let mut local_cursor_cs = 0u32;
+    let mut i = first_brace;
     while i < bytes.len() {
         if bytes[i] == b'{' {
             let start = i + 1;
-            let mut found = false;
             let (next, _) = scan_override_block_fast(text, start, |item| {
                 if let RawOverrideItem::Tag { name, raw_args } = item
-                    && let Some((kind, _)) = parse_karaoke_tag(name, raw_args)
-                    && kind != KaraokeKind::Kt
+                    && let Some((kind, val)) = parse_karaoke_tag(name, raw_args)
                 {
-                    found = true;
+                    saw_any_karaoke = true;
+                    let val_cs = u32::try_from(val.max(0)).unwrap_or(u32::MAX);
+                    if kind == KaraokeKind::Kt {
+                        local_cursor_cs = val_cs;
+                    } else {
+                        has_duration_karaoke = true;
+                        local_cursor_cs = local_cursor_cs.saturating_add(val_cs);
+                    }
                 }
             });
-            if found {
-                return true;
-            }
             i = next;
         } else {
-            let rest = &text[i + 1..];
-            match rest.find('{') {
+            if !saw_any_karaoke {
+                has_text_before_first_karaoke = true;
+            }
+            match text[i + 1..].find('{') {
                 Some(rel) => i = i + 1 + rel,
                 None => break,
             }
         }
     }
-    false
+    KaraokeBodyScan {
+        has_duration_karaoke,
+        has_text_before_first_karaoke,
+        karaoke_end_cs: local_cursor_cs,
+    }
 }
 
 #[inline]
@@ -126,13 +152,20 @@ fn push_karaoke_event(out: &mut String, prev_end: &mut AssTime, ev: &AssEvent) {
     let t = ev.text();
     let plen = ass_core::extradata::event_extradata_prefix_len(t);
     let body = &t[plen..];
-    if !has_duration_karaoke_tag(body) {
+    let scan = scan_karaoke_body(body);
+    if scan.has_duration_karaoke {
+        if scan.has_text_before_first_karaoke {
+            out.push_str(r"{\k0}");
+        }
+        out.push_str(body);
+        *prev_end = prev_end.saturating_add_cs(scan.karaoke_end_cs);
+    } else {
         let dur = ev.end().as_cs().saturating_sub(prev_end.as_cs());
         push_k_tag(out, dur);
-    }
-    out.push_str(body);
-    if ev.end() > *prev_end {
-        *prev_end = ev.end();
+        out.push_str(body);
+        if ev.end() > *prev_end {
+            *prev_end = ev.end();
+        }
     }
 }
 

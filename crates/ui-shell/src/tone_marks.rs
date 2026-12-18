@@ -45,6 +45,10 @@ impl AppShell {
         selection_only: bool,
         mut second: Option<&mut second_sub::SecondSubController>,
     ) -> Result<usize, second_sub::SecondSubError> {
+        if second.is_none() && self.is_filtered_empty() {
+            self.notify_filter_no_visible_rows();
+            return Ok(0);
+        }
         let doc = second
             .as_deref_mut()
             .map_or(&mut self.doc, |sec| &mut sec.doc);
