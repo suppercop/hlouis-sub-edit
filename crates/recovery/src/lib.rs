@@ -1225,10 +1225,27 @@ fn count_byte_lines(bytes: &[u8]) -> usize {
     memchr::memchr_iter(b'\n', bytes).count() + usize::from(bytes.last() != Some(&b'\n'))
 }
 
-/// Finds the byte offset of the last `\n` within the common prefix of `a` and `b` (+1),
-/// allowing both slices to skip all identical leading lines in O(prefix) word comparisons.
 #[inline]
-fn common_line_prefix_offset(a: &[u8], b: &[u8]) -> usize {
+fn next_logical_line(bytes: &[u8], pos: usize) -> (&[u8], usize) {
+    match memchr::memchr(b'\n', &bytes[pos..]) {
+        Some(rel) => {
+            let end = pos + rel;
+            let line_end = if end > pos && bytes[end - 1] == b'\r' {
+                end - 1
+            } else {
+                end
+            };
+            (&bytes[pos..line_end], end + 1)
+        }
+        None => (&bytes[pos..], bytes.len()),
+    }
+}
+
+/// Finds the byte offsets `(pa, pb)` immediately after all identical leading logical lines of
+/// `a` and `b` (matching `str::lines()` across mixed `\r\n` and `\n`), using 32-byte chunked
+/// word comparisons on the byte-identical prefix before falling back to logical line comparison.
+#[inline]
+fn common_line_prefix_offsets(a: &[u8], b: &[u8]) -> (usize, usize) {
     let min_len = a.len().min(b.len());
     let mut i = 0usize;
     let (chunks_a, _) = a[..min_len].as_chunks::<32>();
@@ -1242,12 +1259,22 @@ fn common_line_prefix_offset(a: &[u8], b: &[u8]) -> usize {
     while i < min_len && a[i] == b[i] {
         i += 1;
     }
-    // Rewind to immediately after the last newline inside the identical prefix so we never
-    // split a line or mishandle CRLF/LF differences at the boundary.
-    match memchr::memrchr(b'\n', &a[..i]) {
+    let base = match memchr::memrchr(b'\n', &a[..i]) {
         Some(nl) => nl + 1,
         None => 0,
+    };
+    let mut pa = base;
+    let mut pb = base;
+    while pa < a.len() && pb < b.len() {
+        let (la, next_a) = next_logical_line(a, pa);
+        let (lb, next_b) = next_logical_line(b, pb);
+        if la != lb {
+            break;
+        }
+        pa = next_a;
+        pb = next_b;
     }
+    (pa, pb)
 }
 
 /// Computes the byte length of the longest common trailing whole-line suffix between `a` and `b`.
@@ -1286,12 +1313,12 @@ fn common_line_suffix_len(a: &[u8], b: &[u8]) -> usize {
 pub fn compute_line_diff(disk_text: &str, autosave_text: &str) -> Vec<DiffLine> {
     let a_bytes = disk_text.as_bytes();
     let b_bytes = autosave_text.as_bytes();
-    let pre = common_line_prefix_offset(a_bytes, b_bytes);
-    let disk_tail = &disk_text[pre..];
-    let auto_tail = &autosave_text[pre..];
+    let (pre_a, pre_b) = common_line_prefix_offsets(a_bytes, b_bytes);
+    let disk_tail = &disk_text[pre_a..];
+    let auto_tail = &autosave_text[pre_b..];
     let suf = common_line_suffix_len(disk_tail.as_bytes(), auto_tail.as_bytes());
 
-    let prefix_str = &disk_text[..pre];
+    let prefix_str = &disk_text[..pre_a];
     let disk_mid = &disk_tail[..disk_tail.len() - suf];
     let auto_mid = &auto_tail[..auto_tail.len() - suf];
     let suffix_str = &disk_tail[disk_tail.len() - suf..];
@@ -1425,9 +1452,9 @@ pub fn count_diff_lines(disk_text: &str, autosave_text: &str) -> usize {
     }
     let a_bytes = disk_text.as_bytes();
     let b_bytes = autosave_text.as_bytes();
-    let start = common_line_prefix_offset(a_bytes, b_bytes);
-    let a_tail = &a_bytes[start..];
-    let b_tail = &b_bytes[start..];
+    let (start_a, start_b) = common_line_prefix_offsets(a_bytes, b_bytes);
+    let a_tail = &a_bytes[start_a..];
+    let b_tail = &b_bytes[start_b..];
     if a_tail.is_empty() {
         return count_byte_lines(b_tail);
     }
@@ -2378,6 +2405,41 @@ mod tests {
                 reference_compute_line_diff(disk, auto),
                 "diff mismatch for disk={disk:?} vs auto={auto:?}"
             );
+        }
+    }
+    #[test]
+    fn w24_closeout_compute_line_diff_mixed_crlf_lf_exhaustive() {
+        // Exact repro of BUG 6: mixed CRLF/LF vs pure LF blank-line inversion.
+        let mixed = compute_line_diff("\n", "\r\n\r\n\r\n\r\nA\n\n");
+        let pure = compute_line_diff("\n", "\n\n\n\nA\n\n");
+        assert_eq!(mixed, pure, "BUG 6: mixed CRLF/LF inverted blank-line diff");
+        assert_eq!(
+            mixed,
+            reference_compute_line_diff("\n", "\r\n\r\n\r\n\r\nA\n\n")
+        );
+
+        // Exhaustive check across mixed CRLF/LF/no-trailing-newline combinations.
+        let atoms = ["", "\n", "\r\n", "A\n", "A\r\n", "B\n", "B\r\n", "A", "S"];
+        let mut corpus = Vec::new();
+        for a in &atoms {
+            corpus.push((*a).to_owned());
+            for b in &atoms {
+                corpus.push(format!("{a}{b}"));
+                for c in ["\n", "\r\n", "A\n", "S\r\n", "S"] {
+                    corpus.push(format!("{a}{b}{c}"));
+                }
+            }
+        }
+        corpus.sort();
+        corpus.dedup();
+        for disk in &corpus {
+            for auto in &corpus {
+                assert_eq!(
+                    compute_line_diff(disk, auto),
+                    reference_compute_line_diff(disk, auto),
+                    "BUG 6 mismatch for disk={disk:?} vs auto={auto:?}"
+                );
+            }
         }
     }
 }

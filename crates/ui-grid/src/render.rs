@@ -1005,15 +1005,17 @@ pub fn show_subtitle_grid_with_second_sub(
                             state.filter.clear();
                             changed = true;
                         }
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{}/{}",
-                                state.model.visible_row_count(),
-                                state.model.row_count()
-                            ))
-                            .small()
-                            .weak(),
-                        );
+                        if state.filter.is_active() || state.model.is_filtered() {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{}/{}",
+                                    state.model.visible_row_count(),
+                                    state.model.row_count()
+                                ))
+                                .small()
+                                .weak(),
+                            );
+                        }
                         if ui
                             .small_button("×")
                             .on_hover_text(

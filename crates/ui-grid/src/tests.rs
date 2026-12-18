@@ -5228,3 +5228,70 @@ fn w24_n5_clicking_collapsed_fold_pill_badge_toggles_fold_expand() {
         "#N5: clicking collapsed [+2] fold pill must expand the fold"
     );
 }
+
+#[test]
+fn w24_closeout_empty_quick_filter_hides_folded_count_badge() {
+    use egui_kittest::kittest::Queryable as _;
+    let mut script = ScriptFile::new_default();
+    let sec = script.ensure_events_section_mut();
+    for i in 0..5u32 {
+        let s = i * 100;
+        sec.insert_event(
+            i as usize,
+            AssEvent::dialogue(
+                AssTime::from_cs(s),
+                AssTime::from_cs(s + 90),
+                format!("Line {}", i + 1),
+            ),
+        );
+    }
+
+    let mut state = SubtitleGridState {
+        row_height: 22.0,
+        ..Default::default()
+    };
+    state.sync_from_script(&script);
+    state.model.click(0);
+    state.model.shift_click(2);
+    assert!(state.model.create_fold_from_selection());
+    let _ = state.model.collapse_all_folds();
+    assert_eq!(state.model.visible_row_count(), 3);
+    state.filter.open = true;
+    assert!(!state.filter.is_active());
+
+    let pal = theme::palette(ThemeSpec::Light);
+    let cat = Catalog::for_locale(Locale::En);
+    let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+    let shared = std::rc::Rc::new(std::cell::RefCell::new(state));
+    let shared_ui = std::rc::Rc::clone(&shared);
+    let mut inited = false;
+    let script_ui = script.clone();
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(900.0, 300.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            if !inited {
+                ui.ctx().set_fonts(fonts.clone());
+                inited = true;
+            }
+            let mut st = shared_ui.borrow_mut();
+            let _ = show_subtitle_grid(ui, &script_ui, &mut st, None, &pal, &cat);
+        });
+    h.run();
+    assert!(
+        h.query_by_label("3/5").is_none(),
+        "BUG 4B: empty Quick Filter (is_active=false) with collapsed fold must NOT display misleading '3/5' filter badge"
+    );
+
+    // Once an actual filter query is active, the match counter badge MUST appear.
+    {
+        let mut st = shared.borrow_mut();
+        st.filter.text = "Line 5".to_owned();
+        st.apply_quick_filter(&script);
+    }
+    h.run();
+    assert!(
+        h.query_by_label("1/5").is_some(),
+        "active Quick Filter must display '1/5' match counter badge"
+    );
+}

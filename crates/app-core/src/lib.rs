@@ -5174,7 +5174,13 @@ impl EditorApp {
         cmd_id: &str,
         from_pending_queue: bool,
     ) -> Result<(), AppError> {
+        let tone_targets_second = second_sub_bridge::edit_target_is_second(self)
+            && matches!(
+                cmd_id,
+                "edit/normalize_tone_marks" | "edit/normalize_tone_marks_selection"
+            );
         if self.shell.is_filtered_empty()
+            && !tone_targets_second
             && ui_shell::AppShell::command_requires_visible_row(cmd_id)
         {
             self.shell.notify_filter_no_visible_rows();
@@ -5221,11 +5227,7 @@ impl EditorApp {
         }
         let starting_macro =
             cmd_id == "automation/run_macro" && self.shell.pending_automation_macro_id.is_some();
-        if (starting_macro
-            || matches!(
-                cmd_id,
-                "automation/kara_templater/apply" | "automation/kara_templater/strip_fx"
-            ))
+        if (starting_macro || ui_shell::AppShell::command_requires_clean_karaoke_draft(cmd_id))
             && let Err(err) = self.require_clean_karaoke_draft_for_automation()
         {
             if starting_macro {

@@ -578,6 +578,9 @@ impl AppShell {
                 .push("dialog/template_doctor/fix_all_safe".to_owned());
             return;
         }
+        if !self.require_clean_karaoke_draft() {
+            return;
+        }
         if !self.flush_amend_or_error() {
             return;
         }
@@ -704,7 +707,7 @@ impl AppShell {
             DialogAction::ApplyKanjiTimer => {
                 if self.hosted_by_app_core {
                     self.forward_dialog_command("dialog/kanji_timer/apply", true);
-                } else {
+                } else if self.require_clean_karaoke_draft() {
                     let edits = self.dialogs.kanji_timer.take_staged_edits();
                     let mut cmds = Vec::with_capacity(edits.len());
                     if let Some(sec) = self.doc.script().events_section() {
@@ -1058,6 +1061,9 @@ impl AppShell {
             self.pending_commands.push(cmd_id.to_owned());
             return;
         }
+        if !self.require_clean_karaoke_draft() {
+            return;
+        }
         if !self.flush_amend_or_error() {
             return;
         }
@@ -1152,6 +1158,9 @@ impl AppShell {
             self.forward_dialog_command("dialog/automation/fadeworks", true);
             return;
         }
+        if !self.require_clean_karaoke_draft() {
+            return;
+        }
         if !self.flush_amend_or_error() {
             return;
         }
@@ -1184,6 +1193,9 @@ impl AppShell {
     fn handle_blur_glow_apply(&mut self) {
         if self.hosted_by_app_core {
             self.forward_dialog_command("dialog/automation/blur_glow", true);
+            return;
+        }
+        if !self.require_clean_karaoke_draft() {
             return;
         }
         if !self.flush_amend_or_error() {
@@ -1219,6 +1231,9 @@ impl AppShell {
             self.forward_dialog_command("dialog/automation/clip_shape", true);
             return;
         }
+        if !self.require_clean_karaoke_draft() {
+            return;
+        }
         if !self.flush_amend_or_error() {
             return;
         }
@@ -1250,6 +1265,9 @@ impl AppShell {
     fn handle_svg_import_apply(&mut self) {
         if self.hosted_by_app_core {
             self.forward_dialog_command("dialog/automation/svg_import", true);
+            return;
+        }
+        if !self.require_clean_karaoke_draft() {
             return;
         }
         if !self.flush_amend_or_error() {
